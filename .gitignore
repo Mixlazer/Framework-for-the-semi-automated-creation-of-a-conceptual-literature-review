@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+.review-data/
+.DS_Store
+playwright-report/
+test-results/
+node_modules
+dist/
+.openai/local/
+.ruff_cache/
+.env
+.env.*
+!.env.example
+.dev.vars*

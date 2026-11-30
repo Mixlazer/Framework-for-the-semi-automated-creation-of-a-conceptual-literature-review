@@ -1,0 +1,21 @@
+{
+  "name": "efficient-nn-review",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "scripts": {
+    "build": "node scripts/build-sites.mjs",
+    "dev": "node scripts/preview-sites.mjs",
+    "test:sites": "node --test tests/sites.test.mjs",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "dependencies": {
+    "htmlparser2": "10.1.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "4.20260730.0",
+    "playwright": "1.58.2"
+  }
+}

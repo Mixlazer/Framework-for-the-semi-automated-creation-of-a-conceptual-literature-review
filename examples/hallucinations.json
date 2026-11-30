@@ -1,0 +1,866 @@
+{
+  "title": {
+    "ru": "Устойчивость к распространению галлюцинаций",
+    "en": "Resilience to hallucination propagation"
+  },
+  "question": {
+    "ru": "При каких условиях многоагентное обсуждение исправляет фактические ошибки LLM, а при каких распространяет их между агентами?",
+    "en": "When does multi-agent discussion correct factual LLM errors, and when does it propagate them across agents?"
+  },
+  "papers": [
+    {
+      "id": "arxiv:2305.14325",
+      "arxiv": "2305.14325",
+      "doi": null,
+      "title": "Improving Factuality and Reasoning in Language Models through Multiagent Debate",
+      "year": 2023,
+      "authors": [
+        "Yilun Du",
+        "Shuang Li",
+        "Antonio Torralba",
+        "Joshua B. Tenenbaum",
+        "Igor Mordatch"
+      ],
+      "url": "https://arxiv.org/abs/2305.14325",
+      "summaries": {
+        "ru": "Несколько экземпляров модели обмениваются ответами и уточняют их в нескольких раундах. Авторы сообщают об улучшении на своих задачах фактичности и рассуждения.",
+        "en": "Independent model instances exchange their answers and revise over several rounds. The authors report gains across their reasoning and factuality tasks."
+      },
+      "status": "include",
+      "origin": "Curated pilot",
+      "abstract": "These methods significantly enhance factuality and reasoning in language models",
+      "abstractIsExcerpt": true
+    },
+    {
+      "id": "pmlr:smit24a",
+      "arxiv": null,
+      "doi": null,
+      "title": "Should we be going MAD? A Look at Multi-Agent Debate Strategies for LLMs",
+      "year": 2024,
+      "authors": [
+        "Andries Petrus Smit",
+        "Nathan Grinsztajn",
+        "Paul Duckworth",
+        "Thomas D. Barrett",
+        "Arnu Pretorius"
+      ],
+      "url": "https://proceedings.mlr.press/v235/smit24a.html",
+      "summaries": {
+        "ru": "В тестах с выбором ответа дебаты без подбора настроек не дают стабильного выигрыша над self-consistency и ансамблями. Эффект зависит от настройки протокола.",
+        "en": "On the multiple-choice benchmark, debate does not consistently beat self-consistency and ensembles before tuning. Results depend on protocol settings."
+      },
+      "status": "include",
+      "origin": "Curated pilot",
+      "abstract": "do not reliably outperform other proposed prompting strategies",
+      "abstractIsExcerpt": true
+    },
+    {
+      "id": "arxiv:2509.05396",
+      "arxiv": "2509.05396",
+      "doi": null,
+      "title": "Talk Isn't Always Cheap: Understanding Failure Modes in Multi-Agent Debate",
+      "year": 2025,
+      "authors": [
+        "Andrea Wynn",
+        "Harsh Satija",
+        "Gillian Hadfield"
+      ],
+      "url": "https://arxiv.org/abs/2509.05396",
+      "summaries": {
+        "ru": "В разнородных группах агент с правильным ответом может принять ошибочный ответ собеседника. Разнообразие моделей само по себе не гарантирует сохранение правильной версии.",
+        "en": "In heterogeneous debates, initially correct agents can switch to incorrect answers after seeing peer reasoning. Model diversity alone does not ensure that the group retains the correct answer."
+      },
+      "status": "include",
+      "origin": "Curated pilot",
+      "abstract": "models frequently shift from correct to incorrect answers in response to peer reasoning",
+      "abstractIsExcerpt": true
+    },
+    {
+      "id": "arxiv:2606.01637",
+      "arxiv": "2606.01637",
+      "doi": null,
+      "title": "Easier to Mislead Than to Correct: Harmful and Beneficial Revision in LLM Conformity",
+      "year": 2026,
+      "authors": [
+        "Jiaming Qu",
+        "Lucheng Fu",
+        "Yibo Hu"
+      ],
+      "url": "https://arxiv.org/abs/2606.01637",
+      "summaries": {
+        "ru": "На симулированных ответах других агентов авторы разделяют полезные и вредные пересмотры. На выбор модели влияют согласие группы и ярлыки авторитета.",
+        "en": "With simulated peer responses, the study separates beneficial revisions from harmful ones. Peer agreement and authority labels can influence which answer the model adopts."
+      },
+      "status": "include",
+      "origin": "Curated pilot",
+      "abstract": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones",
+      "abstractIsExcerpt": true
+    },
+    {
+      "id": "arxiv:2610.35930",
+      "arxiv": "2610.35930",
+      "doi": null,
+      "title": "Who Convinced Whom? Tracing How LLMs Change Their Minds in Multi-Agent Systems",
+      "year": 2026,
+      "authors": [
+        "Arnesh Batra",
+        "Aniket Khandelwal",
+        "Jashn Khemani",
+        "Krish Thukral",
+        "Arush Gumber",
+        "Denis Federico Lim",
+        "Ujwal Kumar",
+        "Phan Xuan Tan"
+      ],
+      "url": "https://arxiv.org/abs/2610.35930",
+      "summaries": {
+        "ru": "Работа отслеживает влияние реплик по раундам. На разобранной подвыборке нечисловых задач единогласные ошибки встречались чаще, чем при рефлексии, при небольшом оценённом выигрыше над первоначальным голосованием.",
+        "en": "Tracks persuasion across debate rounds. On the fully parsed non-numeric subset, the abstract reports more unanimously wrong outcomes than in reflection despite small estimated gains over initial majority vote."
+      },
+      "status": "include",
+      "origin": "Curated pilot",
+      "abstract": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection",
+      "abstractIsExcerpt": true
+    },
+    {
+      "id": "arxiv:2305.11738",
+      "arxiv": "2305.11738",
+      "doi": null,
+      "title": "CRITIC: Large Language Models Can Self-Correct with Tool-Interactive Critiquing",
+      "year": 2023,
+      "authors": [
+        "Zhibin Gou",
+        "Zhihong Shao",
+        "Yeyun Gong",
+        "Yelong Shen",
+        "Yujiu Yang",
+        "Nan Duan",
+        "Weizhu Chen"
+      ],
+      "url": "https://arxiv.org/abs/2305.11738",
+      "summaries": {
+        "ru": "Модель проверяет и исправляет первоначальный ответ по сигналу от инструментов. Это контрольный вариант с доступом к данным извне обсуждения.",
+        "en": "Tool feedback is used to verify and revise the initial output. This provides a comparator with access to evidence outside the peer conversation."
+      },
+      "status": "external",
+      "origin": "Curated pilot"
+    },
+    {
+      "id": "arxiv:2310.01798",
+      "arxiv": "2310.01798",
+      "doi": null,
+      "title": "Large Language Models Cannot Self-Correct Reasoning Yet",
+      "year": 2023,
+      "authors": [
+        "Jie Huang",
+        "Xinyun Chen",
+        "Swaroop Mishra",
+        "Huaixiu Steven Zheng",
+        "Adams Wei Yu",
+        "Xinying Song",
+        "Denny Zhou"
+      ],
+      "url": "https://arxiv.org/abs/2310.01798",
+      "summaries": {
+        "ru": "В изученных задачах рассуждения самокоррекция без внешней обратной связи ненадёжна. Работа служит контрольной точкой для различия между исправленными и новыми ошибками.",
+        "en": "Intrinsic self-correction without external feedback is unreliable in the studied reasoning tasks. The study is a baseline for distinguishing corrections from introduced errors."
+      },
+      "status": "external",
+      "origin": "Curated pilot",
+      "abstract": "at times, their performance even degrades after self-correction",
+      "abstractIsExcerpt": true
+    },
+    {
+      "id": "arxiv:2610.22138",
+      "arxiv": "2610.22138",
+      "doi": null,
+      "title": "Believed but Not Said: Measuring Hidden Belief Collapse in Multi-Agent LLM Discussions",
+      "year": 2026,
+      "authors": [
+        "Liangjie Huang",
+        "Henry Peng Zou",
+        "Wei-Chieh Huang",
+        "Wooseong Yang",
+        "Yuwei Han",
+        "Philip S. Yu"
+      ],
+      "url": "https://arxiv.org/abs/2610.22138",
+      "summaries": {
+        "ru": "В фактическом обсуждении десяти агентов авторы разделяют публичные реплики и частные ответы после того, как часть агентов повторяет ошибочный вариант.",
+        "en": "In ten-agent factual discussions the authors compare public statements with private answers after some agents repeatedly assert a false answer."
+      },
+      "status": "inbox",
+      "origin": "Curated pilot"
+    },
+    {
+      "id": "arxiv:2503.13657",
+      "arxiv": "2503.13657",
+      "doi": null,
+      "title": "Why Do Multi-Agent LLM Systems Fail?",
+      "year": 2025,
+      "authors": [
+        "Mert Cemri",
+        "Melissa Z. Pan",
+        "Shuyi Yang",
+        "Lakshya A. Agrawal",
+        "Bhavya Chopra",
+        "Rishabh Tiwari",
+        "Kurt Keutzer",
+        "Aditya Parameswaran",
+        "Dan Klein",
+        "Kannan Ramchandran",
+        "Matei Zaharia",
+        "Joseph E. Gonzalez",
+        "Ion Stoica"
+      ],
+      "url": "https://arxiv.org/abs/2503.13657",
+      "summaries": {
+        "ru": "Таксономия MAST различает дефекты спецификации, несогласованность между агентами и проблемы проверки. Нужно определить место работы в узком обзоре распространения ошибок.",
+        "en": "The MAST taxonomy distinguishes specification, inter-agent misalignment, and verification failures across agent frameworks."
+      },
+      "status": "inbox",
+      "origin": "Curated pilot"
+    },
+    {
+      "id": "arxiv:2402.18272",
+      "arxiv": "2402.18272",
+      "doi": null,
+      "title": "Rethinking the Bounds of LLM Reasoning: Are Multi-Agent Discussions the Key?",
+      "year": 2024,
+      "authors": [
+        "Qineng Wang",
+        "Zihao Wang",
+        "Ying Su",
+        "Hanghang Tong",
+        "Yangqiu Song"
+      ],
+      "url": "https://arxiv.org/abs/2402.18272",
+      "summaries": {
+        "ru": "Сравнивает многоагентное обсуждение с усиленной одиночной моделью на задачах рассуждения.",
+        "en": "Re-evaluates multi-agent discussion against a strongly prompted single-agent baseline on reasoning tasks."
+      },
+      "status": "inbox",
+      "origin": "Curated pilot"
+    },
+    {
+      "id": "arxiv:2608.11624",
+      "arxiv": "2608.11624",
+      "doi": null,
+      "title": "Learning to Persuade Exposes How Easily LLMs Abandon Correct Beliefs",
+      "year": 2026,
+      "authors": [
+        "Nimet Beyza Bozdag",
+        "Emre Can Acikgoz",
+        "Gokhan Tur",
+        "Dilek Hakkani-Tür"
+      ],
+      "url": "https://arxiv.org/abs/2608.11624",
+      "summaries": {
+        "ru": "Изучает отказ моделей от правильного исходного ответа под влиянием оптимизированных убедительных сообщений.",
+        "en": "Studies abandonment of initially correct answers under optimized persuasive feedback."
+      },
+      "status": "inbox",
+      "origin": "Curated pilot"
+    }
+  ],
+  "links": [
+    {
+      "source": "arxiv:2305.14325",
+      "target": "pmlr:smit24a",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2305.14325",
+      "target": "arxiv:2509.05396",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2305.14325",
+      "target": "arxiv:2402.18272",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2509.05396",
+      "target": "arxiv:2606.01637",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2509.05396",
+      "target": "arxiv:2610.35930",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2606.01637",
+      "target": "arxiv:2610.35930",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2606.01637",
+      "target": "arxiv:2610.22138",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2606.01637",
+      "target": "arxiv:2608.11624",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2610.22138",
+      "target": "arxiv:2610.35930",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "pmlr:smit24a",
+      "target": "arxiv:2402.18272",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2305.11738",
+      "target": "arxiv:2310.01798",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2305.11738",
+      "target": "arxiv:2503.13657",
+      "kind": "related",
+      "origin": "Curated thematic relation"
+    },
+    {
+      "source": "arxiv:2509.05396",
+      "target": "arxiv:2305.14325",
+      "kind": "cites",
+      "origin": "References · arXiv:2509.05396v1"
+    }
+  ],
+  "reviews": {
+    "ru": {
+      "intro": "Стартовый концептуальный обзор о том, как ошибки переходят от одного LLM-агента к другому. Ранние результаты дебатов показывают выигрыш в некоторых постановках, а работы о выборе сильной базовой линии и конформности уточняют, когда обсуждение может закрепить ошибку. Корпус различает направление пересмотра, качество источника и независимость свидетельств. Карточки этого выпуска опираются на указанные аннотации и служат основой для полнотекстовой проверки.",
+      "title": "Устойчивость к распространению галлюцинаций",
+      "concepts": [
+        {
+          "id": "propagation",
+          "title": "Распространение ошибки",
+          "definition": "Ошибочный ответ становится входом для других агентов. Переход из верного ответа в ошибочный надо отслеживать по раундам: итоговая точность скрывает направление перехода.",
+          "aliases": [
+            "галлюцинации",
+            "распространение галлюцинаций",
+            "каскад",
+            "hallucination",
+            "cascading error",
+            "correct-to-wrong",
+            "harmful revision"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2509.05396",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2509.05396",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "В разнородных группах агент с правильным ответом может принять ошибочный ответ собеседника. Разнообразие моделей само по себе не гарантирует сохранение правильной версии.",
+              "quote": "models frequently shift from correct to incorrect answers in response to peer reasoning"
+            },
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "На симулированных ответах других агентов авторы разделяют полезные и вредные пересмотры. На выбор модели влияют согласие группы и ярлыки авторитета.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            },
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Работа отслеживает влияние реплик по раундам. На разобранной подвыборке нечисловых задач единогласные ошибки встречались чаще, чем при рефлексии, при небольшом оценённом выигрыше над первоначальным голосованием.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            }
+          ]
+        },
+        {
+          "id": "conformity",
+          "title": "Конформность агентов",
+          "definition": "Агенты могут перенять ответ других участников из-за согласия группы или воспринимаемого авторитета. Участники, видевшие одну и ту же реплику, дают зависимые свидетельства.",
+          "aliases": [
+            "социальное влияние",
+            "убедительность",
+            "peer agreement",
+            "authority bias",
+            "persuasion"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "На симулированных ответах других агентов авторы разделяют полезные и вредные пересмотры. На выбор модели влияют согласие группы и ярлыки авторитета.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            },
+            {
+              "paper": "arxiv:2509.05396",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2509.05396",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "В разнородных группах агент с правильным ответом может принять ошибочный ответ собеседника. Разнообразие моделей само по себе не гарантирует сохранение правильной версии.",
+              "quote": "models frequently shift from correct to incorrect answers in response to peer reasoning"
+            },
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Работа отслеживает влияние реплик по раундам. На разобранной подвыборке нечисловых задач единогласные ошибки встречались чаще, чем при рефлексии, при небольшом оценённом выигрыше над первоначальным голосованием.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            }
+          ]
+        },
+        {
+          "id": "unanimity",
+          "title": "Единогласная ошибка",
+          "definition": "Согласие группы может совпасть с ростом числа случаев, где все агенты ошиблись вместе. Для оценки устойчивости полезно отслеживать долю единогласных ошибок рядом с точностью.",
+          "aliases": [
+            "консенсус",
+            "согласие",
+            "unanimous wrong",
+            "wrong consensus",
+            "unanimity"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Работа отслеживает влияние реплик по раундам. На разобранной подвыборке нечисловых задач единогласные ошибки встречались чаще, чем при рефлексии, при небольшом оценённом выигрыше над первоначальным голосованием.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            },
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "На симулированных ответах других агентов авторы разделяют полезные и вредные пересмотры. На выбор модели влияют согласие группы и ярлыки авторитета.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            }
+          ]
+        },
+        {
+          "id": "debate",
+          "title": "Многоагентные дебаты",
+          "definition": "Модели обмениваются ответами и аргументами в нескольких раундах. Влияние взаимодействия проверяется сравнением с независимыми ответами и голосованием при сопоставимом бюджете.",
+          "aliases": [
+            "обсуждение",
+            "независимое голосование",
+            "majority vote",
+            "self-consistency",
+            "debate"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2305.14325",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2305.14325",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Несколько экземпляров модели обмениваются ответами и уточняют их в нескольких раундах. Авторы сообщают об улучшении на своих задачах фактичности и рассуждения.",
+              "quote": "These methods significantly enhance factuality and reasoning in language models"
+            },
+            {
+              "paper": "pmlr:smit24a",
+              "block": "abstract",
+              "url": "https://proceedings.mlr.press/v235/smit24a.html",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "В тестах с выбором ответа дебаты без подбора настроек не дают стабильного выигрыша над self-consistency и ансамблями. Эффект зависит от настройки протокола.",
+              "quote": "do not reliably outperform other proposed prompting strategies"
+            }
+          ]
+        },
+        {
+          "id": "grounding",
+          "title": "Внешняя проверка",
+          "definition": "Поиск или инструмент может дать отдельное свидетельство для проверки первоначального ответа. При сравнении систем стоит учитывать доступ к одним и тем же источникам.",
+          "aliases": [
+            "проверка источников",
+            "заземление",
+            "fact checking",
+            "grounding",
+            "tool feedback"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2305.11738",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2305.11738",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Модель проверяет и исправляет первоначальный ответ по сигналу от инструментов. Это контрольный вариант с доступом к данным извне обсуждения."
+            },
+            {
+              "paper": "arxiv:2310.01798",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2310.01798",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "В изученных задачах рассуждения самокоррекция без внешней обратной связи ненадёжна. Работа служит контрольной точкой для различия между исправленными и новыми ошибками.",
+              "quote": "at times, their performance even degrades after self-correction"
+            }
+          ]
+        },
+        {
+          "id": "measurement",
+          "title": "Переходы при пересмотре ответа",
+          "definition": "Фиксируются переходы ошибка → верный ответ и верный ответ → ошибка с указанием знаменателя. Такой профиль различает исправление и ухудшение даже при одинаковой конечной точности.",
+          "aliases": [
+            "метрики",
+            "полезный пересмотр",
+            "вредный пересмотр",
+            "beneficial revision",
+            "harmful revision"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2509.05396",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2509.05396",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "В разнородных группах агент с правильным ответом может принять ошибочный ответ собеседника. Разнообразие моделей само по себе не гарантирует сохранение правильной версии.",
+              "quote": "models frequently shift from correct to incorrect answers in response to peer reasoning"
+            },
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "На симулированных ответах других агентов авторы разделяют полезные и вредные пересмотры. На выбор модели влияют согласие группы и ярлыки авторитета.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            },
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Работа отслеживает влияние реплик по раундам. На разобранной подвыборке нечисловых задач единогласные ошибки встречались чаще, чем при рефлексии, при небольшом оценённом выигрыше над первоначальным голосованием.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "conformity",
+          "target": "propagation",
+          "label": "может усиливать"
+        },
+        {
+          "source": "propagation",
+          "target": "unanimity",
+          "label": "может приводить к"
+        },
+        {
+          "source": "measurement",
+          "target": "propagation",
+          "label": "позволяет измерять"
+        },
+        {
+          "source": "grounding",
+          "target": "conformity",
+          "label": "даёт сигнал для проверки"
+        },
+        {
+          "source": "debate",
+          "target": "conformity",
+          "label": "создаёт условия для"
+        },
+        {
+          "source": "measurement",
+          "target": "unanimity",
+          "label": "дополняет оценку"
+        }
+      ],
+      "notes": []
+    },
+    "en": {
+      "intro": "This pilot tracks how errors pass between LLM agents. Early debate studies report improvements in some settings. Work on stronger baselines and conformity clarifies when discussion can entrench an error. The review distinguishes the direction of revision, the source of evidence, and its independence. The current cards point to abstracts as a starting point for full-text verification.",
+      "title": "Resilience to hallucination propagation",
+      "concepts": [
+        {
+          "id": "propagation",
+          "title": "Error propagation",
+          "definition": "An incorrect answer becomes input to peers. Track correct-to-wrong transitions by round because final accuracy hides the direction of revision.",
+          "aliases": [
+            "галлюцинации",
+            "распространение галлюцинаций",
+            "каскад",
+            "hallucination",
+            "cascading error",
+            "correct-to-wrong",
+            "harmful revision"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2509.05396",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2509.05396",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "In heterogeneous debates, initially correct agents can switch to incorrect answers after seeing peer reasoning. Model diversity alone does not ensure that the group retains the correct answer.",
+              "quote": "models frequently shift from correct to incorrect answers in response to peer reasoning"
+            },
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "With simulated peer responses, the study separates beneficial revisions from harmful ones. Peer agreement and authority labels can influence which answer the model adopts.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            },
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Tracks persuasion across debate rounds. On the fully parsed non-numeric subset, the abstract reports more unanimously wrong outcomes than in reflection despite small estimated gains over initial majority vote.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            }
+          ]
+        },
+        {
+          "id": "conformity",
+          "title": "Agent conformity",
+          "definition": "Agents may adopt a peer's answer because of agreement or apparent authority. Agents who saw the same message provide dependent evidence.",
+          "aliases": [
+            "социальное влияние",
+            "убедительность",
+            "peer agreement",
+            "authority bias",
+            "persuasion"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "With simulated peer responses, the study separates beneficial revisions from harmful ones. Peer agreement and authority labels can influence which answer the model adopts.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            },
+            {
+              "paper": "arxiv:2509.05396",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2509.05396",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "In heterogeneous debates, initially correct agents can switch to incorrect answers after seeing peer reasoning. Model diversity alone does not ensure that the group retains the correct answer.",
+              "quote": "models frequently shift from correct to incorrect answers in response to peer reasoning"
+            },
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Tracks persuasion across debate rounds. On the fully parsed non-numeric subset, the abstract reports more unanimously wrong outcomes than in reflection despite small estimated gains over initial majority vote.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            }
+          ]
+        },
+        {
+          "id": "unanimity",
+          "title": "Unanimously wrong consensus",
+          "definition": "Group agreement can rise while more cases end with every agent wrong. Track the unanimously wrong rate alongside accuracy when evaluating robustness.",
+          "aliases": [
+            "консенсус",
+            "согласие",
+            "unanimous wrong",
+            "wrong consensus",
+            "unanimity"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Tracks persuasion across debate rounds. On the fully parsed non-numeric subset, the abstract reports more unanimously wrong outcomes than in reflection despite small estimated gains over initial majority vote.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            },
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "With simulated peer responses, the study separates beneficial revisions from harmful ones. Peer agreement and authority labels can influence which answer the model adopts.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            }
+          ]
+        },
+        {
+          "id": "debate",
+          "title": "Multi-agent debate",
+          "definition": "Models exchange answers and arguments over several rounds. Compare with independent sampling and voting at a comparable budget to estimate the benefit of interaction.",
+          "aliases": [
+            "обсуждение",
+            "независимое голосование",
+            "majority vote",
+            "self-consistency",
+            "debate"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2305.14325",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2305.14325",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Independent model instances exchange their answers and revise over several rounds. The authors report gains across their reasoning and factuality tasks.",
+              "quote": "These methods significantly enhance factuality and reasoning in language models"
+            },
+            {
+              "paper": "pmlr:smit24a",
+              "block": "abstract",
+              "url": "https://proceedings.mlr.press/v235/smit24a.html",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "On the multiple-choice benchmark, debate does not consistently beat self-consistency and ensembles before tuning. Results depend on protocol settings.",
+              "quote": "do not reliably outperform other proposed prompting strategies"
+            }
+          ]
+        },
+        {
+          "id": "grounding",
+          "title": "External verification",
+          "definition": "Search or tools can supply independent evidence to verify an initial answer. Compare systems with matched evidence access when possible.",
+          "aliases": [
+            "проверка источников",
+            "заземление",
+            "fact checking",
+            "grounding",
+            "tool feedback"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2305.11738",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2305.11738",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Tool feedback is used to verify and revise the initial output. This provides a comparator with access to evidence outside the peer conversation."
+            },
+            {
+              "paper": "arxiv:2310.01798",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2310.01798",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Intrinsic self-correction without external feedback is unreliable in the studied reasoning tasks. The study is a baseline for distinguishing corrections from introduced errors.",
+              "quote": "at times, their performance even degrades after self-correction"
+            }
+          ]
+        },
+        {
+          "id": "measurement",
+          "title": "Revision transition metrics",
+          "definition": "Measure wrong-to-correct and correct-to-wrong transitions with their denominators. These transitions separate correction from degradation even at the same final accuracy.",
+          "aliases": [
+            "метрики",
+            "полезный пересмотр",
+            "вредный пересмотр",
+            "beneficial revision",
+            "harmful revision"
+          ],
+          "evidence": [
+            {
+              "paper": "arxiv:2509.05396",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2509.05396",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "In heterogeneous debates, initially correct agents can switch to incorrect answers after seeing peer reasoning. Model diversity alone does not ensure that the group retains the correct answer.",
+              "quote": "models frequently shift from correct to incorrect answers in response to peer reasoning"
+            },
+            {
+              "paper": "arxiv:2606.01637",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2606.01637",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "With simulated peer responses, the study separates beneficial revisions from harmful ones. Peer agreement and authority labels can influence which answer the model adopts.",
+              "quote": "peer agreement makes it much easier to mislead initially correct models than to correct initially wrong ones"
+            },
+            {
+              "paper": "arxiv:2610.35930",
+              "block": "abstract",
+              "url": "https://arxiv.org/abs/2610.35930",
+              "kind": "abstract",
+              "status": "curated",
+              "claim": "Tracks persuasion across debate rounds. On the fully parsed non-numeric subset, the abstract reports more unanimously wrong outcomes than in reflection despite small estimated gains over initial majority vote.",
+              "quote": "increasing the rate of unanimous wrong answers by 3.1-7.4 percentage points relative to reflection"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "source": "conformity",
+          "target": "propagation",
+          "label": "can amplify"
+        },
+        {
+          "source": "propagation",
+          "target": "unanimity",
+          "label": "can lead to"
+        },
+        {
+          "source": "measurement",
+          "target": "propagation",
+          "label": "can quantify"
+        },
+        {
+          "source": "grounding",
+          "target": "conformity",
+          "label": "provides evidence to check"
+        },
+        {
+          "source": "debate",
+          "target": "conformity",
+          "label": "creates conditions for"
+        },
+        {
+          "source": "measurement",
+          "target": "unanimity",
+          "label": "complements evaluation of"
+        }
+      ],
+      "notes": []
+    }
+  }
+}

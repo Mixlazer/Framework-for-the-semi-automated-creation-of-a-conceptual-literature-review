@@ -1,0 +1,12 @@
+[tool.ruff]
+required-version = "==0.15.17"
+target-version = "py311"
+line-length = 108
+extend-exclude = ["dist", "node_modules"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "C4", "RUF", "S", "ARG", "PTH"]
+
+[tool.ruff.lint.per-file-ignores]
+"review/knowledge.py" = ["RUF001"] # Russian stop words and stemming rules.
+"tests/**" = ["S101", "S105", "S106"]
