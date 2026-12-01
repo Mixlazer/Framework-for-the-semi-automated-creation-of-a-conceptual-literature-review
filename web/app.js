@@ -156,7 +156,8 @@ function renderTop() {
       `<option value="${p.id}" ${p.id === view.project ? "selected" : ""}>${esc(p.id === view.project ? title() : p.title)}</option>`).join("")}</select>
     <nav class="top-tabs" aria-label="${esc(t("contents"))}">${pages.slice(0,3).map(p => `<a href="#${p}" ${view.page === p || view.page === "knowledge" && p === "index" ? 'aria-current="page"' : ""}>${esc(t(p))}</a>`).join("")}</nav>
     <div class="top-actions">${iconButton(t("newProject"),"plus","new-project")}
-    ${iconButton(t("theme"),view.theme === "light" ? "moon" : "sun","theme")}
+    <button class="theme-switch" type="button" role="switch" aria-checked="${view.theme === "dark"}" data-action="theme" aria-label="${esc(t("theme"))}" title="${esc(t("theme"))}">
+      <span class="theme-track"><span class="theme-thumb">${icon(view.theme === "dark" ? "moon" : "sun",11)}</span></span></button>
     ${iconButton(t("journal"),"journal","journal")}${iconButton(t("settings"),"gear","settings")}</div></div>`;
   top.querySelector("#project-picker").addEventListener("change", async event => {
     await switchProject(Number(event.target.value));
@@ -176,6 +177,7 @@ function render() {
   document.querySelector("#skip").textContent = t("skip");
   renderTop();
   const renderers = {board:renderBoard, library:renderPublications, index:renderIndex, knowledge:renderKnowledge};
+  content.parentElement.dataset.page = view.page;
   renderers[view.page]();
   document.querySelector("#footer").innerHTML = `<div class="foot-inner"><span>${esc(t("reviewTitle"))}</span>
     <a target="_blank" rel="noopener noreferrer" href="https://github.com/kraidiky/grokking-conceptual-review">Grokking Conceptual Review ${icon("external",12)}</a></div>`;
@@ -196,17 +198,18 @@ function renderBoard() {
   const controls = button(t("addPaper"),"plus","add") +
     (counts("include") ? button(t("researchCorpus"),"spark","build") : "") +
     button(t("find"),"search","find","primary");
-  content.innerHTML = `${sectionHead(t("sortTitle"),question(),controls,title())}
-    ${queue.length ? `<div class="mobile-decisions" aria-label="${esc(t("decision"))}">${buckets.map(b=>
+  content.innerHTML = `<section class="arena" aria-labelledby="board-heading">
+    <div class="board-toolbar"><h1 id="board-heading" class="visually-hidden">${esc(t("sortTitle"))}</h1>
+    <div class="page-actions">${controls}</div></div>
+    ${buckets.map(b => `<button type="button" class="bucket" data-direction="${b.direction}" data-status="${b.status}" aria-expanded="false" aria-controls="bucket-history" aria-label="${esc(t(b.status))}">
+    <span class="bucket-icon">${icon(b.icon,18)}</span><span class="bucket-copy"><strong>${esc(t(b.status))}</strong><small>${esc(t(b.status + "Help"))}</small></span><b class="bucket-count">${counts(b.status)}</b><span class="tray-slot" aria-hidden="true"></span></button>`).join("")}
+    <div class="deck">${deck}</div><section id="bucket-history" class="bucket-history" hidden></section>
+    ${jump("library","next")}
+    ${queue.length ? `<div class="mobile-decisions" aria-label="${esc(t("decision"))}">${buckets.map(b =>
       button(t(b.status),b.icon,"send","small",`data-status="${b.status}"`)).join("")}</div>` : ""}
-    <section class="arena" aria-label="${esc(t("sortTitle"))}">${buckets.map(b => `<button type="button" class="bucket" data-direction="${b.direction}" data-status="${b.status}" aria-expanded="false" aria-controls="bucket-history" aria-label="${esc(t(b.status))}">
-    <span class="bucket-icon">${icon(b.icon,18)}</span><span class="bucket-copy"><strong>${esc(t(b.status))}</strong><small>${esc(t(b.status + "Help"))}</small></span><b class="bucket-count">${counts(b.status)}</b></button>`).join("")}
-    <div class="deck">${deck}</div><section id="bucket-history" class="bucket-history" hidden></section></section>
     <div class="sort-footer"><span>${esc(t("awaiting"))} <strong>${queue.length}</strong> · ${esc(t("included"))} <strong>${counts("include")}</strong></span>
     <span class="key-hint">${esc(t("selectHint"))} <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd></span>
-    ${iconButton(t("undo"),"undo","undo",state.decisions.length ? "" : "disabled")}</div>
-
-    ${jump("library","next")}`;
+    ${iconButton(t("undo"),"undo","undo",state.decisions.length ? "" : "disabled")}</div></section>`;
   bindBuckets();
   bindDrag();
   bindTouchDecisions();
@@ -798,10 +801,14 @@ async function undo() {
   if (modal.open) openJournal();
   announce(t("undo"));
 }
+function applyTheme() {
+  document.documentElement.dataset.theme = view.theme;
+  document.querySelector('meta[name="theme-color"]').content = view.theme === "dark" ? "#191c1b" : "#f4f3ef";
+}
 function theme() {
   view.theme = view.theme === "light" ? "dark" : "light";
   remember("theme",view.theme);
-  document.documentElement.dataset.theme = view.theme;
+  applyTheme();
   renderTop();
   top.querySelector("[data-action=theme]")?.focus({preventScroll:true});
 }
@@ -865,7 +872,7 @@ window.addEventListener("hashchange", () => {
   window.scrollTo({top:0});
   content.focus({preventScroll:true});
 });
-document.documentElement.dataset.theme = view.theme;
+applyTheme();
 readHash();
 content.textContent = t("loading");
 loadProject().catch(error => {

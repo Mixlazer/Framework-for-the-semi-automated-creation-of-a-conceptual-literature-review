@@ -65,7 +65,32 @@ try {
   await page.getByRole("heading",{name:"Publication queue"}).waitFor();
   assert.equal(await page.locator("html").getAttribute("lang"),"en");
 
+  const switchTheme = page.getByRole("switch",{name:"Switch theme"});
+  const assertOutlines = async (target, selectors) => {
+    for (const selector of selectors) {
+      const border = await target.locator(selector).evaluate(element => {
+        const {borderLeftWidth, borderLeftStyle, borderLeftColor} = getComputedStyle(element);
+        return {width:borderLeftWidth, style:borderLeftStyle, color:borderLeftColor};
+      });
+      assert.equal(border.width,"1px",selector);
+      assert.equal(border.style,"solid",selector);
+      assert.notEqual(border.color,"rgba(0, 0, 0, 0)",selector);
+    }
+  };
+  const boardOutlines = ['.bucket[data-direction="left"]','.bucket[data-direction="right"]',".arena .jump.next"];
+  for (const [theme, background] of [["light","rgb(238, 237, 232)"],["dark","rgb(29, 32, 31)"]]) {
+    assert.equal(await switchTheme.getAttribute("aria-checked"), String(theme === "dark"));
+    assert.equal(await page.locator(".arena").evaluate(element=>getComputedStyle(element).backgroundColor),background);
+    await assertOutlines(page, boardOutlines);
+    await switchTheme.click();
+  }
+
   await page.locator(".jump.next").click();
+  await page.getByRole("heading",{name:"Publication graph",exact:true}).waitFor();
+  await assertOutlines(page, [".jump.prev", ".jump.next"]);
+  await page.locator(".jump.prev").click();
+  await page.getByRole("heading",{name:"Publication queue"}).waitFor();
+  await page.locator(".arena .jump.next").click();
   await page.getByRole("heading",{name:"Publication graph",exact:true}).waitFor();
   await page.locator('.graph-node[data-node="arxiv:2509.05396"] .node-dot').click();
   await page.locator("#paper-inspector").getByRole("heading",{name:/Talk Isn.t Always Cheap/i}).waitFor();
@@ -94,7 +119,7 @@ try {
   await page.getByRole("link",{name:"Show the knowledge graph"}).click();
   await page.getByRole("heading",{name:"Knowledge graph",exact:true}).waitFor();
   await page.locator(".graph-node").first().waitFor();
-  await page.getByRole("button",{name:"Switch theme"}).click();
+  await switchTheme.click();
   assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"knowledge.png"),fullPage:true});
   await page.setViewportSize({width:390,height:844});
@@ -139,6 +164,12 @@ try {
   }));
   let dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
+  await assertOutlines(phone, boardOutlines);
+  const hits = await phone.locator(".arena .jump.next").evaluate(element => {
+    const {x,y,width,height} = element.getBoundingClientRect();
+    return width >= 44 && height >= 44 && element.contains(document.elementFromPoint(x+width/2,y+height/2));
+  });
+  assert.equal(hits,true);
   const oldMobile=await phone.locator(".top-card h2").textContent();
   const touchBox=await phone.locator(".top-card h2").boundingBox();
   const touch = await mobile.newCDPSession(phone);
