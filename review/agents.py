@@ -1,0 +1,754 @@
+"""Local coding-agent adapters. Authentication stays inside each installed CLI."""
+
+import json
+import os
+import re
+import subprocess
+from collections.abc import Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from queue import Empty, Queue
+from tempfile import TemporaryDirectory
+from threading import Lock, Thread
+from time import monotonic
+
+from .store import dumps
+
+COMMANDS = {
+    "codex": ("codex",),
+    "claude": ("claude",),
+    "opencode": ("opencode",),
+    "cursor": ("cursor-agent", "agent"),
+    "antigravity": ("agy",),
+}
+LOCAL_RUNTIMES = {"lmstudio", "omlx"}
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+,=\[\]\-]{0,180}(?:#[A-Za-z0-9_-]{1,28})?")
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]+)?\b")
+CODEX_LOCK = Lock()
+KNOWN_NODE_ENTRIES = {
+    "codex": ("@openai/codex/bin/codex.js",),
+    "claude": ("@anthropic-ai/claude-code/cli.js",),
+    "opencode": ("@opencode/cli/bin/opencode", "opencode-ai/bin/opencode"),
+}
+INSTALL_DIRS = {
+    "codex": (".local/bin", ".codex/bin"),
+    "claude": (".local/bin", ".claude/bin"),
+    "opencode": (".local/bin", ".opencode/bin"),
+    "cursor": (".local/bin", ".cursor/bin", ".cursor/cli"),
+    "antigravity": (".local/bin", ".gemini/bin", ".gemini/antigravity-cli/bin"),
+}
+
+
+class ProviderError(RuntimeError):
+    def __init__(self, message, code="agent_error"):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Agent:
+    path: Path
+    prefix: tuple[str, ...]
+
+    def argv(self, *args):
+        return [*self.prefix, *args]
+
+
+def cli_name(provider):
+    return "opencode" if provider in LOCAL_RUNTIMES else provider
+
+
+def user_paths():
+    paths = os.get_exec_path()
+    if os.name == "nt":
+        import winreg
+
+        # A launcher started from the desktop may have an older copy of PATH.
+        for root, name in (
+            (winreg.HKEY_CURRENT_USER, "Environment"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ):
+            with suppress(OSError), winreg.OpenKey(root, name) as key:
+                value, _ = winreg.QueryValueEx(key, "Path")
+                paths.extend(os.path.expandvars(value).split(os.pathsep))
+        roaming = os.environ.get("APPDATA")
+        if roaming:
+            paths.append(str(Path(roaming) / "npm"))
+    return [
+        Path(value.strip('"')) for value in dict.fromkeys(paths) if Path(value.strip('"')).is_absolute()
+    ]
+
+
+def bundled_cursor(shim):
+    directory = shim.parent
+    versions = directory / "versions"
+    roots = [directory]
+    with suppress(OSError):
+        for folder in sorted(
+            versions.iterdir(),
+            key=lambda entry: tuple(map(int, re.findall(r"\d+", entry.name)[:4])),
+            reverse=True,
+        ):
+            roots.append(folder)
+    for root in roots:
+        node, index = root / "node.exe", root / "index.js"
+        if node.is_file() and index.is_file():
+            return Agent(shim, (str(node.resolve()), str(index.resolve())))
+    return None
+
+
+def resolve_agent(path, provider, paths):
+    if not path.is_absolute() or not path.is_file():
+        return None
+    if os.name != "nt":
+        return Agent(path, (str(path.resolve()),)) if os.access(path, os.X_OK) else None
+    if path.suffix.casefold() == ".exe":
+        return Agent(path, (str(path.resolve()),))
+    if path.suffix.casefold() != ".cmd":
+        return None
+    if provider == "cursor":
+        return bundled_cursor(path)
+    if provider == "opencode":
+        for package in ("@opencode/cli", "opencode-ai"):
+            native = path.parent / "node_modules" / package / "bin" / "opencode.exe"
+            if native.is_file():
+                return Agent(path, (str(native.resolve()),))
+    # Invoke known npm entry points with Node, so prompts never go through cmd.exe.
+    node = next((p / "node.exe" for p in [path.parent, *paths] if (p / "node.exe").is_file()), None)
+    if node:
+        for relative in KNOWN_NODE_ENTRIES.get(provider, ()):
+            script = path.parent / "node_modules" / relative
+            if script.is_file():
+                return Agent(path, (str(node.resolve()), str(script.resolve())))
+    return None
+
+
+def executable(provider):
+    provider = cli_name(provider)
+    paths = user_paths()
+    override = os.getenv(f"REVISION_{provider.upper()}_CLI")
+    if override:
+        return resolve_agent(Path(override).expanduser(), provider, paths)
+    home = Path.home()
+    roots = [*paths, *(home / relative for relative in INSTALL_DIRS[provider])]
+    if os.name == "nt" and os.getenv("LOCALAPPDATA"):
+        local = Path(os.environ["LOCALAPPDATA"])
+        roots.extend((local / "cursor-agent", local / "Programs" / "cursor-agent"))
+    suffixes = (".exe", ".cmd") if os.name == "nt" else ("",)
+    for name in COMMANDS[provider]:
+        for root in dict.fromkeys(roots):
+            for suffix in suffixes:
+                path = root / (name + suffix)
+                if name == "agent" and "cursor" not in str(path.resolve()).casefold():
+                    continue
+                agent = resolve_agent(path, provider, paths)
+                if agent:
+                    return agent
+    return None
+
+
+def agent_env(provider, agent, *, configured=False):
+    env = os.environ.copy()
+    for name in tuple(env):
+        normalized = name.upper()
+        is_key = normalized.endswith(("_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN"))
+        is_override = normalized.startswith(("CLAUDE_CODE_USE_", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL"))
+        if normalized.startswith("REVIEW_") or (not configured and (is_key or is_override)):
+            env.pop(name)
+    for key in (
+        "CODEX_API_KEY",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "AGY_ADC_AUTH",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+        "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+        "CLAUDECODE",
+        "OPENAI_ORG_ID",
+        "OPENAI_PROJECT_ID",
+        "CODEX_HOME_OVERRIDE",
+        "OPENCODE_CONFIG_CONTENT",
+        "OPENCODE_SERVER",
+        "OPENCODE_SERVER_URL",
+        "OPENCODE_ATTACH",
+    ):
+        env.pop(key, None)
+    localhost_exclusions = (env.get("NO_PROXY", ""), "localhost", "127.0.0.1", "::1")
+    env.update(NO_COLOR="1", CI="1", NO_PROXY=",".join(filter(None, localhost_exclusions)))
+    if os.name != "nt":
+        env["no_proxy"] = env["NO_PROXY"]
+    if provider == "cursor":
+        env["CURSOR_INVOKED_AS"] = agent.path.stem
+    return env
+
+
+def classify(message, fallback="Agent returned an error"):
+    text = ANSI.sub("", message).casefold()
+    if any(
+        marker in text
+        for marker in (
+            "rate limit",
+            "quota",
+            "usage limit",
+            "too many requests",
+            "insufficient credits",
+            "usage_limit",
+            "resource_exhausted",
+            "ratelimit",
+            "rate_limit",
+        )
+    ):
+        return ProviderError("The provider reported a quota or rate limit", "quota")
+    if any(
+        marker in text
+        for marker in (
+            "not logged in",
+            "unauthorized",
+            "sign in",
+            "401",
+            "authentication",
+            "login required",
+            "not authenticated",
+        )
+    ):
+        return ProviderError("Sign in to the local CLI and check the connection again", "login_required")
+    if any(
+        marker in text for marker in ("unknown option", "unexpected argument", "unrecognized arguments")
+    ):
+        return ProviderError("Update the selected CLI to a supported version", "incompatible")
+    return ProviderError(fallback)
+
+
+def run_cli(
+    argv: Sequence[str], *, cwd, env, input_text=None, timeout=180, allowed=(0,), include_stderr=False
+):
+    options = {
+        "cwd": cwd,
+        "env": env,
+        "capture_output": True,
+        "timeout": timeout,
+        "creationflags": subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+    }
+    if input_text is None:
+        options["stdin"] = subprocess.DEVNULL
+    else:
+        options["input"] = input_text.encode("utf-8")
+    try:
+        result = subprocess.run(argv, **options)  # noqa: S603 - fixed CLI and flags, prompt via stdin
+    except subprocess.TimeoutExpired as exc:
+        raise ProviderError("The local agent timed out", "timeout") from exc
+    except OSError as exc:
+        raise ProviderError("The local agent could not start", "not_installed") from exc
+    stdout = result.stdout.decode("utf-8-sig", errors="replace")
+    stderr = result.stderr.decode("utf-8-sig", errors="replace")
+    if result.returncode not in allowed:
+        raise classify(stderr + stdout, f"Agent exited with code {result.returncode}")
+    return stdout + stderr if include_stderr else stdout
+
+
+def json_object(raw):
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def json_events(raw):
+    for line in raw.splitlines():
+        event = json_object(line)
+        if event:
+            yield event
+
+
+def names(items):
+    return sorted({m for m in items if isinstance(m, str) and MODEL_ID.fullmatch(m)}, key=str.casefold)
+
+
+def extract_catalog(raw, provider):
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
+    if isinstance(value, dict):
+        value = value.get("models", value.get("data"))
+    if isinstance(value, list):
+        return names(
+            item if isinstance(item, str) else (item.get("id") or item.get("model") or item.get("value"))
+            for item in value
+            if isinstance(item, (dict, str))
+        )
+    candidates = []
+    for line in ANSI.sub("", raw).splitlines():
+        words = line.strip().lstrip("•*- ").split()
+        if not words:
+            continue
+        model = words[0]
+        if provider == "opencode" and "/" not in model:
+            continue
+        if provider != "opencode" and not (
+            "-" in model or any(c.isdigit() for c in model) or model == "auto"
+        ):
+            continue
+        candidates.append(model)
+    return names(candidates)
+
+
+def codex_catalog(agent, cwd, env):
+    messages = [
+        {
+            "id": 0,
+            "method": "initialize",
+            "params": {"clientInfo": {"name": "revision", "version": "0.3.0"}},
+        },
+        {"method": "initialized"},
+        {"id": 1, "method": "model/list", "params": {"limit": 100, "includeHidden": False}},
+    ]
+    queue = Queue()
+
+    def collect(stream):
+        for event in stream:
+            value = json_object(event)
+            if value.get("id") in (0, 1):
+                queue.put(value)
+        queue.put(None)
+
+    argv = agent.argv(
+        "app-server", "-c", 'model_provider="openai"', "-c", "sqlite_home=" + json.dumps(str(cwd))
+    )
+    with (
+        CODEX_LOCK,
+        subprocess.Popen(  # noqa: S603 - fixed Codex app-server command
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=cwd,
+            env=env,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        ) as proc,
+    ):
+        Thread(target=collect, args=(proc.stdout,), daemon=True).start()
+
+        def send(message):
+            proc.stdin.write(dumps(message) + "\n")
+            proc.stdin.flush()
+
+        def receive(ident):
+            deadline = monotonic() + 10
+            while monotonic() < deadline:
+                response = queue.get(timeout=max(0.01, deadline - monotonic()))
+                if response is None:
+                    break
+                if response.get("id") == ident and isinstance(response.get("result"), dict):
+                    return response["result"]
+            raise ProviderError("Codex did not return a model catalog", "catalog_unavailable")
+
+        try:
+            send(messages[0])
+            receive(0)
+            send(messages[1])
+            send(messages[2])
+            return names(item.get("model") or item.get("id") for item in receive(1).get("data", []))
+        except (Empty, BrokenPipeError) as exc:
+            raise ProviderError("Codex did not return a model catalog", "catalog_unavailable") from exc
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+CLAUDE_ARGS = (
+    "--print",
+    "--tools",
+    "",
+    "--strict-mcp-config",
+    "--mcp-config",
+    '{"mcpServers":{}}',
+    "--setting-sources",
+    "user",
+    "--settings",
+    '{"disableAllHooks":true}',
+    "--no-session-persistence",
+)
+
+
+def claude_catalog(call):
+    request = {"type": "control_request", "request_id": "models", "request": {"subtype": "list_models"}}
+    try:
+        raw = call(
+            *CLAUDE_ARGS,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            input_text=dumps(request) + "\n",
+            timeout=12,
+        )
+        for event in json_events(raw):
+            response = event.get("response", {})
+            if event.get("type") == "control_response" and response.get("request_id") == "models":
+                data = response.get("response")
+                if isinstance(data, dict):
+                    models = extract_catalog(dumps(data), "claude")
+                    if models:
+                        return models, "catalog"
+    except ProviderError:
+        pass
+    return ["sonnet", "opus", "haiku"], "aliases"
+
+
+def opencode_accounts(raw):
+    # V2 exposes only credential metadata. Mixed credentials for one provider are ambiguous.
+    try:
+        integrations = json.loads(raw)
+    except ValueError:
+        integrations = None
+    if isinstance(integrations, list):
+        return {
+            item["id"]
+            for item in integrations
+            if isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item.get("connections")
+            and all(
+                c.get("type") == "credential" and c.get("method") == "oauth" and not c.get("status")
+                for c in item["connections"]
+            )
+        }
+    # V1 prints the provider display name followed by its credential type.
+    aliases = {
+        "openai": "openai",
+        "chatgpt": "openai",
+        "github copilot": "github-copilot",
+        "opencode": "opencode",
+        "opencode go": "opencode-go",
+    }
+    result = set()
+    for line in ANSI.sub("", raw).splitlines():
+        match = re.search(
+            r"\b(openai|chatgpt|github copilot|opencode go|opencode)\s+(?:\(\s*)?oauth\b", line, re.I
+        )
+        if match:
+            result.add(aliases[match.group(1).casefold()])
+    return result
+
+
+def agy_cloud_profile(env):
+    # This file is CLI configuration, not the credential store. Only classify the routing fields.
+    path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+    if env.get("AGY_CONFIG_DIR") or env.get("GEMINI_CLI_HOME") or env.get("ANTIGRAVITY_CLI_HOME"):
+        return True
+    if not path.is_file():
+        return False
+    try:
+        settings = json_object(path.read_text(encoding="utf-8"))
+    except OSError:
+        return True
+    return bool(settings.get("gcp") or settings.get("modelProvider") == "gemini")
+
+
+class CliSession:
+    def __init__(self, provider, agent, cwd, *, configured=False):
+        self.provider = cli_name(provider)
+        self.agent = agent
+        self.cwd = cwd
+        self.configured = configured
+        self.env = agent_env(self.provider, agent, configured=configured)
+        self.version = ""
+        self.major = 0
+
+    def call(self, *args, **kwargs):
+        return run_cli(self.agent.argv(*args), cwd=self.cwd, env=self.env, **kwargs)
+
+    def check_version(self):
+        raw = self.call("--version", timeout=8)
+        match = VERSION.search(raw)
+        if match:
+            self.version = match.group()
+            self.major = int(self.version.split(".", 1)[0])
+        if self.provider == "opencode" and not self.major:
+            raise ProviderError("Could not identify the OpenCode CLI version", "incompatible")
+
+    def opencode(self, *args, **kwargs):
+        extended = (*args, "--standalone") if self.major >= 2 else args
+        return self.call(*extended, **kwargs)
+
+    def status(self, *, models=False):
+        provider = self.provider
+        if provider == "opencode":
+            return self.opencode_status(models)
+        if provider == "codex":
+            text = self.call("login", "status", timeout=12, allowed=(0, 1), include_stderr=True)
+            if "using chatgpt" not in text.casefold():
+                return (
+                    ("other_account" if "api key" in text.casefold() else "login_required"),
+                    [],
+                    "unavailable",
+                )
+            if models:
+                return "account", codex_catalog(self.agent, self.cwd, self.env), "catalog"
+        elif provider == "claude":
+            value = json_object(self.call("auth", "status", timeout=12, allowed=(0, 1)))
+            if value.get("authMethod") != "claude.ai" or value.get("apiProvider") not in (
+                None,
+                "firstParty",
+            ):
+                return ("other_account" if value.get("loggedIn") else "login_required"), [], "unavailable"
+            if models:
+                choices, mode = claude_catalog(self.call)
+                return "account", choices, mode
+        elif provider == "cursor":
+            try:
+                raw = self.call("status", "--format", "json", timeout=12, allowed=(0, 1))
+            except ProviderError as exc:
+                if exc.code != "incompatible":
+                    raise
+                raw = self.call("status", timeout=12, allowed=(0, 1))
+            value = json_object(raw)
+            if not (
+                value.get("isAuthenticated") is True
+                or value.get("status") == "authenticated"
+                or "logged in as" in raw.casefold()
+            ):
+                return "login_required", [], "unavailable"
+            if models:
+                try:
+                    raw = self.call("models", timeout=15)
+                except ProviderError as exc:
+                    if exc.code in ("quota", "login_required"):
+                        raise
+                    raw = self.call("--list-models", timeout=15)
+                return "account", extract_catalog(raw, provider), "catalog"
+        elif provider == "antigravity":
+            if agy_cloud_profile(self.env):
+                return "other_account", [], "unavailable"
+            choices = extract_catalog(self.call("models", timeout=18), provider)
+            if not choices:
+                return "login_required", [], "unavailable"
+            return "account", choices, "catalog"
+        return "account", [], "unavailable"
+
+    def opencode_status(self, models):
+        self.check_version()
+        if self.configured:
+            catalog = self.opencode("models", timeout=20) if models else ""
+            return "configured", extract_catalog(catalog, "opencode"), "catalog"
+        flags = ("--format", "json") if self.major >= 2 else ()
+        accounts = opencode_accounts(self.opencode("auth", "list", *flags, timeout=18))
+        if not accounts:
+            return "login_required", [], "unavailable"
+        if not models:
+            return "account", accounts, "catalog"
+        catalog = self.opencode("models", timeout=20)
+        return (
+            "account",
+            [m for m in extract_catalog(catalog, "opencode") if m.split("/")[0] in accounts],
+            "catalog",
+        )
+
+    def submit(self, provider, model, prompt, *, local=None):
+        if provider in LOCAL_RUNTIMES:
+            self.check_version()
+        else:
+            status, accounts, _ = self.status()
+            if status not in ("account", "configured"):
+                raise ProviderError(
+                    "The selected CLI has no verified subscription login. Check its connection in Settings.",
+                    status,
+                )
+            if provider == "opencode" and not self.configured and model.split("/")[0] not in accounts:
+                raise ProviderError(
+                    "Choose an OpenCode model from a verified OAuth connection", "other_account"
+                )
+        model_args = ("--model", model) if model else ()
+        if provider == "codex":
+            with CODEX_LOCK, TemporaryDirectory(prefix="revision-codex-") as sqlite_home:
+                return self.call(
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "-c",
+                    'approval_policy="never"',
+                    "-c",
+                    'model_provider="openai"',
+                    "-c",
+                    "sqlite_home=" + json.dumps(sqlite_home),
+                    "--json",
+                    *model_args,
+                    "-",
+                    input_text=prompt,
+                )
+        if provider == "claude":
+            return self.call(*CLAUDE_ARGS, "--output-format", "json", *model_args, input_text=prompt)
+        if provider == "cursor":
+            return self.call(
+                "--print",
+                "--mode",
+                "ask",
+                "--trust",
+                "--output-format",
+                "json",
+                *model_args,
+                input_text=prompt,
+            )
+        if provider == "antigravity":
+            message = {"event": "user", "message": {"content": prompt}}
+            return self.call(
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--disable-slash-commands",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                *model_args,
+                input_text=dumps(message) + "\n",
+            )
+        return self.run_opencode(model, prompt, local)
+
+    def run_opencode(self, model, prompt, local):
+        if "/" not in model and local is None:
+            raise ProviderError("Choose the exact OpenCode provider/model ID", "model_required")
+        config = {"model": model}
+        if self.major >= 2:
+            config.update(
+                permissions=[{"action": "*", "resource": "*", "effect": "deny"}],
+                policies=[{"action": "tool.use", "resource": "*", "effect": "deny"}],
+                agents={name: {"model": model} for name in ("title", "compaction")},
+            )
+        else:
+            config.update(permission={"*": "deny"}, share="disabled", small_model=model)
+        if local is not None:
+            model_id = model
+            model = f"revision-local/{model_id}"
+            base, key = local
+            entry = {"name": "Revision local inference", "models": {model_id: {"name": model_id}}}
+            settings = {"baseURL": base, "apiKey": key}
+            if self.major >= 2:
+                entry.update(package="@opencode/ai/providers/openai-compatible", settings=settings)
+                config["providers"] = {"revision-local": entry}
+                config["agents"] = {name: {"model": model} for name in ("title", "compaction")}
+            else:
+                entry.update(npm="@ai-sdk/openai-compatible", options=settings)
+                config.update(
+                    provider={"revision-local": entry},
+                    enabled_providers=["revision-local"],
+                    small_model=model,
+                )
+        config["model"] = model
+        self.env.update(
+            OPENCODE_CONFIG_CONTENT=dumps(config),
+            OPENCODE_CONFIG_PROJECT_DISABLE="1",
+            OPENCODE_DISABLE_SHARE="1",
+            OPENCODE_DISABLE_LSP_DOWNLOAD="1",
+            OPENCODE_DISABLE_AUTOCOMPACT="1",
+        )
+        return self.opencode("run", "--format", "json", "--model", model, input_text=prompt)
+
+
+def cli_catalog(route):
+    key = route["provider"]
+    agent = executable(key)
+    if not agent:
+        return {"available": False, "models": [], "mode": "not_installed", "auth": "not_installed"}
+    cli = None
+    try:
+        with TemporaryDirectory(prefix="revision-catalog-") as cwd:
+            cli = CliSession(key, agent, cwd, configured=route.get("auth") == "configured")
+            if key != "opencode":
+                cli.check_version()
+            auth, models, mode = cli.status(models=True)
+    except (OSError, ProviderError) as exc:
+        code = exc.code if isinstance(exc, ProviderError) else "catalog_unavailable"
+        return {
+            "available": True,
+            "models": [],
+            "auth": code,
+            "mode": "unavailable",
+            "version": cli.version if cli else "",
+        }
+    return {"available": True, "models": models, "auth": auth, "mode": mode, "version": cli.version}
+
+
+def open_login(provider):
+    commands = {
+        "codex": ("login",),
+        "claude": ("auth", "login"),
+        "opencode": ("auth", "login"),
+        "cursor": ("login",),
+        "antigravity": (),
+    }
+    if provider not in commands or os.name != "nt":
+        raise ValueError("This agent cannot open a sign-in terminal here")
+    agent = executable(provider)
+    if not agent:
+        raise ValueError("Install the selected CLI before signing in")
+    env = agent_env(provider, agent)
+    env.pop("CI", None)
+    subprocess.Popen(  # noqa: S603 - fixed login command, launched only by the local user
+        agent.argv(*commands[provider]),
+        cwd=Path.home(),
+        env=env,
+        creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
+
+
+def normalized_output(stdout, provider):
+    if provider == "codex":
+        lines = []
+        for event in json_events(stdout):
+            kind, item = event.get("type"), event.get("item", {})
+            if kind in ("error", "turn.failed"):
+                raise classify(dumps(event))
+            if kind == "item.completed" and item.get("type") == "agent_message":
+                lines.append(item["text"])
+        return lines[-1] if lines else ""
+    if provider in {"opencode", *LOCAL_RUNTIMES}:
+        parts = []
+        for event in json_events(stdout):
+            if event.get("type") == "error":
+                raise classify(dumps(event))
+            if event.get("type") == "text":
+                parts.append(event.get("part", {}).get("text", ""))
+        return "".join(parts)
+    result = json_object(stdout)
+    if provider == "antigravity" and not result:
+        result = next((e.get("result", {}) for e in json_events(stdout) if e.get("event") == "result"), {})
+    if not result:
+        return ""
+    if (
+        result.get("is_error")
+        or result.get("success") is False
+        or str(result.get("status", "")).casefold() in {"error", "max_turns", "cancelled", "timeout"}
+    ):
+        raise classify(dumps(result))
+    for key in ("structured_output", "result", "response", "output", "text"):
+        value = result.get(key)
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict):
+            return value["text"] if isinstance(value.get("text"), str) else dumps(value)
+    return dumps(result)
+
+
+def run_agent(route, prompt, *, cwd=None, local=None):
+    provider, model = route["provider"], route["model"]
+    agent = executable(provider)
+    if not agent:
+        raise ProviderError("Install the selected CLI and refresh its connection", "not_installed")
+    with TemporaryDirectory(prefix="revision-run-") as fallback:
+        session = CliSession(provider, agent, cwd or fallback, configured=route.get("auth") == "configured")
+        answer = normalized_output(session.submit(provider, model, prompt, local=local), provider)
+    if not answer.strip():
+        raise ProviderError("The agent returned no structured response", "empty_response")
+    return answer

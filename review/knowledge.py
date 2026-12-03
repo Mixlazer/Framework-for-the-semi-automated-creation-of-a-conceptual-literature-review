@@ -134,7 +134,11 @@ def rank_discovery(papers, config, route, query):
         for p in candidates
     ]
     result = providers.generate(
-        route, PROMPTS["rank"], {"question": localized_question(config), "papers": data}, language
+        route,
+        PROMPTS["rank"],
+        {"question": localized_question(config), "papers": data},
+        language,
+        cwd=config.get("workspace"),
     )
     ranked, by_id = {}, {p["id"]: p for p in candidates}
     for row in rows(result, "papers"):
@@ -289,6 +293,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
             PROMPTS["extract"],
             {"question": question, "title": paper["title"], "sourceKind": source["kind"], "blocks": blocks},
             language,
+            cwd=config.get("workspace"),
         )
         claims.extend(validated_claims(out, paper, source))
         inspected.append(paper["id"])
@@ -300,7 +305,9 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     verified = {}
     for start in range(0, len(claims), 9):
         batch = claims[start : start + 9]
-        out = providers.generate(verify_route, PROMPTS["verify"], {"claims": batch}, language)
+        out = providers.generate(
+            verify_route, PROMPTS["verify"], {"claims": batch}, language, cwd=config.get("workspace")
+        )
         allowed = {claim["id"] for claim in batch}
         for row in rows(out, "verdicts"):
             ident, status = string(row.get("id"), 300), row.get("status")
@@ -317,7 +324,11 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
         raise providers.ProviderError("No extracted evidence was supported by the verification route")
     progress("synthesize", 88)
     out = providers.generate(
-        verify_route, PROMPTS["synthesize"], {"question": question, "claims": accepted}, language
+        verify_route,
+        PROMPTS["synthesize"],
+        {"question": question, "claims": accepted},
+        language,
+        cwd=config.get("workspace"),
     )
     review = generated_review(out, accepted, config)
     progress("audit", 95)
@@ -326,6 +337,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
         PROMPTS["audit"],
         {"concepts": review["concepts"], "edges": review["edges"], "intro": review["intro"]},
         language,
+        cwd=config.get("workspace"),
     )
     accepted_ids = audit.get("concepts", [])
     kept = {i for i in accepted_ids if isinstance(i, str)} if isinstance(accepted_ids, list) else set()
@@ -593,7 +605,11 @@ def answer_query(config, query, result):
     if not result["citations"]:
         return {"answer": "", "citations": []}
     answer = providers.generate(
-        route, PROMPTS["answer"], {"question": query, "sources": result["citations"]}, language
+        route,
+        PROMPTS["answer"],
+        {"question": query, "sources": result["citations"]},
+        language,
+        cwd=config.get("workspace"),
     )
     text = string(answer.get("answer"), 4200)
     indices = sorted({int(x) for x in re.findall(r"\[(\d{1,3})\]", text)})

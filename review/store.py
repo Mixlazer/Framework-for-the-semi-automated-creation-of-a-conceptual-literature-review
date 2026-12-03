@@ -57,6 +57,10 @@ class Store:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
             db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
+            if "workspace" not in columns:
+                db.execute("ALTER TABLE projects ADD COLUMN workspace TEXT")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS project_workspace ON projects(workspace)")
             db.execute(
                 "UPDATE jobs SET state='failed',data=? WHERE state IN ('queued','running')",
                 (dumps({"code": "interrupted"}),),

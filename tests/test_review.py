@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from review import knowledge, providers, sources
+from review import agents, knowledge, providers, sources
 from review.server import App, Server
 from review.store import Store, source_blocks
 
@@ -206,37 +206,45 @@ class ReviewTests(unittest.TestCase):
 
     def test_provider_protocols(self):
         self.assertEqual(
-            providers.normalized_output(
+            agents.normalized_output(
                 '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}', "codex"
             ),
             "ok",
         )
         self.assertEqual(
-            providers.normalized_output(
+            agents.normalized_output(
                 '{"type":"text","part":{"text":"a"}}\n{"type":"text","part":{"text":"b"}}', "opencode"
             ),
             "ab",
         )
         for provider in ("claude", "cursor", "antigravity"):
-            self.assertEqual(providers.normalized_output('{"result":"ok"}', provider), "ok")
+            self.assertEqual(agents.normalized_output('{"result":"ok"}', provider), "ok")
         self.assertEqual(
-            providers.extract_catalog("openai/model-a\nprovider/model-b\n", "opencode"),
+            agents.extract_catalog("openai/model-a\nprovider/model-b\n", "opencode"),
             ["openai/model-a", "provider/model-b"],
         )
         with self.assertRaises(ValueError):
             providers.validate_route({"provider": "lmstudio", "baseUrl": "https://outside.test/v1"})
+        agent = agents.Agent(Path("/testing/bin"), ("/testing/bin",))
         with (
-            patch.object(providers, "executable", return_value="/testing/bin"),
-            patch.object(providers, "run_cli", return_value='{"type":"text","part":{"text":"ok"}}') as run,
+            patch.object(agents, "executable", return_value=agent),
+            patch.object(
+                agents,
+                "run_cli",
+                side_effect=[
+                    "1.2.3",
+                    '{"type":"text","part":{"text":"ok"}}',
+                ],
+            ) as run,
         ):
             self.assertEqual(
                 providers.run_model({"provider": "lmstudio", "model": "small-local"}, "prompt"), "ok"
             )
             cfg = json.loads(run.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
-            self.assertEqual(cfg["enabled_providers"], ["review-local"])
-            self.assertEqual(cfg["model"], "review-local/small-local")
+            self.assertEqual(cfg["enabled_providers"], ["revision-local"])
+            self.assertEqual(cfg["model"], "revision-local/small-local")
             self.assertEqual(cfg["small_model"], cfg["model"])
-            self.assertIn("review-local/small-local", run.call_args.args[0])
+            self.assertIn("revision-local/small-local", run.call_args.args[0])
 
     def test_live_http_model_routes_language_retrieval_and_export(self):
         mock = ThreadingHTTPServer(("127.0.0.1", 0), MockModel)

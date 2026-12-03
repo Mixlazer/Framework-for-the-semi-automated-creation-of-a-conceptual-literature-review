@@ -1,0 +1,148 @@
+import json
+import os
+import sqlite3
+import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from review import agents, providers
+from review.server import App
+from review.store import SCHEMA
+
+OPENCODE_FIXTURE = """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.0.12")
+elif args[:2] == ["auth", "list"]:
+    assert "--standalone" in args
+    print(json.dumps([
+        {"id":"openai","connections":[{"type":"credential","method":"oauth"}]},
+        {"id":"paid","connections":[{"type":"credential","method":"key"}]},
+    ]))
+elif args[0] == "models":
+    assert "--standalone" in args
+    print("openai/test-model\\npaid/expensive")
+elif args[0] == "run":
+    assert "--standalone" in args
+    info = {
+        "prompt":sys.stdin.buffer.read().decode('utf-8'),
+        "cwd":str(Path.cwd()),
+        "model":args[args.index("--model")+1],
+        "hasKey":"OPENAI_API_KEY" in os.environ,
+        "config":json.loads(os.environ["OPENCODE_CONFIG_CONTENT"]),
+    }
+    print(json.dumps({"type":"text","part":{"text":json.dumps(info)}}))
+else:
+    raise SystemExit(2)
+"""
+
+
+class Agents(unittest.TestCase):
+    def test_opencode_account_and_local_routes_use_the_same_real_process_boundary(self):
+        with TemporaryDirectory() as root:
+            folder = Path(root) / "Данные проекта"
+            folder.mkdir()
+            script = folder / "test_cli.py"
+            script.write_text(OPENCODE_FIXTURE, encoding="utf-8")
+            cli = agents.Agent(script, (sys.executable, str(script)))
+            with (
+                patch.object(agents, "executable", return_value=cli),
+                patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-key"}),
+            ):
+                options = providers.catalog({"provider": "opencode"})
+                self.assertEqual(options["auth"], "account")
+                self.assertEqual(options["models"], ["openai/test-model"])
+                payload = 'Кириллица: "\n' * 1600
+                result = json.loads(
+                    providers.run_model(
+                        {"provider": "opencode", "model": "openai/test-model"}, payload, cwd=folder
+                    )
+                )
+                self.assertEqual(result["prompt"], payload)
+                self.assertEqual(result["cwd"], str(folder.resolve()))
+                self.assertFalse(result["hasKey"])
+                self.assertEqual(result["config"]["permissions"][0]["effect"], "deny")
+                with self.assertRaises(providers.ProviderError) as error:
+                    providers.run_model({"provider": "opencode", "model": "paid/expensive"}, "test")
+                self.assertEqual(error.exception.code, "other_account")
+                configured = json.loads(
+                    providers.run_model(
+                        {"provider": "opencode", "model": "paid/expensive", "auth": "configured"}, "test"
+                    )
+                )
+                self.assertEqual(configured["model"], "paid/expensive")
+                self.assertTrue(configured["hasKey"])
+                local = json.loads(
+                    providers.run_model(
+                        {"provider": "omlx", "baseUrl": "http://127.0.0.1:8001/v1", "model": "some/model"},
+                        "test",
+                    )
+                )
+                self.assertEqual(local["model"], "revision-local/some/model")
+                runtime = local["config"]["providers"]["revision-local"]
+                self.assertEqual(runtime["settings"]["baseURL"], "http://127.0.0.1:8001/v1")
+                self.assertFalse(local["hasKey"])
+
+    def test_codex_recognizes_native_status_on_stderr_and_rejects_api_login(self):
+        cli = agents.Agent(Path("/fixture-codex"), ("fixture-codex",))
+        for text, expected in (
+            ("Logged in using ChatGPT\n", "account"),
+            ("Logged in using an API key\n", "other_account"),
+            ("Not logged in\n", "login_required"),
+        ):
+            with patch.object(agents, "run_cli", return_value=text) as run:
+                self.assertEqual(agents.CliSession("codex", cli, ".").status()[0], expected)
+                self.assertTrue(run.call_args.kwargs["include_stderr"])
+
+    def test_native_json_before_any_plain_text_uses_structured_terminal_result(self):
+        stream = (
+            '{"event":"session_started"}\n{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'
+        )
+        self.assertEqual(agents.normalized_output(stream, "antigravity"), "ok")
+        with self.assertRaisesRegex(providers.ProviderError, "quota"):
+            agents.normalized_output('{"type":"error","error":{"message":"rate limit"}}', "opencode")
+
+    def test_opencode_does_not_infer_the_active_method_when_a_provider_has_mixed_connections(self):
+        self.assertEqual(
+            agents.opencode_accounts(
+                '[{"id":"openai","connections":[{"type":"credential","method":"oauth"},'
+                '{"type":"credential","method":"key"}]}]'
+            ),
+            set(),
+        )
+
+
+class Workspaces(unittest.TestCase):
+    def test_migration_and_concurrent_projects_keep_existing_folders(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            existing = root / "_NUL"
+            existing.mkdir()
+            (existing / "reader.txt").write_text("original", encoding="utf-8")
+            db_path = root / "old.sqlite"
+            with sqlite3.connect(db_path) as db:
+                db.executescript(SCHEMA)
+                db.execute("INSERT INTO projects(title,question,language) VALUES('Existing','Test','en')")
+            app = App(db_path, workspace_root=root)
+            try:
+                self.assertIsNone(app.get("/api/state", {"project": ["1"]})["project"]["workspace"])
+                params = {"title": "NUL", "language": "en", "parentFolder": str(root)}
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    created = list(pool.map(app.new_project, (params, params)))
+                paths = {Path(p["workspace"]) for p in created}
+                self.assertEqual(paths, {root / "_NUL (2)", root / "_NUL (3)"})
+                self.assertEqual((existing / "reader.txt").read_text(encoding="utf-8"), "original")
+                for path in paths:
+                    self.assertEqual(
+                        sorted(p.name for p in path.iterdir()),
+                        ["index.md", "project.json", "publications.json"],
+                    )
+                with self.assertRaisesRegex(ValueError, "absolute"):
+                    app.new_project({**params, "parentFolder": "relative/unsafe"})
+            finally:
+                app.pool.shutdown()

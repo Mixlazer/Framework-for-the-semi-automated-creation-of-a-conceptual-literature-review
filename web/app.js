@@ -18,6 +18,16 @@ const providerNames = {
   builtin:"builtin", codex:"Codex CLI", claude:"Claude Code", opencode:"OpenCode", cursor:"Cursor",
   antigravity:"Google Antigravity", api:"api", lmstudio:"LM Studio · OpenCode", omlx:"oMLX · OpenCode",
 };
+const releasePage = "https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases";
+const cliHelp = {
+  codex:["codex login","https://learn.chatgpt.com/docs/cli"],
+  claude:["claude auth login","https://code.claude.com/docs/en/setup"],
+  opencode:["opencode auth login","https://opencode.ai/docs/cli/providers/"],
+  cursor:["agent login","https://cursor.com/docs/cli/overview"],
+  antigravity:["agy","https://antigravity.google/docs/cli/install/"],
+};
+const localProviders = new Set(["lmstudio","omlx"]);
+const catalogRequests = new WeakMap();
 const providerUrls = {lmstudio:"http://127.0.0.1:1234/v1", omlx:"http://127.0.0.1:8000/v1"};
 const brandIcons = new Set(["codex","claude","opencode","cursor","antigravity","lmstudio","omlx"]);
 const themeSystem = matchMedia("(prefers-color-scheme: dark)");
@@ -54,6 +64,8 @@ const description = p => p.summaries?.[view.language] || p.abstract || p.summari
 const title = () => config().localizedTitle?.[view.language] || state?.project.title || "";
 const question = () => config().localizedQuestion?.[view.language] || state?.project.question || "";
 const hosted = () => state?.capabilities?.hosted === true;
+const desktop = () => state?.capabilities?.nativeDesktop === true;
+const localProjects = () => state?.capabilities?.localProjects === true;
 const supportedProviders = () => hosted() ? ["builtin","api"] : Object.keys(providerNames);
 const supportedEmbedders = () => state?.capabilities?.embeddings || ["lexical","e5","frida"];
 const canVerify = () => config().verify?.provider && config().verify.provider !== "builtin";
@@ -93,6 +105,7 @@ async function api(path, body=null, params={}) {
     error.status = response.status;
     throw error;
   }
+  if (data.workspaceWarning) announce(t("workspaceWarning"),6800);
   return data;
 }
 
@@ -528,23 +541,24 @@ function labeled(key, field, attrs="", value="", element="input") {
   return `<label class="form-label">${esc(t(key))}${element === "textarea" ? opening + ">" + esc(value) + "</textarea>" :
     opening + ` value="${esc(value)}">`}</label>`;
 }
-function formFooter(label) {
-  return `<div class="modal-actions">${button(t("cancel"),"","close")}<button class="btn primary" type="submit">${esc(label)}</button></div><p data-form-error role="alert" hidden></p>`;
+function formFooter(label, extra="") {
+  return `<div class="modal-actions">${button(t("cancel"),"","close")}<button class="btn primary" type="submit">${esc(label)}</button>${extra}</div><p data-form-error role="alert" hidden></p>`;
 }
 function bindForm(selector, handler) {
   const form = modal.querySelector(selector);
   form.addEventListener("submit", async event => {
     event.preventDefault();
     const error = form.querySelector("[data-form-error]");
-    const submit = form.querySelector("[type=submit]");
-    submit.disabled = true;
+    const submits = [...form.querySelectorAll("[type=submit]")];
+    const data = Object.fromEntries(new FormData(form,event.submitter));
+    submits.forEach(button => { button.disabled = true; });
     if (error) error.hidden = true;
     try {
-      await handler(Object.fromEntries(new FormData(form)), form);
+      await handler(data, form);
     } catch (exc) {
       if (error) { error.hidden = false; error.textContent = exc.message; }
       else announce(exc.message);
-    } finally { submit.disabled = false; }
+    } finally { submits.forEach(button => { button.disabled = false; }); }
   });
 }
 function openPaper(id) {
@@ -620,16 +634,36 @@ function openManual() {
     announce(t("done"));
   });
 }
+function hostedModelNote() {
+  return hosted() ? `<p class="state-note">${esc(t("hostedModelInfo"))}
+    <a target="_blank" rel="noopener noreferrer" href="${releasePage}">${esc(t("windowsDownload"))}</a></p>` : "";
+}
+function projectFolderInput() {
+  if (!localProjects()) return "";
+  const previous = memo("workspace-parent",state.capabilities.defaultWorkspace);
+  return `<div class="workspace-input"><label class="form-label">${esc(t("parentFolder"))}
+    <input name="parentFolder" value="${esc(previous)}" placeholder="${esc(state.capabilities.defaultWorkspace)}" maxlength="4096" autocomplete="off"></label>
+    ${state.capabilities.folderPicker ? button(t("browseFolder"),"folder","choose-folder") : ""}
+    <small class="field-hint">${esc(t("parentFolderHint"))}</small></div>`;
+}
+function workspaceDetails() {
+  const location = state.project.workspace;
+  if (!location) return "";
+  return `<div class="workspace-info"><span><strong>${esc(t("workspaceFolder"))}</strong><code>${esc(location)}</code></span>
+    ${desktop() ? button(t("openFolder"),"folder","open-folder","small") : ""}</div>`;
+}
 function openNewProject() {
   const prior = config();
   const search = prior.search?.provider && prior.search.provider !== "builtin" ? prior.search : {provider:hosted() ? "builtin" : "opencode"};
+  const withoutRun = localProjects() ? `<button class="btn" type="submit" name="without-run" value="1">${esc(t("createOnly"))}</button>` : "";
   dialog(t("newProject"),`<form id="project-form"><p>${esc(t("researchFlow"))}</p>
+    ${hostedModelNote()}
     ${labeled("projectName","title",'required maxlength="150"')}
     ${labeled("newQuestion","question",'maxlength="900"',"","textarea")}
     <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select></label>
-    ${routePanel("search",search)}
+    ${projectFolderInput()}${routePanel("search",search)}
     <label class="inline-choice"><input type="checkbox" name="reuse-search" ${canVerify() ? "" : "checked"}>${esc(t("reuseModel"))}</label>
-    ${formFooter(t("createResearch"))}</form>`);
+    ${formFooter(t("createResearch"),withoutRun)}</form>`);
   const panels = bindRoutePanels({search});
   const searchSelect = panels[0].querySelector(".provider");
   searchSelect.addEventListener("change", () => {
@@ -641,11 +675,15 @@ function openNewProject() {
   form.querySelector('[name="reuse-search"]').disabled = searchSelect.value === "builtin";
   bindForm("#project-form", async data => {
     const newSearch = getRoute(panels[0]);
+    if (!data["without-run"]) requireLaunchable(newSearch,panels[0]);
     const verify = data["reuse-search"] ? newSearch : (prior.verify || {provider:"builtin"});
-    const next = await api("projects", {title:data.title,question:data.question,language:data.language,search:newSearch,verify});
+    const next = await api("projects", {title:data.title,question:data.question,language:data.language,
+      parentFolder:data.parentFolder,search:newSearch,verify});
+    if (data.parentFolder?.trim()) remember("workspace-parent",data.parentFolder.trim());
     modal.close();
     await switchProject(next.id);
-    await startJob("research");
+    if (!data["without-run"]) await startJob("research");
+    else announce(t("projectCreated"));
   });
 }
 
@@ -654,47 +692,92 @@ function providerLogo(id) {
 }
 function routePanel(role, route) {
   const id = route?.provider || "builtin";
+  const option = key => `<option value="${key}" ${id === key ? "selected" : ""}>${esc(titleForProvider(key))}</option>`;
+  const group = (label, keys) => `<optgroup label="${esc(t(label))}">${keys.map(option).join("")}</optgroup>`;
   return `<fieldset class="route-fields" data-role="${role}"><legend>${esc(t(role + "Route"))}</legend>
     <div class="provider-line"><span class="provider-logo" aria-hidden="true">${providerLogo(id)}</span>
-      <select class="provider" aria-label="${esc(t(role + "Route"))}">${supportedProviders().map(key =>
-        `<option value="${key}" ${id === key ? "selected" : ""}>${esc(titleForProvider(key))}</option>`).join("")}</select></div>
+      <select class="provider" aria-label="${esc(t(role + "Route"))}">${hosted() ? ["builtin","api"].map(option).join("") :
+        option("builtin") + group("subscriptionGroup",Object.keys(cliHelp)) + group("localGroup",[...localProviders]) + option("api")}</select></div>
+    <label class="form-label opencode-auth">${esc(t("openCodeMode"))}<select class="auth-mode">
+      <option value="account" ${route?.auth !== "configured" ? "selected" : ""}>${esc(t("openCodeAccount"))}</option>
+      <option value="configured" ${route?.auth === "configured" ? "selected" : ""}>${esc(t("openCodeConfigured"))}</option></select>
+      <small class="field-hint auth-hint"></small></label>
     <div class="route-url">
       <label class="form-label">${esc(t("apiUrl"))}<input class="endpoint" aria-label="${esc(t("apiUrl"))}" type="url" maxlength="480" placeholder="https://api.example.com/v1" value="${esc(route?.baseUrl ?? providerUrls[id] ?? "")}"></label>
       <label class="form-label">${esc(t("keyEnv"))}<input class="key-env" maxlength="75" placeholder="REVIEW_PROVIDER_API_KEY" value="${esc(route?.keyEnv || "")}"></label></div>
-    <div class="model-line"><input class="model" type="text" list="models-${role}" maxlength="181" aria-label="${esc(t("model") + " · " + t(role + "Route"))}" placeholder="${esc(t("modelDefault"))}" value="${esc(route?.model || "")}">
+    <div class="model-line"><input class="model" type="text" list="models-${role}" maxlength="210" aria-label="${esc(t("model") + " · " + t(role + "Route"))}" placeholder="${esc(t("modelDefault"))}" value="${esc(route?.model || "")}">
     <datalist id="models-${role}"></datalist>${iconButton(t("refreshModels"),"refresh","models",`data-role="${role}"`)}</div>
-    <small class="catalog-state" aria-live="polite"></small></fieldset>`;
+    <div class="connection-line" aria-live="polite"><small class="catalog-state"></small><span class="cli-tools"></span></div></fieldset>`;
 }
 function getRoute(panel) {
-  return {provider:panel.querySelector(".provider").value, model:panel.querySelector(".model").value.trim(),
-    baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env").value.trim()};
+  const provider = panel.querySelector(".provider").value;
+  return {provider, model:panel.querySelector(".model").value.trim(),
+    baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env").value.trim(),
+    ...(provider === "opencode" ? {auth:panel.querySelector(".auth-mode").value} : {})};
 }
 function refreshRouteView(panel) {
-  const {provider} = getRoute(panel);
-  const externalRoute = ["api","lmstudio","omlx"].includes(provider);
+  const {provider,auth} = getRoute(panel);
+  const externalRoute = provider === "api" || localProviders.has(provider);
   panel.querySelector(".provider-logo").innerHTML = providerLogo(provider);
   panel.querySelector(".route-url").hidden = !externalRoute;
+  panel.querySelector(".opencode-auth").hidden = provider !== "opencode";
+  panel.querySelector(".auth-hint").textContent = t(auth === "configured" ? "openCodeConfiguredHint" : "openCodeAccountHint");
   const modelLine = panel.querySelector(".model-line");
   modelLine.hidden = provider === "builtin";
-  modelLine.querySelector(".model").placeholder = externalRoute ? t("modelId") : t("modelDefault");
+  modelLine.querySelector(".model").placeholder = externalRoute || provider === "opencode" ? t("modelId") : t("modelDefault");
   panel.querySelector(".catalog-state").textContent = provider === "builtin" ? t("builtinDescription") : "";
+  panel.querySelector(".cli-tools").replaceChildren();
+  delete panel.dataset.auth;
+  catalogRequests.delete(panel);
+}
+const connectionText = {
+  account:"accountReady", configured:"configuredReady", local:"localReady", api:"apiReady",
+  login_required:"loginRequired", other_account:"differentBilling", not_installed:"cliMissing",
+  endpoint_unavailable:"endpointUnavailable", incompatible:"cliUpdate", timeout:"connectionTimeout",
+  quota:"quotaReached",
+};
+const cliIssues = new Set(["login_required","other_account","not_installed","endpoint_unavailable","incompatible"]);
+function requireLaunchable(route,panel) {
+  if ((localProviders.has(route.provider) || ["opencode","api"].includes(route.provider)) && !route.model) {
+    throw new Error(t("pickModelFirst"));
+  }
+  if (cliIssues.has(panel.dataset.auth)) throw new Error(t(connectionText[panel.dataset.auth]));
+}
+function connectionStatus(panel, route, result) {
+  const status = panel.querySelector(".catalog-state");
+  panel.dataset.auth = result.auth || "";
+  const code = connectionText[result.auth];
+  const catalog = ({catalog:"modelsAvailable", aliases:"aliasesOnly",not_installed:"cliMissing"})[result.mode];
+  status.textContent = [code && t(code),!code && !catalog && t("catalogError"),
+    result.mode === "aliases" && t("aliasesOnly"),result.models.length && t("modelsLoaded") + " " + result.models.length,
+    result.version && "v" + result.version].filter(Boolean).join(" · ") || (catalog ? t(catalog) : t("catalogError"));
+  const help = cliHelp[localProviders.has(route.provider) ? "opencode" : route.provider];
+  if (!help) return;
+  const [command,docs] = help;
+  const missing = result.mode === "not_installed";
+  panel.querySelector(".cli-tools").innerHTML = `<a href="${docs}" target="_blank" rel="noopener noreferrer">${esc(t(missing ? "installCli" : "cliDocs"))}</a>
+    ${missing || localProviders.has(route.provider) ? "" : desktop() ?
+      button(t("cliLogin"),"external","agent-login","small",`data-provider="${route.provider}"`) :
+      `<code title="${esc(t("terminalLogin"))}">${esc(command)}</code>`}`;
 }
 async function fetchModels(panel) {
   const route = getRoute(panel);
   if (route.provider === "builtin" || (route.provider === "api" && !route.baseUrl)) return;
   const status = panel.querySelector(".catalog-state");
+  const request = {};
+  catalogRequests.set(panel,request);
   status.textContent = t("loadingModels");
   const fingerprint = JSON.stringify(route);
+  const current = () => panel.isConnected && catalogRequests.get(panel) === request;
   try {
     const result = await api("catalog",null,{...route,role:panel.dataset.role});
-    const latest = getRoute(panel);
-    if (!panel.isConnected || latest.provider !== route.provider || latest.baseUrl !== route.baseUrl || latest.keyEnv !== route.keyEnv) return;
+    if (!current()) return;
     panel.querySelector("datalist").innerHTML = result.models.map(m => `<option value="${esc(m)}"></option>`).join("");
-    if (result.models.length && JSON.stringify(latest) === fingerprint && !latest.model &&
-        ["api","lmstudio","omlx"].includes(route.provider)) panel.querySelector(".model").value = result.models[0];
-    status.textContent = t(({catalog:"modelsAvailable", aliases:"aliasesOnly",not_installed:"cliMissing"})[result.mode] || "catalogError");
+    if (result.models.length && JSON.stringify(getRoute(panel)) === fingerprint && !route.model &&
+        (route.provider === "api" || localProviders.has(route.provider))) panel.querySelector(".model").value = result.models[0];
+    connectionStatus(panel,route,result);
   } catch (error) {
-    if (panel.isConnected && getRoute(panel).provider === route.provider) status.textContent = error.message;
+    if (current()) status.textContent = error.message;
   }
 }
 function bindRoutePanels(current) {
@@ -702,15 +785,29 @@ function bindRoutePanels(current) {
   for (const panel of panels) {
     refreshRouteView(panel);
     panel.querySelector(".provider").addEventListener("change", () => {
-      const provider = getRoute(panel).provider;
-      const previous = current[panel.dataset.role];
-      panel.querySelector(".endpoint").value = previous?.provider === provider ? previous.baseUrl : providerUrls[provider] || "";
-      panel.querySelector(".key-env").value = previous?.provider === provider ? previous.keyEnv : "";
-      panel.querySelector(".model").value = previous?.provider === provider ? previous.model : "";
+      const currentProvider = getRoute(panel).provider;
+      const previous = current[panel.dataset.role]?.provider === currentProvider ? current[panel.dataset.role] : {};
+      panel.querySelector(".endpoint").value = previous.baseUrl || providerUrls[currentProvider] || "";
+      panel.querySelector(".key-env").value = previous.keyEnv || "";
+      panel.querySelector(".model").value = previous.model || "";
+      panel.querySelector(".auth-mode").value = previous.auth || "account";
       panel.querySelector("datalist").replaceChildren();
       refreshRouteView(panel);
       fetchModels(panel);
     });
+    panel.querySelector(".auth-mode").addEventListener("change", () => {
+      panel.querySelector(".model").value = "";
+      panel.querySelector("datalist").replaceChildren();
+      refreshRouteView(panel);
+      fetchModels(panel);
+    });
+    for (const field of panel.querySelectorAll(".route-url input")) {
+      field.addEventListener("change", () => {
+        panel.querySelector("datalist").replaceChildren();
+        refreshRouteView(panel);
+        fetchModels(panel);
+      });
+    }
     fetchModels(panel);
   }
   return panels;
@@ -720,7 +817,7 @@ function openSettings() {
   dialog(t("settings"),`<form id="settings-form">
     <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select>
     <span class="field-hint">${esc(t("langHint"))}</span></label>
-    ${hosted() ? `<p class="state-note">${esc(t("hostedModelInfo"))}</p>` : ""}
+    ${hostedModelNote()}${workspaceDetails()}
     ${routePanel("search",current.search)}${routePanel("verify",current.verify)}
     <label class="form-label">${esc(t("embedding"))}<select name="embedding">${supportedEmbedders().map(key =>
       `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select></label>
@@ -757,7 +854,10 @@ function renderJob(job) {
 }
 function jobMessage(job) {
   const data = job.data;
-  if (job.state === "failed") return data.message || t("failed");
+  if (job.state === "failed") {
+    const label = connectionText[data.code] || (data.code === "model_required" ? "pickModelFirst" : "");
+    return label ? t(label) : (data.message || t("failed"));
+  }
   if (["discover","research"].includes(job.kind)) return `${t("added")} ${data.added}${data.warnings.length ? " · " + t("catalogWarnings") + " · " + data.warnings.join(", ") : ""}`;
   if (job.kind === "build") return `${t("addedConcepts")} ${data.concepts}${data.omitted ? " · " + t("omitted") + " " + data.omitted : ""}${data.sourceWarnings?.length ? " · " + t("partialText") + " " + data.sourceWarnings.length : ""}`;
   if (job.kind === "import") return `${t("imported")} ${data.blocks}`;
@@ -790,7 +890,8 @@ async function pollJobs() {
         await load();
         if (job.kind === "build") go("index");
       }
-      announce(jobMessage(job), job.state === "failed" ? 8000 : 4800);
+      const message = jobMessage(job) + (job.data.workspaceWarning ? " · " + t("workspaceWarning") : "");
+      announce(message, job.state === "failed" ? 8000 : 4800);
     }
   } catch { /* Retry on the next poll. */ }
   finally { polling = false; }
@@ -822,6 +923,22 @@ function moveHistory(step) {
 const actions = {
   settings:openSettings, theme, journal:openJournal, add:openManual, find:() => openDiscovery(null), undo,
   "new-project":openNewProject,
+  "choose-folder":async button => {
+    const input = modal.querySelector("[name=parentFolder]");
+    button.disabled = true;
+    try {
+      const result = await api("pick-folder",{parentFolder:input.value});
+      if (result.folder && input.isConnected) input.value = result.folder;
+    } finally { button.disabled = false; }
+  },
+  "open-folder":() => api("open-folder",{}),
+  "agent-login":async button => {
+    button.disabled = true;
+    try {
+      await api("agent-login",{provider:button.dataset.provider});
+      announce(t("loginStarted"),5500);
+    } finally { button.disabled = false; }
+  },
   close:() => modal.close(), "history-close":dismissHistory, "history-prev":() => moveHistory(-1), "history-next":() => moveHistory(1),
   paper:button => openPaper(button.dataset.id),
   move:button => decide(button.dataset.id,button.dataset.status,modal.querySelector("[name=note]")?.value),

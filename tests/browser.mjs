@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdtemp, rm} from "node:fs/promises";
+import {mkdir, mkdtemp, readFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {createRequire} from "node:module";
@@ -138,6 +138,9 @@ try {
   const projectForm=page.locator("#project-form");
   await projectForm.locator('[name="title"]').fill("Open diffusion models");
   await projectForm.locator('[name="question"]').fill("How are diffusion models evaluated?");
+  const parentFolder = join(dir,"Review workspaces");
+  await mkdir(parentFolder);
+  await projectForm.locator('[name="parentFolder"]').fill(parentFolder);
   assert.equal(await projectForm.locator("select.provider").inputValue(),"opencode");
   await projectForm.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
   await projectForm.locator("input.model").fill("fixture/model-v1");
@@ -150,6 +153,10 @@ try {
   assert.equal(added.project.settings.search.provider,"opencode");
   assert.equal(added.project.settings.verify.model,"fixture/model-v1");
   assert.equal(added.project.question,"How are diffusion models evaluated?");
+  const workspace = join(parentFolder,"Open diffusion models");
+  assert.equal(added.project.workspace,workspace);
+  assert.match(await readFile(join(workspace,"index.md"),"utf8"),/Open diffusion models/);
+  assert.equal(JSON.parse(await readFile(join(workspace,"project.json"),"utf8")).search.model,"fixture/model-v1");
   assert.deepEqual(errors,[]);
 
   const mobile = await browser.newContext({viewport:{width:320,height:740},isMobile:true,hasTouch:true,deviceScaleFactor:2});

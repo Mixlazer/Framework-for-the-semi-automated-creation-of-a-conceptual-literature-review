@@ -12,6 +12,7 @@ const paths = {
   undo:'<path d="m8 7-4 4 4 4m-4-4h11a4 4 0 1 1 0 8h-4"/>',
   moon:'<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.6 8.6 0 1 0 20 14.5z"/>',
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2m0-14-2 2M5 19l2-2"/>',
+  folder:'<path d="M3 6h7l2 2h9v12H3z"/>',
   graph:'<circle cx="5" cy="12" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><path d="m7 11 9-5M7 13l9 5m2-11v10"/>',
   file:'<path d="M7 3h7l4 4v14H6V3zm7 0v5h4M9 12h6m-6 4h6"/>',
   download:'<path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/>',

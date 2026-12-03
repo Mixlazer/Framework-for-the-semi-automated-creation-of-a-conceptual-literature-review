@@ -411,3 +411,16 @@ details summary { cursor: pointer; color: var(--muted); }
   .board-toolbar .btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 button, a { touch-action: manipulation; }
+.workspace-input { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 5px 8px; margin-bottom: 12px; }
+.workspace-input .form-label { margin-bottom: 0; }
+.workspace-input small { grid-column: 1 / -1; }
+.workspace-info { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.workspace-info code { display: block; color: var(--muted); font-size: .79rem; overflow-wrap: anywhere; }
+.connection-line, .cli-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.connection-line { justify-content: space-between; min-height: 23px; }
+.cli-tools { font-size: .76rem; }
+.cli-tools code { color: var(--muted); }
+.opencode-auth .field-hint { overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .workspace-input .btn { padding-inline: 8px; }
+}

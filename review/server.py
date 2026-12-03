@@ -3,16 +3,19 @@
 import argparse
 import json
 import logging
+import os
 import re
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import knowledge, providers, sources
+from . import agents, knowledge, providers, sources, workspaces
 from .store import LANGUAGES, Store, dumps, source_blocks
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -110,15 +113,61 @@ def paper_input(body):
 
 
 class App:
-    def __init__(self, path):
+    def __init__(self, path, *, workspace_root=None, folder_picker=None):
         self.store = Store(path)
+        self.workspace_root = (
+            Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
+        )
+        self.workspace_lock = Lock()
+        self.folder_picker = folder_picker
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="review-work")
+
+    def capabilities(self):
+        return {
+            "localProjects": True,
+            "folderPicker": self.folder_picker is not None,
+            "nativeDesktop": os.name == "nt",
+            "defaultWorkspace": str(self.workspace_root),
+            **({"embeddings": ["lexical"]} if getattr(sys, "frozen", False) else {}),
+        }
+
+    def sync_workspace(self, project):
+        with self.workspace_lock, self.store.db() as db:
+            db.execute("BEGIN")
+            try:
+                location = workspaces.available_workspace(self.store.project(db, project)["workspace"])
+                if location:
+                    workspaces.materialize(location, self.store.snapshot(db, project))
+            except (OSError, ValueError):
+                LOG.warning("Could not update workspace files for project %s", project)
+                return False
+        return True
+
+    def new_project(self, body):
+        name, question = line(body, "title", 150), line(body, "question", 900)
+        if not name:
+            raise ValueError("Project name is required")
+        language = language_of(body)
+        settings = {
+            role: providers.validate_route(object_field(body, role)) for role in ("search", "verify")
+        }
+        try:
+            parent = workspaces.project_parent(line(body, "parentFolder", 4096), self.workspace_root)
+            with workspaces.create_folder(parent, name) as folder, self.store.db() as db:
+                project = db.execute(
+                    "INSERT INTO projects(title,question,language,settings,workspace) VALUES(?,?,?,?,?)",
+                    (name, question or name, language, dumps(settings), str(folder)),
+                ).lastrowid
+                workspaces.materialize(folder, self.store.snapshot(db, project))
+        except OSError as exc:
+            raise ValueError("Could not create the review files in the chosen folder") from exc
+        return {"id": project, "workspace": str(folder)}
 
     def get(self, route, query):
         project = int(query.get("project", ["1"])[0])
         with self.store.db() as db:
             if route == "/api/state":
-                return self.store.snapshot(db, project)
+                return {**self.store.snapshot(db, project), "capabilities": self.capabilities()}
             if route == "/api/catalog":
                 config = self.store.project(db, project)
                 role = query.get("role", ["search"])[0]
@@ -127,7 +176,7 @@ class App:
                 raw = {
                     key: values[0]
                     for key, values in query.items()
-                    if key in ("provider", "model", "baseUrl", "keyEnv")
+                    if key in ("provider", "model", "baseUrl", "keyEnv", "auth")
                 }
                 return providers.catalog(raw or config["settings"].get(role, {}))
             if route == "/api/source":
@@ -170,24 +219,36 @@ class App:
 
     def post(self, route, body):
         if route == "/api/projects":
-            name, question = line(body, "title", 150), line(body, "question", 900)
-            if not name:
-                raise ValueError("Project name is required")
-            language = language_of(body)
-            settings = {
-                role: providers.validate_route(object_field(body, role)) for role in ("search", "verify")
-            }
-            with self.store.db() as db:
-                project = db.execute(
-                    "INSERT INTO projects(title,question,language,settings) VALUES(?,?,?,?)",
-                    (name, question or name, language, dumps(settings)),
-                ).lastrowid
-            return {"id": project}
+            return self.new_project(body)
+        if route == "/api/pick-folder":
+            if self.folder_picker is None:
+                raise LookupError("A native folder picker is unavailable in this session")
+            raw = line(body, "parentFolder", 4096)
+            start = Path(raw).expanduser() if raw else self.workspace_root
+            folder = self.folder_picker(start if start.is_absolute() and start.is_dir() else Path.home())
+            return {"folder": folder}
+        if route == "/api/agent-login":
+            try:
+                agents.open_login(line(body, "provider", 30))
+            except OSError as exc:
+                raise ValueError("The sign-in terminal could not open") from exc
+            return {"ok": True}
         project = body.get("project")
         if type(project) is not int:
             raise ValueError("Project ID required")
+        if route == "/api/open-folder":
+            with self.store.db() as db:
+                folder = workspaces.available_workspace(self.store.project(db, project)["workspace"])
+            if folder is None:
+                raise ValueError("This review has no workspace folder")
+            try:
+                workspaces.open_folder(folder)
+            except OSError as exc:
+                raise ValueError("The workspace folder could not open") from exc
+            return {"ok": True}
         if route == "/api/papers":
             paper = paper_input(body)
+        reply = {"ok": True}
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             config = self.store.project(db, project)
@@ -211,8 +272,7 @@ class App:
             elif route == "/api/undo":
                 self.store.undo(db, project)
             elif route == "/api/papers":
-                ident = self.store.put_paper(db, project, paper)
-                return {"id": ident}
+                reply = {"id": self.store.put_paper(db, project, paper)}
             elif route == "/api/source":
                 paper = self.store.paper(db, project, line(body, "paper", 300))
                 value = line(body, "text", 260000)
@@ -240,7 +300,7 @@ class App:
         if route == "/api/jobs":
             self.pool.submit(self.job, job, project, kind, body, config)
             return {"id": job}
-        return {"ok": True}
+        return {**reply, "workspaceWarning": not self.sync_workspace(project)}
 
     def update_job(self, job, state, data):
         with self.store.db() as db:
@@ -252,6 +312,7 @@ class App:
 
         progress(kind, 3)
         try:
+            workspaces.available_workspace(config["workspace"])
             if kind in ("discover", "research"):
                 data = self.discover(project, config, body, progress, expand=kind == "research")
             elif kind == "build":
@@ -315,8 +376,12 @@ class App:
                     db.execute("BEGIN IMMEDIATE")
                     self.store.save_source(db, project, paper, source)
                 data = {"blocks": len(source["blocks"]), "paper": paper["id"]}
+            if kind != "answer" and not self.sync_workspace(project):
+                data["workspaceWarning"] = True
             self.update_job(job, "done", {**data, "progress": 100})
-        except (ValueError, LookupError, providers.ProviderError) as exc:
+        except providers.ProviderError as exc:
+            self.update_job(job, "failed", {"message": str(exc), "code": exc.code})
+        except (ValueError, LookupError) as exc:
             self.update_job(job, "failed", {"message": str(exc)})
         except (OSError, subprocess.SubprocessError) as exc:
             self.update_job(
@@ -380,6 +445,7 @@ class App:
                 knowledge.PROMPTS["plan"],
                 {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
                 config["language"],
+                cwd=config.get("workspace"),
             ).get("queries", [])
             if isinstance(planned, list):
                 queries.extend(knowledge.string(item, 180) for item in planned[:3])
@@ -521,9 +587,10 @@ def main():
     parser = argparse.ArgumentParser(description="Conceptual Literature Review")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data", default=".review-data/review.sqlite")
+    parser.add_argument("--workspace-root", help="Default parent directory for new reviews")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
-    app = App(args.data)
+    app = App(args.data, workspace_root=args.workspace_root)
     with Server(("127.0.0.1", args.port), app) as httpd:
         print("Review workspace: http://127.0.0.1:" + str(httpd.server_address[1]), flush=True)
         try:

@@ -1,1 +1,3 @@
-"""Local workbench for evidence-linked conceptual literature reviews."""
+"""Conceptual literature review workspace."""
+
+__version__ = "0.3.0"
