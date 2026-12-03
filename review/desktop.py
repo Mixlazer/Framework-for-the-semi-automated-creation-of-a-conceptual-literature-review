@@ -132,6 +132,13 @@ def smoke_test(report):
         parent.mkdir()
         with serving(App(base / "review.sqlite", workspace_root=base / "projects")) as address:
             headers = {"X-Review-Request": "1", "Origin": address}
+            default = providers.request_json(
+                address + "/api/projects",
+                {"title": "First review", "language": "en", "parentFolder": ""},
+                headers=headers,
+            )
+            if Path(default["workspace"]) != (base / "projects" / "First review").resolve():
+                raise RuntimeError("The initial default project folder was not created")
             created = providers.request_json(
                 address + "/api/projects",
                 {"title": "Устойчивость агентов", "language": "ru", "parentFolder": str(parent)},

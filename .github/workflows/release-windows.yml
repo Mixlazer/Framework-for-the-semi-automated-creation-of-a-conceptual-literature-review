@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: windows-release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   installer:
@@ -72,6 +72,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: revision-windows-x64
@@ -87,9 +89,12 @@ jobs:
           (cd release && sha256sum --check SHA256SUMS.txt)
           if current=$(gh release view "$tag" --json isDraft,targetCommitish --jq '[.isDraft,.targetCommitish] | @tsv'); then
             read -r draft target <<< "$current"
-            if [[ "$draft" != true || "$target" != "$GITHUB_SHA" ]]; then
-              echo "Release $tag already exists or points at a different commit."
+            if [[ "$draft" != true ]] || ! git merge-base --is-ancestor "$target" "$GITHUB_SHA"; then
+              echo "Release $tag is published or points outside this release branch."
               exit 1
+            fi
+            if [[ "$target" != "$GITHUB_SHA" ]]; then
+              gh release edit "$tag" --target "$GITHUB_SHA" --notes-file "desktop/RELEASE-$VERSION.md"
             fi
             gh release upload "$tag" "$setup" release/SHA256SUMS.txt --clobber
           else

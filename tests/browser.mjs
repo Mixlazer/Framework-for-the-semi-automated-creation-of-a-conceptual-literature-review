@@ -138,6 +138,7 @@ try {
   const projectForm=page.locator("#project-form");
   await projectForm.locator('[name="title"]').fill("Open diffusion models");
   await projectForm.locator('[name="question"]').fill("How are diffusion models evaluated?");
+  assert.equal(await projectForm.locator('[name="parentFolder"]').inputValue(),"");
   const parentFolder = join(dir,"Review workspaces");
   await mkdir(parentFolder);
   await projectForm.locator('[name="parentFolder"]').fill(parentFolder);

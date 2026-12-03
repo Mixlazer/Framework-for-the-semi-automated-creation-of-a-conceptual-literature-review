@@ -28,6 +28,8 @@ def project_parent(value, default):
     folder = Path(value).expanduser()
     if not folder.is_absolute():
         raise ValueError("Choose an absolute path for the research folder")
+    if folder.resolve() == default:
+        default.mkdir(parents=True, exist_ok=True)
     if not folder.is_dir():
         raise ValueError("The chosen parent folder does not exist")
     return folder.resolve(strict=True)

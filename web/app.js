@@ -640,7 +640,7 @@ function hostedModelNote() {
 }
 function projectFolderInput() {
   if (!localProjects()) return "";
-  const previous = memo("workspace-parent",state.capabilities.defaultWorkspace);
+  const previous = memo("workspace-parent","");
   return `<div class="workspace-input"><label class="form-label">${esc(t("parentFolder"))}
     <input name="parentFolder" value="${esc(previous)}" placeholder="${esc(state.capabilities.defaultWorkspace)}" maxlength="4096" autocomplete="off"></label>
     ${state.capabilities.folderPicker ? button(t("browseFolder"),"folder","choose-folder") : ""}

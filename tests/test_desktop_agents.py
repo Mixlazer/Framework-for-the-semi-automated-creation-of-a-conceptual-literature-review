@@ -65,7 +65,7 @@ class Agents(unittest.TestCase):
                     )
                 )
                 self.assertEqual(result["prompt"], payload)
-                self.assertEqual(result["cwd"], str(folder.resolve()))
+                self.assertEqual(Path(result["cwd"]).resolve(), folder.resolve())
                 self.assertFalse(result["hasKey"])
                 self.assertEqual(result["config"]["permissions"][0]["effect"], "deny")
                 with self.assertRaises(providers.ProviderError) as error:
@@ -121,7 +121,7 @@ class Agents(unittest.TestCase):
 class Workspaces(unittest.TestCase):
     def test_migration_and_concurrent_projects_keep_existing_folders(self):
         with TemporaryDirectory() as temp:
-            root = Path(temp)
+            root = Path(temp).resolve()
             existing = root / "_NUL"
             existing.mkdir()
             (existing / "reader.txt").write_text("original", encoding="utf-8")
