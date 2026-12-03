@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -125,7 +126,7 @@ class Workspaces(unittest.TestCase):
             existing.mkdir()
             (existing / "reader.txt").write_text("original", encoding="utf-8")
             db_path = root / "old.sqlite"
-            with sqlite3.connect(db_path) as db:
+            with closing(sqlite3.connect(db_path)) as db, db:
                 db.executescript(SCHEMA)
                 db.execute("INSERT INTO projects(title,question,language) VALUES('Existing','Test','en')")
             app = App(db_path, workspace_root=root)

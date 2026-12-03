@@ -515,6 +515,9 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format_string, *args):
+        LOG.info(format_string, *args)
+
     def send(self, code, payload, content_type="application/json; charset=utf-8", filename=None):
         data = payload if isinstance(payload, bytes) else dumps(payload).encode()
         self.send_response(code)
