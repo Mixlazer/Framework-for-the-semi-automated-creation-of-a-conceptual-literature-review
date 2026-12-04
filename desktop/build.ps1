@@ -36,13 +36,19 @@ try {
         throw 'The downloaded WebView2 bootstrapper does not have a valid Microsoft signature.'
     }
 
+    # Keep the launcher and generated .spec on one volume on Windows runners.
+    $AppSource = Join-Path $BuildRoot 'src'
+    New-Item $AppSource -ItemType Directory | Out-Null
+    $SourceItems = @('review', 'web', 'examples', 'desktop\launcher.py') | ForEach-Object { Join-Path $Root $_ }
+    Copy-Item -LiteralPath $SourceItems -Destination $AppSource -Recurse
+
     $PyInstallerArgs = @(
         '--noconfirm', '--clean', '--windowed', '--onedir', '--name', 'Revision', '--icon', $Icon,
-        '--workpath', (Join-Path $BuildRoot 'work'), '--specpath', $BuildRoot, '--distpath', $Bundle, '--paths', $Root,
-        '--add-data', "$Root\web;web", '--add-data', "$Root\examples;examples",
+        '--workpath', (Join-Path $BuildRoot 'work'), '--specpath', $BuildRoot, '--distpath', $Bundle, '--paths', $AppSource,
+        '--add-data', "$AppSource\web;web", '--add-data', "$AppSource\examples;examples",
         '--collect-all', 'webview', '--collect-all', 'pythonnet', '--collect-all', 'clr_loader',
         '--hidden-import', 'webview.platforms.edgechromium', '--hidden-import', 'webview.platforms.winforms',
-        'desktop/launcher.py'
+        (Join-Path $AppSource 'launcher.py')
     )
     python -m PyInstaller @PyInstallerArgs
     $InnoArgs = @(
