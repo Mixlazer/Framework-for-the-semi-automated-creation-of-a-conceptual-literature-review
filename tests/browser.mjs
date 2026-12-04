@@ -128,7 +128,17 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.setViewportSize({width:1150,height:850});
   let submitted;
-  await page.route("**/api/catalog?*", route => route.fulfill({json:{available:true,mode:"catalog",models:["fixture/model-v1"]}}));
+  await page.route("**/api/catalog?*", route => {
+    const provider = new URL(route.request().url()).searchParams.get("provider");
+    const models = provider === "codex" ? ["codex-first","codex-second"] : ["fixture/model-v1"];
+    return route.fulfill({json:{available:true,mode:"catalog",auth:"account",models}});
+  });
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  const searchRoute = page.locator('#settings-form fieldset[data-role="search"]');
+  await searchRoute.locator("select.provider").selectOption("codex");
+  await searchRoute.locator("select.catalog-models").selectOption("codex-second");
+  assert.equal(await searchRoute.locator("input.model").inputValue(),"codex-second");
+  await page.keyboard.press("Escape");
   await page.route("**/api/jobs?*", route => {
     if(route.request().method() !== "POST") return route.continue();
     submitted=route.request().postDataJSON();
