@@ -93,7 +93,8 @@ jobs:
       - name: Install build and display dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libnss3 libasound2t64
+          sudo apt-get install -y xvfb xauth libegl1 libgl1 libnss3 libasound2t64 libpulse0 libva-drm2 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0
           python -m pip install -r requirements-linux.txt -r requirements-dev.txt
       - name: Check Python and CLI adapters on Linux
         run: |
@@ -106,8 +107,9 @@ jobs:
           (cd dist/linux/release && sha256sum --check SHA256SUMS.txt)
           test_dir=$(mktemp -d)
           tar -xf "dist/linux/release/Revision-$VERSION-linux-x64.tar.gz" -C "$test_dir"
-          timeout 150s xvfb-run -a "$test_dir/Revision/Revision" --smoke-test "$test_dir/smoke.json" \
-            || { cat "$test_dir/smoke.json" 2>/dev/null; exit 1; }
+          QT_DEBUG_PLUGINS=1 timeout 150s xvfb-run -a "$test_dir/Revision/Revision" \
+            --smoke-test "$test_dir/smoke.json" >"$test_dir/smoke.log" 2>&1 \
+            || { tail -100 "$test_dir/smoke.log"; cat "$test_dir/smoke.json" 2>/dev/null; exit 1; }
           cat "$test_dir/smoke.json"
           jq -e --arg version "$VERSION" '.ok and .version == $version' "$test_dir/smoke.json"
       - uses: actions/upload-artifact@v4

@@ -30,6 +30,8 @@ pwsh -File desktop/build.ps1 -Version 0.3.2
 Для локальной сборки архива с Python 3.12 выполните:
 
 ```bash
+sudo apt-get install libegl1 libgl1 libnss3 libasound2t64 libpulse0 libva-drm2 \
+  libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0
 python -m pip install -r requirements-linux.txt
 bash desktop/build.sh 0.3.2
 ```
