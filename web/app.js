@@ -67,7 +67,7 @@ const hosted = () => state?.capabilities?.hosted === true;
 const desktop = () => state?.capabilities?.nativeDesktop === true;
 const localProjects = () => state?.capabilities?.localProjects === true;
 const supportedProviders = () => hosted() ? ["builtin","api"] : Object.keys(providerNames);
-const supportedEmbedders = () => state?.capabilities?.embeddings || ["lexical","e5","frida"];
+const supportedEmbedders = () => state?.capabilities?.embeddings || ["lexical"];
 const canVerify = () => config().verify?.provider && config().verify.provider !== "builtin";
 const pageHash = (page, id) => "#" + page + (id ? "/" + encodeURIComponent(id) : "");
 const titleForProvider = key => ["builtin", "api"].includes(key) ? t(key) : providerNames[key];
@@ -756,7 +756,7 @@ function connectionStatus(panel, route, result) {
   panel.dataset.auth = result.auth || "";
   const code = connectionText[result.auth];
   const catalog = ({catalog:"modelsAvailable", aliases:"aliasesOnly",not_installed:"cliMissing"})[result.mode];
-  status.textContent = [code && t(code),result.auth === "account" && !result.models.length && t("catalogError"),
+  status.textContent = [code && t(code),["account","configured"].includes(result.auth) && !result.models.length && t("catalogError"),
     !code && !catalog && t("catalogError"),
     result.mode === "aliases" && t("aliasesOnly"),result.models.length && t("modelsLoaded") + " " + result.models.length,
     result.version && "v" + result.version].filter(Boolean).join(" · ") || (catalog ? t(catalog) : t("catalogError"));
@@ -833,16 +833,27 @@ function bindRoutePanels(current) {
 }
 function openSettings() {
   const current = config();
+  const embedders = supportedEmbedders();
   dialog(t("settings"),`<form id="settings-form">
     <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select>
     <span class="field-hint">${esc(t("langHint"))}</span></label>
     ${hostedModelNote()}${workspaceDetails()}
     ${routePanel("search",current.search)}${routePanel("verify",current.verify)}
-    <label class="form-label">${esc(t("embedding"))}<select name="embedding">${supportedEmbedders().map(key =>
+    <label class="form-label">${esc(t("embedding"))}<select name="embedding">${embedders.map(key =>
       `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select>
-      ${supportedEmbedders().includes("e5") ? `<small class="field-hint">${esc(t("embeddingDownload"))}</small>` : ""}</label>
+      ${embedders.length > 1 ? `<small class="field-hint" id="embedding-hint"></small>` : ""}</label>
     ${formFooter(t("save"))}</form>`);
   const panels = bindRoutePanels(current);
+  const embedder = modal.querySelector('[name="embedding"]');
+  const hint = modal.querySelector("#embedding-hint");
+  if (hint) {
+    const showHint = () => {
+      hint.textContent = embedder.value === "lexical" ? "" : t(embedder.value === "frida" ? "fridaDownload" : "embeddingDownload");
+      hint.hidden = !hint.textContent;
+    };
+    embedder.addEventListener("change",showHint);
+    showHint();
+  }
   bindForm("#settings-form", async data => {
     await api("settings",{...data, ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
     view.answer = null;

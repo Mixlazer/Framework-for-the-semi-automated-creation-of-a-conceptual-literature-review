@@ -1,2 +1,2 @@
-# Optional FRIDA inference. PyTorch CPU wheels can be installed first.
-sentence-transformers>=3.4,<6
+# Compatibility with existing source installations.
+-r requirements-embeddings.txt
