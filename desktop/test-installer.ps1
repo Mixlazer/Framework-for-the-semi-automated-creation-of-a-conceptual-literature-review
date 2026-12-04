@@ -18,10 +18,51 @@ $Installer = Start-Process $Setup -Wait -PassThru -ArgumentList @(
 if ($Installer.ExitCode -ne 0) { Get-Content $Log -Tail 35; throw "Installer exit $($Installer.ExitCode)" }
 $Exe = Join-Path $Install 'Revision.exe'
 if (-not (Test-Path $Shortcut)) { throw 'Desktop shortcut is missing.' }
-$Link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
-if ($Link.TargetPath -ne $Exe) { throw "Shortcut target is not the installed application: $($Link.TargetPath)" }
+# Read the Unicode shell-link interface. WScript.Shell can return an ANSI target on an en-US runner.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+
+public static class RevisionShortcut
+{
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLink { }
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
+    {
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+                     int capacity, IntPtr findData, uint flags);
+    }
+
+    public static string ReadTarget(string shortcut)
+    {
+        object link = new ShellLink();
+        try
+        {
+            ((IPersistFile)link).Load(shortcut, 0);
+            var path = new StringBuilder(260);
+            ((IShellLinkW)link).GetPath(path, path.Capacity, IntPtr.Zero, 0);
+            return path.ToString();
+        }
+        finally
+        {
+            Marshal.FinalReleaseComObject(link);
+        }
+    }
+}
+'@
+$Target = [RevisionShortcut]::ReadTarget($Shortcut)
+if (-not $Target -or -not (Test-Path -LiteralPath $Target -PathType Leaf)) {
+    throw "Shortcut has no installed target: $Target"
+}
+python -c "import os,sys; raise SystemExit(0 if os.path.samefile(sys.argv[1],sys.argv[2]) else 1)" $Target $Exe
+if ($LASTEXITCODE -ne 0) { throw "Shortcut points at a different application: $Target" }
 if (-not (Get-ChildItem $Install -Recurse -Filter WebView2Loader.dll)) { throw 'WebView2 loader is missing.' }
-$Process = Start-Process $Exe -Wait -PassThru -ArgumentList @('--smoke-test', """$Report""")
+$Process = Start-Process $Target -Wait -PassThru -ArgumentList @('--smoke-test', """$Report""")
 if (-not (Test-Path $Report)) { throw "No installed application report, exit $($Process.ExitCode)" }
 $Details = Get-Content $Report -Raw | ConvertFrom-Json
 if ($Process.ExitCode -ne 0 -or -not $Details.ok -or $Details.version -ne $Version) {
