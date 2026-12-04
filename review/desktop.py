@@ -162,11 +162,20 @@ def smoke_test(report):
 
         if not callable(webview.start):
             raise RuntimeError("The packaged WebView is unavailable")
-        if "e5" not in embeddings.available():
-            raise RuntimeError("The packaged E5 runtime is unavailable")
-        vector = embeddings.embed("e5", ("Публикации",), "query")[0]
-        if len(vector) != 384 or abs(float(vector @ vector) - 1) > 0.01:
-            raise RuntimeError("The packaged E5 runtime returned an invalid embedding")
+        available = embeddings.available()
+        for name, dimensions in (("e5", 384), ("minilm", 384), ("frida", 1536)):
+            if name not in available:
+                raise RuntimeError(f"The packaged {name} runtime is unavailable")
+            query = embeddings.embed(name, ("Сколько программистов вкрутят лампочку?",), "query")[0]
+            relevant, unrelated = embeddings.embed(
+                name,
+                ("Чтобы вкрутить лампочку, нужны три программиста.", "Лёд тает при комнатной температуре."),
+                "document",
+            )
+            if not (len(query) == dimensions and abs(float(query @ query) - 1) < 0.01):
+                raise RuntimeError(f"The packaged {name} runtime returned an invalid embedding")
+            if not float(query @ relevant) > float(query @ unrelated):
+                raise RuntimeError(f"The packaged {name} runtime broke semantic ranking")
     with TemporaryDirectory(prefix="revision-setup-test-") as root:
         base = Path(root)
         parent = base / "Папка для обзоров"

@@ -64,6 +64,9 @@ jobs:
           ruff check .
           ruff format --check .
           python -m unittest discover -s tests -v
+      - name: Verify the native OpenCode catalog
+        shell: bash
+        run: bash desktop/test-opencode.sh
       - name: Compile setup
         shell: pwsh
         run: ./desktop/build.ps1 -Version $env:VERSION
@@ -101,13 +104,15 @@ jobs:
           ruff check .
           ruff format --check .
           python -m unittest discover -s tests -v
+      - name: Verify the native OpenCode catalog
+        run: bash desktop/test-opencode.sh
       - name: Compile and test packaged window
         run: |
           bash desktop/build.sh "$VERSION"
           (cd dist/linux/release && sha256sum --check SHA256SUMS.txt)
           test_dir=$(mktemp -d)
           tar -xf "dist/linux/release/Revision-$VERSION-linux-x64.tar.gz" -C "$test_dir"
-          QT_DEBUG_PLUGINS=1 timeout 150s xvfb-run -a "$test_dir/Revision/Revision" \
+          QT_DEBUG_PLUGINS=1 timeout 300s xvfb-run -a "$test_dir/Revision/Revision" \
             --smoke-test "$test_dir/smoke.json" >"$test_dir/smoke.log" 2>&1 \
             || { tail -100 "$test_dir/smoke.log"; cat "$test_dir/smoke.json" 2>/dev/null; exit 1; }
           cat "$test_dir/smoke.json"

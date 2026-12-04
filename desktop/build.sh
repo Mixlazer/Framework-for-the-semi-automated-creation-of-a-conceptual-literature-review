@@ -23,7 +23,7 @@ python -m PyInstaller \
     --distpath "$build/bundle" --workpath "$build/work" --specpath "$build" --paths "$root" \
     --add-data "$root/web:web" --add-data "$root/examples:examples" \
     --collect-all webview --hidden-import webview.platforms.qt \
-    --collect-binaries onnxruntime --copy-metadata huggingface-hub \
+    --collect-binaries onnxruntime --copy-metadata huggingface-hub --collect-all hf_xet \
     "$root/desktop/launcher.py"
 
 cp LICENSE THIRD_PARTY_NOTICES "$build/bundle/Revision/"

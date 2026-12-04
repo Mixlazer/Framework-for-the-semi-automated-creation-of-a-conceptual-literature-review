@@ -47,7 +47,7 @@ try {
         '--workpath', (Join-Path $BuildRoot 'work'), '--specpath', $BuildRoot, '--distpath', $Bundle, '--paths', $AppSource,
         '--add-data', "$AppSource\web;web", '--add-data', "$AppSource\examples;examples",
         '--collect-all', 'webview', '--collect-all', 'pythonnet', '--collect-all', 'clr_loader',
-        '--collect-binaries', 'onnxruntime', '--copy-metadata', 'huggingface-hub',
+        '--collect-binaries', 'onnxruntime', '--copy-metadata', 'huggingface-hub', '--collect-all', 'hf_xet',
         '--hidden-import', 'webview.platforms.edgechromium', '--hidden-import', 'webview.platforms.winforms',
         (Join-Path $AppSource 'launcher.py')
     )

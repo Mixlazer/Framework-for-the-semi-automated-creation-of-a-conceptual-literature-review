@@ -4,13 +4,13 @@
 
 ## Windows
 
-Скачайте **Revision-Setup-0.3.2-win-x64.exe** в [GitHub Releases](https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases). Установщик для Windows 10/11 x64 добавляет **Revision** на рабочий стол и в меню «Пуск». Он устанавливается для текущего пользователя, включает Python и при необходимости запускает официальный установщик WebView2. Клиенты моделей устанавливаются отдельно с сайтов их разработчиков.
+Скачайте **Revision-Setup-0.3.3-win-x64.exe** в [GitHub Releases](https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases). Установщик для Windows 10/11 x64 добавляет **Revision** на рабочий стол и в меню «Пуск». Он устанавливается для текущего пользователя, включает Python и при необходимости запускает официальный установщик WebView2. Клиенты моделей устанавливаются отдельно с сайтов их разработчиков.
 
 После запуска откройте **Настройки**, выберите CLI и обновите список моделей. Если вход ещё не подтверждён, нажмите **Войти в CLI** или выполните команду из таблицы ниже. Авторизация происходит в терминале и браузере провайдера. После неё обновите список и выставьте отдельно **Модель поиска** и **Модель проверки**.
 
 Установленный OpenCode Desktop также проверяется на наличие командного клиента в профиле Windows. Если клиент установлен в нестандартной папке, нажмите **Указать файл CLI**, выберите исполняемый файл и выберите модель из списка каталога. Для OpenCode Desktop это `opencode-cli.exe`, а для отдельного клиента — `opencode.exe`.
 
-В Windows-установщик включён рантайм Multilingual E5-small. Выберите его в **Эмбеддер поиска**, чтобы использовать семантический поиск по корпусу. Весам нужна загрузка при первом запуске E5, дальше модель работает на CPU локально. FRIDA доступна при запуске из исходников с `requirements-frida.txt`.
+В настольных сборках доступны Multilingual E5-small, Multilingual MiniLM и FRIDA. Выберите модель в **Эмбеддер поиска**, чтобы использовать семантический поиск по корпусу. Веса загружаются при первом поиске, дальше модель работает локально на CPU.
 
 По кнопке **+** выберите родительскую папку. Для темы *Устойчивость агентов* в выбранном каталоге появится подпапка *Устойчивость агентов*. Если имя занято, приложение добавит номер. В ней поддерживаются `project.json`, `publications.json` и `index.md`. В настройках можно открыть эту папку в Проводнике. По умолчанию используется `%USERPROFILE%\Revision Projects`. База и параметры окна находятся в `%LOCALAPPDATA%\Revision`. Удаление приложения сохраняет базу и рабочие папки.
 
@@ -18,12 +18,12 @@
 
 ```powershell
 python -m pip install -r requirements-windows.txt
-pwsh -File desktop/build.ps1 -Version 0.3.2
+pwsh -File desktop/build.ps1 -Version 0.3.3
 ```
 
 ## Linux
 
-Скачайте **Revision-0.3.2-linux-x64.tar.gz** на той же странице релиза. Распакуйте архив и запустите `./Revision/Revision` из каталога распаковки. Сборка рассчитана на Ubuntu 24.04 x64 с графическим сеансом. Она включает Qt WebEngine, Python и рантайм E5. Проекты по умолчанию сохраняются в `~/Revision Projects`, данные приложения — в `$XDG_DATA_HOME/revision` или `~/.local/share/revision`.
+Скачайте **Revision-0.3.3-linux-x64.tar.gz** на той же странице релиза. Распакуйте архив и запустите `./Revision/Revision` из каталога распаковки. Сборка рассчитана на Ubuntu 24.04 x64 с графическим сеансом. Она включает Qt WebEngine, Python и ONNX Runtime. Проекты по умолчанию сохраняются в `~/Revision Projects`, данные приложения — в `$XDG_DATA_HOME/revision` или `~/.local/share/revision`.
 
 Если CLI ещё не настроен, войдите в провайдера через терминал. Для Codex выполните `codex login`, затем обновите каталог в настройках «Ревизии». Для нестандартной установки укажите исполняемый файл CLI в настройках.
 
@@ -33,7 +33,7 @@ pwsh -File desktop/build.ps1 -Version 0.3.2
 sudo apt-get install libegl1 libgl1 libnss3 libasound2t64 libpulse0 libva-drm2 \
   libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0
 python -m pip install -r requirements-linux.txt
-bash desktop/build.sh 0.3.2
+bash desktop/build.sh 0.3.3
 ```
 
 GitHub Actions собирает Windows и Linux из одного коммита на `main` и в ветках `release/vX.Y.Z`. Релизная ветка публикует обе сборки вместе после прохождения проверок на обеих системах.
@@ -90,12 +90,10 @@ SQLite хранится в `.review-data/review.sqlite`. Для другого �
 
 Локальный поиск использует лексическое ранжирование, релевантные абзацы и один шаг по связям публикаций и понятий. Результаты открывают точный сохранённый фрагмент или оригинальную публикацию. По кнопке **Ответить с источниками** модель проверки получает извлечённые свидетельства и номера допустимых ссылок. По умолчанию поиск работает без внешних зависимостей.
 
-Опциональные эмбеддеры устанавливаются отдельно. E5-small использует int8 ONNX на CPU. FRIDA требует PyTorch и больше памяти. Первый запуск загружает веса.
+При запуске из исходников семантический поиск включается после установки ONNX Runtime и зависимостей. E5-small и MiniLM используют квантованные веса. FRIDA использует ONNX-экспорт энкодера [FRIDA](https://huggingface.co/ai-forever/FRIDA) с CLS-пулингом и скачивает около 3,3 ГБ при первом поиске. [ONNX-экспорт FRIDA](https://huggingface.co/geologist387/FRIDA-transformed)
 
 ```bash
 python -m pip install -r requirements-embeddings.txt
-# Или FRIDA
-python -m pip install -r requirements-frida.txt
 ```
 
 Затем выберите эмбеддер в настройках. При недоступности весов работает лексический поиск по графу с сообщением в интерфейсе.

@@ -17,8 +17,9 @@ OPENCODE_FIXTURE = """
 import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
+version = os.environ.get("FIXTURE_OPENCODE_VERSION", "v2.0.12")
 if args == ["--version"]:
-    print("2.0.12")
+    print("opencode " + version)
 elif args[:2] == ["auth", "list"]:
     assert "--standalone" in args
     print(json.dumps([
@@ -26,7 +27,7 @@ elif args[:2] == ["auth", "list"]:
         {"id":"paid","connections":[{"type":"credential","method":"key"}]},
     ]))
 elif args[0] == "models":
-    assert "--standalone" in args
+    assert ("--standalone" in args) == version.startswith("v2.")
     print("openai/test-model\\npaid/expensive")
 elif args[0] == "run":
     assert "--standalone" in args
@@ -102,6 +103,11 @@ class Agents(unittest.TestCase):
                 options = providers.catalog({"provider": "opencode"})
                 self.assertEqual(options["auth"], "account")
                 self.assertEqual(options["models"], ["openai/test-model"])
+                self.assertEqual(options["version"], "2.0.12")
+                with patch.dict(os.environ, {"FIXTURE_OPENCODE_VERSION": "v1.19.6"}):
+                    legacy = providers.catalog({"provider": "opencode", "auth": "configured"})
+                    self.assertEqual(legacy["models"], ["openai/test-model", "paid/expensive"])
+                    self.assertEqual(legacy["version"], "1.19.6")
                 payload = 'Кириллица: "\n' * 1600
                 result = json.loads(
                     providers.run_model(
@@ -196,6 +202,7 @@ class Agents(unittest.TestCase):
             ),
             set(),
         )
+        self.assertEqual(agents.opencode_accounts('[{"id":"openai","connections":[null]}]'), set())
 
 
 class Workspaces(unittest.TestCase):

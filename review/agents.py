@@ -21,19 +21,23 @@ from .store import dumps
 COMMANDS = {
     "codex": ("codex",),
     "claude": ("claude",),
-    "opencode": ("opencode",),
+    "opencode": ("opencode", "opencode2"),
     "cursor": ("cursor-agent", "agent"),
     "antigravity": ("agy",),
 }
 LOCAL_RUNTIMES = {"lmstudio", "omlx"}
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+,=\[\]\-]{0,180}(?:#[A-Za-z0-9_-]{1,28})?")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-VERSION = re.compile(r"\b\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]+)?\b")
+VERSION = re.compile(r"\bv?(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]+)?)\b", re.I)
 CODEX_LOCK = Lock()
 KNOWN_NODE_ENTRIES = {
     "codex": ("@openai/codex/bin/codex.js",),
     "claude": ("@anthropic-ai/claude-code/cli.js",),
-    "opencode": ("@opencode/cli/bin/opencode", "opencode-ai/bin/opencode"),
+    "opencode": (
+        "@opencode/cli/bin/opencode.cjs",
+        "@opencode/cli/bin/opencode",
+        "opencode-ai/bin/opencode",
+    ),
 }
 INSTALL_DIRS = {
     "codex": (".local/bin", ".codex/bin"),
@@ -124,10 +128,17 @@ def bundled_codex(shim):
 
 
 def resolve_agent(path, provider, paths):
-    if not path.is_absolute() or not path.is_file():
+    try:
+        if not path.is_absolute() or not path.is_file():
+            return None
+        if os.name != "nt":
+            return Agent(path, (str(path.resolve(strict=True)),)) if os.access(path, os.X_OK) else None
+        return resolve_windows_agent(path, provider, paths)
+    except (OSError, RuntimeError):
         return None
-    if os.name != "nt":
-        return Agent(path, (str(path.resolve()),)) if os.access(path, os.X_OK) else None
+
+
+def resolve_windows_agent(path, provider, paths):
     if path.suffix.casefold() == ".exe":
         if (
             provider == "opencode"
@@ -135,7 +146,7 @@ def resolve_agent(path, provider, paths):
             and path.name.casefold() != "opencode-cli.exe"
         ):
             return None
-        return Agent(path, (str(path.resolve()),))
+        return Agent(path, (str(path.resolve(strict=True)),))
     if path.suffix.casefold() != ".cmd":
         return None
     if provider == "cursor":
@@ -203,10 +214,11 @@ def executable(provider):
         for root in dict.fromkeys(roots):
             for suffix in suffixes:
                 path = root / (name + suffix)
-                if name == "agent" and "cursor" not in str(path.resolve()).casefold():
-                    continue
                 agent = resolve_agent(path, provider, paths)
-                if agent:
+                if agent and (
+                    name != "agent"
+                    or any("cursor" in item.casefold() for item in (str(path), *agent.prefix))
+                ):
                     return agent
     if os.name == "nt" and provider == "opencode":
         for path in windows_opencode_candidates(os.getenv("LOCALAPPDATA"), os.getenv("APPDATA")):
@@ -288,7 +300,13 @@ def classify(message, fallback="Agent returned an error"):
     ):
         return ProviderError("Sign in to the local CLI and check the connection again", "login_required")
     if any(
-        marker in text for marker in ("unknown option", "unexpected argument", "unrecognized arguments")
+        marker in text
+        for marker in (
+            "unknown option",
+            "unexpected argument",
+            "unrecognized arguments",
+            "unrecognized flag",
+        )
     ):
         return ProviderError("Update the selected CLI to a supported version", "incompatible")
     return ProviderError(fallback)
@@ -531,9 +549,13 @@ def opencode_accounts(raw):
             for item in integrations
             if isinstance(item, dict)
             and isinstance(item.get("id"), str)
-            and item.get("connections")
+            and isinstance(item.get("connections"), list)
+            and item["connections"]
             and all(
-                c.get("type") == "credential" and c.get("method") == "oauth" and not c.get("status")
+                isinstance(c, dict)
+                and c.get("type") == "credential"
+                and c.get("method") == "oauth"
+                and not c.get("status")
                 for c in item["connections"]
             )
         }
@@ -586,7 +608,7 @@ class CliSession:
         raw = self.call("--version", timeout=8)
         match = VERSION.search(raw)
         if match:
-            self.version = match.group()
+            self.version = match.group(1)
             self.major = int(self.version.split(".", 1)[0])
         if self.provider == "opencode" and not self.major:
             raise ProviderError("Could not identify the OpenCode CLI version", "incompatible")
@@ -645,19 +667,20 @@ class CliSession:
     def opencode_status(self, models):
         self.check_version()
         if self.configured:
-            catalog = self.opencode("models", timeout=20) if models else ""
-            return "configured", extract_catalog(catalog, "opencode"), "catalog"
+            choices = extract_catalog(self.opencode("models", timeout=35), "opencode") if models else []
+            return "configured", choices, "catalog" if choices else "unavailable"
         flags = ("--format", "json") if self.major >= 2 else ()
         accounts = opencode_accounts(self.opencode("auth", "list", *flags, timeout=18))
         if not accounts:
             return "login_required", [], "unavailable"
         if not models:
             return "account", accounts, "catalog"
-        catalog = self.opencode("models", timeout=20)
+        catalog = self.opencode("models", timeout=35)
+        choices = [m for m in extract_catalog(catalog, "opencode") if m.split("/")[0] in accounts]
         return (
             "account",
-            [m for m in extract_catalog(catalog, "opencode") if m.split("/")[0] in accounts],
-            "catalog",
+            choices,
+            "catalog" if choices else "unavailable",
         )
 
     def submit(self, provider, model, prompt, *, local=None):
@@ -765,11 +788,11 @@ class CliSession:
 
 def cli_catalog(route):
     key = route["provider"]
-    agent = executable(key)
-    if not agent:
-        return {"available": False, "models": [], "mode": "not_installed", "auth": "not_installed"}
     cli = None
     try:
+        agent = executable(key)
+        if not agent:
+            return {"available": False, "models": [], "mode": "not_installed", "auth": "not_installed"}
         with TemporaryDirectory(prefix="revision-catalog-") as cwd:
             cli = CliSession(key, agent, cwd, configured=route.get("auth") == "configured")
             if key != "opencode":
