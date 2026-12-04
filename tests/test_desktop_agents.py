@@ -89,6 +89,21 @@ class Agents(unittest.TestCase):
                 self.assertEqual(runtime["settings"]["baseURL"], "http://127.0.0.1:8001/v1")
                 self.assertFalse(local["hasKey"])
 
+    def test_windows_opencode_discovers_new_and_legacy_desktop_installations(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            roaming = root / "Roaming"
+            local = root / "Local"
+            cli = roaming / "ai.opencode.desktop" / "cli"
+            for version in ("2.0.9", "2.0.12"):
+                (cli / version).mkdir(parents=True)
+            older = local / "Programs" / "@opencode-aidesktop" / "resources"
+            older.mkdir(parents=True)
+            candidates = list(agents.windows_opencode_candidates(local, roaming))
+            self.assertEqual(candidates[0], cli / "2.0.12" / "opencode-cli.exe")
+            self.assertIn(older / "opencode-cli.exe", candidates)
+            self.assertNotIn(older.parent / "OpenCode.exe", candidates)
+
     def test_codex_recognizes_native_status_on_stderr_and_rejects_api_login(self):
         cli = agents.Agent(Path("/fixture-codex"), ("fixture-codex",))
         for text, expected in (

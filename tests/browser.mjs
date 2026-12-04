@@ -144,7 +144,8 @@ try {
   await projectForm.locator('[name="parentFolder"]').fill(parentFolder);
   assert.equal(await projectForm.locator("select.provider").inputValue(),"opencode");
   await projectForm.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
-  await projectForm.locator("input.model").fill("fixture/model-v1");
+  await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
+  assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1");
   await page.getByRole("button",{name:"Create and start research"}).click();
   await page.getByText("Queue complete",{exact:true}).waitFor();
   await page.waitForFunction(() => localStorage.getItem("review-project")==="2");

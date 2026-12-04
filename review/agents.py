@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 from time import monotonic
 
+from . import __version__
 from .store import dumps
 
 COMMANDS = {
@@ -105,6 +106,12 @@ def resolve_agent(path, provider, paths):
     if os.name != "nt":
         return Agent(path, (str(path.resolve()),)) if os.access(path, os.X_OK) else None
     if path.suffix.casefold() == ".exe":
+        if (
+            provider == "opencode"
+            and (path.parent / "resources" / "app.asar").is_file()
+            and path.name.casefold() != "opencode-cli.exe"
+        ):
+            return None
         return Agent(path, (str(path.resolve()),))
     if path.suffix.casefold() != ".cmd":
         return None
@@ -125,10 +132,40 @@ def resolve_agent(path, provider, paths):
     return None
 
 
+def cli_override_key(provider):
+    return f"REVISION_{cli_name(provider).upper()}_CLI"
+
+
+def windows_opencode_candidates(local, roaming):
+    if roaming:
+        staged = Path(roaming) / "ai.opencode.desktop" / "cli"
+        with suppress(OSError):
+            releases = sorted(
+                staged.iterdir(),
+                key=lambda entry: tuple(map(int, re.findall(r"\d+", entry.name))),
+                reverse=True,
+            )
+            for release in releases:
+                yield release / "opencode-cli.exe"
+                yield release / "opencode.exe"
+    if local:
+        base = Path(local)
+        installs = [base / "OpenCode"]
+        with suppress(OSError):
+            installs.extend(
+                entry
+                for entry in (base / "Programs").iterdir()
+                if "opencode" in entry.name.casefold() and entry.is_dir()
+            )
+        for root in installs:
+            yield root / "opencode-cli.exe"
+            yield root / "resources" / "opencode-cli.exe"
+
+
 def executable(provider):
     provider = cli_name(provider)
     paths = user_paths()
-    override = os.getenv(f"REVISION_{provider.upper()}_CLI")
+    override = os.getenv(cli_override_key(provider))
     if override:
         return resolve_agent(Path(override).expanduser(), provider, paths)
     home = Path.home()
@@ -146,6 +183,10 @@ def executable(provider):
                 agent = resolve_agent(path, provider, paths)
                 if agent:
                     return agent
+    if os.name == "nt" and provider == "opencode":
+        for path in windows_opencode_candidates(os.getenv("LOCALAPPDATA"), os.getenv("APPDATA")):
+            if agent := resolve_agent(path, provider, paths):
+                return agent
     return None
 
 
@@ -302,7 +343,7 @@ def codex_catalog(agent, cwd, env):
         {
             "id": 0,
             "method": "initialize",
-            "params": {"clientInfo": {"name": "revision", "version": "0.3.0"}},
+            "params": {"clientInfo": {"name": "revision", "version": __version__}},
         },
         {"method": "initialized"},
         {"id": 1, "method": "model/list", "params": {"limit": 100, "includeHidden": False}},

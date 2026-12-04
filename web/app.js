@@ -707,6 +707,8 @@ function routePanel(role, route) {
       <label class="form-label">${esc(t("keyEnv"))}<input class="key-env" maxlength="75" placeholder="REVIEW_PROVIDER_API_KEY" value="${esc(route?.keyEnv || "")}"></label></div>
     <div class="model-line"><input class="model" type="text" list="models-${role}" maxlength="210" aria-label="${esc(t("model") + " · " + t(role + "Route"))}" placeholder="${esc(t("modelDefault"))}" value="${esc(route?.model || "")}">
     <datalist id="models-${role}"></datalist>${iconButton(t("refreshModels"),"refresh","models",`data-role="${role}"`)}</div>
+    <label class="form-label model-choice" hidden>${esc(t("modelCatalog"))}
+      <select class="catalog-models"></select></label>
     <div class="connection-line" aria-live="polite"><small class="catalog-state"></small><span class="cli-tools"></span></div></fieldset>`;
 }
 function getRoute(panel) {
@@ -723,10 +725,12 @@ function refreshRouteView(panel) {
   panel.querySelector(".opencode-auth").hidden = provider !== "opencode";
   panel.querySelector(".auth-hint").textContent = t(auth === "configured" ? "openCodeConfiguredHint" : "openCodeAccountHint");
   const modelLine = panel.querySelector(".model-line");
+  panel.querySelector(".model-choice").hidden = true;
+  panel.querySelector(".catalog-models").replaceChildren();
   modelLine.hidden = provider === "builtin";
   modelLine.querySelector(".model").placeholder = externalRoute || provider === "opencode" ? t("modelId") : t("modelDefault");
   panel.querySelector(".catalog-state").textContent = provider === "builtin" ? t("builtinDescription") : "";
-  panel.querySelector(".cli-tools").replaceChildren();
+  panel.querySelector(".cli-tools").innerHTML = cliPickerButton(panel,provider);
   delete panel.dataset.auth;
   catalogRequests.delete(panel);
 }
@@ -743,6 +747,10 @@ function requireLaunchable(route,panel) {
   }
   if (cliIssues.has(panel.dataset.auth)) throw new Error(t(connectionText[panel.dataset.auth]));
 }
+function cliPickerButton(panel,provider) {
+  return state?.capabilities?.cliPicker && (cliHelp[provider] || localProviders.has(provider)) ?
+    `${button(t("chooseCli"),"folder","choose-cli","small",`data-role="${panel.dataset.role}"`)}` : "";
+}
 function connectionStatus(panel, route, result) {
   const status = panel.querySelector(".catalog-state");
   panel.dataset.auth = result.auth || "";
@@ -756,6 +764,7 @@ function connectionStatus(panel, route, result) {
   const [command,docs] = help;
   const missing = result.mode === "not_installed";
   panel.querySelector(".cli-tools").innerHTML = `<a href="${docs}" target="_blank" rel="noopener noreferrer">${esc(t(missing ? "installCli" : "cliDocs"))}</a>
+    ${cliPickerButton(panel,route.provider)}
     ${missing || localProviders.has(route.provider) ? "" : desktop() ?
       button(t("cliLogin"),"external","agent-login","small",`data-provider="${route.provider}"`) :
       `<code title="${esc(t("terminalLogin"))}">${esc(command)}</code>`}`;
@@ -775,6 +784,11 @@ async function fetchModels(panel) {
     panel.querySelector("datalist").innerHTML = result.models.map(m => `<option value="${esc(m)}"></option>`).join("");
     if (result.models.length && JSON.stringify(getRoute(panel)) === fingerprint && !route.model &&
         (route.provider === "api" || localProviders.has(route.provider))) panel.querySelector(".model").value = result.models[0];
+    const select = panel.querySelector(".catalog-models");
+    select.replaceChildren(new Option(t("pickListedModel"),""),
+      ...result.models.map(model => new Option(model,model)));
+    select.value = result.models.includes(getRoute(panel).model) ? getRoute(panel).model : "";
+    panel.querySelector(".model-choice").hidden = result.models.length === 0;
     connectionStatus(panel,route,result);
   } catch (error) {
     if (current()) status.textContent = error.message;
@@ -784,6 +798,10 @@ function bindRoutePanels(current) {
   const panels = [...modal.querySelectorAll(".route-fields")];
   for (const panel of panels) {
     refreshRouteView(panel);
+    const select = panel.querySelector(".catalog-models");
+    const model = panel.querySelector(".model");
+    select.addEventListener("change", () => { if (select.value) model.value = select.value; });
+    model.addEventListener("input", () => { select.value = model.value; });
     panel.querySelector(".provider").addEventListener("change", () => {
       const currentProvider = getRoute(panel).provider;
       const previous = current[panel.dataset.role]?.provider === currentProvider ? current[panel.dataset.role] : {};
@@ -820,7 +838,8 @@ function openSettings() {
     ${hostedModelNote()}${workspaceDetails()}
     ${routePanel("search",current.search)}${routePanel("verify",current.verify)}
     <label class="form-label">${esc(t("embedding"))}<select name="embedding">${supportedEmbedders().map(key =>
-      `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select></label>
+      `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select>
+      ${supportedEmbedders().includes("e5") ? `<small class="field-hint">${esc(t("embeddingDownload"))}</small>` : ""}</label>
     ${formFooter(t("save"))}</form>`);
   const panels = bindRoutePanels(current);
   bindForm("#settings-form", async data => {
@@ -932,6 +951,15 @@ const actions = {
     } finally { button.disabled = false; }
   },
   "open-folder":() => api("open-folder",{}),
+  "choose-cli":async trigger => {
+    const panel = trigger.closest(".route-fields");
+    const {provider} = getRoute(panel);
+    trigger.disabled = true;
+    try {
+      const result = await api("choose-cli",{provider});
+      if (result.chosen && panel.isConnected && getRoute(panel).provider === provider) await fetchModels(panel);
+    } finally { trigger.disabled = false; }
+  },
   "agent-login":async button => {
     button.disabled = true;
     try {
