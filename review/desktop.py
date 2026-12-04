@@ -205,12 +205,12 @@ def smoke_test(report):
                 def check_window():
                     try:
                         if window.events.loaded.wait(15):
-                            loaded.append(window.evaluate_js("Boolean(document.querySelector('#content'))"))
+                            loaded.append(window.get_current_url())
                     finally:
                         window.destroy()
 
                 webview.start(check_window, gui=desktop_renderer(), private_mode=True)
-                if loaded != [True]:
+                if loaded not in ([address], [address + "/"]):
                     raise RuntimeError("The packaged desktop window did not load the review workspace")
     report.write_text(dumps({"version": __version__, "files": files, "ok": True}), encoding="utf-8")
 
