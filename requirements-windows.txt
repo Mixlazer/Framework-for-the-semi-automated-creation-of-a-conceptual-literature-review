@@ -1,3 +1,4 @@
+-r requirements-embeddings.txt
 pywebview==6.2.1
 pyinstaller==6.19.0
 Pillow==12.2.0

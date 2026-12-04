@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import subprocess
-import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from http import HTTPStatus
@@ -15,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import agents, knowledge, providers, sources, workspaces
+from . import agents, embeddings, knowledge, providers, sources, workspaces
 from .store import LANGUAGES, Store, dumps, source_blocks
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -113,13 +112,14 @@ def paper_input(body):
 
 
 class App:
-    def __init__(self, path, *, workspace_root=None, folder_picker=None):
+    def __init__(self, path, *, workspace_root=None, folder_picker=None, cli_picker=None):
         self.store = Store(path)
         self.workspace_root = (
             Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
         )
         self.workspace_lock = Lock()
         self.folder_picker = folder_picker
+        self.cli_picker = cli_picker
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="review-work")
 
     def capabilities(self):
@@ -128,7 +128,8 @@ class App:
             "folderPicker": self.folder_picker is not None,
             "nativeDesktop": os.name == "nt",
             "defaultWorkspace": str(self.workspace_root),
-            **({"embeddings": ["lexical"]} if getattr(sys, "frozen", False) else {}),
+            "embeddings": embeddings.available(),
+            "cliPicker": self.cli_picker is not None,
         }
 
     def sync_workspace(self, project):
@@ -227,6 +228,13 @@ class App:
             start = Path(raw).expanduser() if raw else self.workspace_root
             folder = self.folder_picker(start if start.is_absolute() and start.is_dir() else Path.home())
             return {"folder": folder}
+        if route == "/api/choose-cli":
+            if self.cli_picker is None:
+                raise LookupError("A native CLI picker is unavailable in this session")
+            provider = agents.cli_name(line(body, "provider", 30))
+            if provider not in agents.COMMANDS:
+                raise ValueError("Unknown CLI")
+            return {"chosen": self.cli_picker(provider)}
         if route == "/api/agent-login":
             try:
                 agents.open_login(line(body, "provider", 30))

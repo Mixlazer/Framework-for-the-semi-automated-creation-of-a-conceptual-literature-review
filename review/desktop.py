@@ -1,6 +1,7 @@
 """Desktop window around the loopback server and Windows installer smoke test."""
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -9,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock, Thread
 
-from . import __version__, providers
+from . import __version__, agents, embeddings, providers, workspaces
 from .server import App, Server
 from .store import dumps
 
@@ -97,17 +98,45 @@ def desktop():
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Mixlazer.Revision")
     dialog_lock = Lock()
 
+    preferences = data / "cli-paths.json"
+    try:
+        stored = json.loads(preferences.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        stored = {}
+    paths = {
+        name: stored[name]
+        for name in agents.COMMANDS
+        if isinstance(stored, dict) and isinstance(stored.get(name), str)
+    }
+    for provider, file in paths.items():
+        os.environ.setdefault(agents.cli_override_key(provider), file)
+
+    def choose(kind, start, **options):
+        with dialog_lock:
+            result = window.create_file_dialog(kind, directory=str(start), **options)
+            return result[0] if result else None
+
     def pick_folder(start):
-        if not dialog_lock.acquire(blocking=False):
-            return None
-        try:
-            paths = window.create_file_dialog(webview.FileDialog.FOLDER, directory=str(start))
-            return paths[0] if paths else None
-        finally:
-            dialog_lock.release()
+        return choose(webview.FileDialog.FOLDER, start)
+
+    def pick_cli(provider):
+        filename = choose(webview.FileDialog.OPEN, Path.home(), file_types=("CLI (*.exe;*.cmd)",))
+        if filename is None:
+            return False
+        path = Path(filename)
+        if not agents.resolve_agent(path, provider, agents.user_paths()):
+            raise ValueError("Choose the CLI executable or its supported npm shim")
+        updated = {**paths, provider: str(path)}
+        workspaces.atomic_text(preferences, dumps(updated))
+        paths.update(updated)
+        os.environ[agents.cli_override_key(provider)] = str(path)
+        return True
 
     app = App(
-        data / "review.sqlite", workspace_root=Path.home() / "Revision Projects", folder_picker=pick_folder
+        data / "review.sqlite",
+        workspace_root=Path.home() / "Revision Projects",
+        folder_picker=pick_folder,
+        cli_picker=pick_cli if os.name == "nt" else None,
     )
     with serving(app, APP_PORT) as address:
         window = webview.create_window(APP_NAME, address, width=1280, height=850, min_size=(420, 540))
@@ -126,6 +155,11 @@ def smoke_test(report):
 
         if not callable(webview.start):
             raise RuntimeError("The packaged WebView is unavailable")
+        if "e5" not in embeddings.available():
+            raise RuntimeError("The packaged E5 runtime is unavailable")
+        vector = embeddings.embed("e5", ("Публикации",), "query")[0]
+        if len(vector) != 384 or abs(float(vector @ vector) - 1) > 0.01:
+            raise RuntimeError("The packaged E5 runtime returned an invalid embedding")
     with TemporaryDirectory(prefix="revision-setup-test-") as root:
         base = Path(root)
         parent = base / "Папка для обзоров"

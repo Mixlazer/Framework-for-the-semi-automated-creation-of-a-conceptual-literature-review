@@ -2,6 +2,7 @@
 
 import os
 from functools import lru_cache
+from importlib.util import find_spec
 from threading import RLock
 
 MODELS = {"e5": "Xenova/multilingual-e5-small", "frida": "ai-forever/FRIDA"}
@@ -10,6 +11,14 @@ REVISIONS = {
     "frida": "850455b605544a944739b25f81ddf812b6e3d0d5",
 }
 LOCK = RLock()
+
+
+def available():
+    backends = {
+        "e5": ("huggingface_hub", "numpy", "onnxruntime", "tokenizers"),
+        "frida": ("sentence_transformers",),
+    }
+    return ["lexical", *(name for name, modules in backends.items() if all(find_spec(m) for m in modules))]
 
 
 class E5Onnx:

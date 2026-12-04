@@ -258,7 +258,7 @@ select { min-width: 0; }
 .route-fields .form-label { margin-bottom: 0; }
 .provider-line, .model-line { display: flex; align-items: center; gap: 7px; }
 .provider-line select, .model-line input, .model-line select { flex: 1; width: 100%; min-width: 0; }
-.provider-logo { display: grid; place-items: center; border: 1px solid var(--line); background: #faf9f5; color: #23362a; border-radius: 7px; width: 37px; height: 37px; flex: none; }
+.provider-logo { color-scheme: light; display: grid; place-items: center; border: 1px solid var(--line); background: #faf9f5; color: #23362a; border-radius: 7px; width: 37px; height: 37px; flex: none; }
 .provider-logo img { width: 19px; height: 19px; }
 .catalog-state, .field-hint { color: var(--muted); font-size: .76rem; font-weight: 400; }
 .route-url { display: grid; gap: 7px; }
