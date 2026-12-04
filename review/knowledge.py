@@ -9,6 +9,8 @@ from . import providers
 from .embeddings import MODELS as EMBEDDERS
 from .embeddings import embed
 
+SEMANTIC_FLOORS = {"e5": 0.55, "minilm": 0.25, "frida": 0.15}
+
 COMMON = {
     "the",
     "and",
@@ -498,8 +500,9 @@ def graph_search(query, config, review, papers, links, sources=None):
             q = embed(embedding, (query,), "query")[0]
             vectors = embed(embedding, tuple(docs.values()), "document")
             maximum = max(1e-6, *scores.values())
+            floor = SEMANTIC_FLOORS[embedding]
             scores = {
-                key: 0.52 * scores[key] / maximum + 0.48 * max(0, float(q @ vector) - 0.55) / 0.45
+                key: 0.52 * scores[key] / maximum + 0.48 * max(0, float(q @ vector) - floor) / (1 - floor)
                 for key, vector in zip(docs, vectors, strict=True)
             }
             method = embedding + "+lexical+graph"
