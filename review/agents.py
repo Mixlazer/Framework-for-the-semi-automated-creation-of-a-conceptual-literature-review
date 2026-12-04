@@ -2,8 +2,10 @@
 
 import json
 import os
+import platform
 import re
 import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -100,6 +102,27 @@ def bundled_cursor(shim):
     return None
 
 
+def bundled_codex(shim):
+    arch, target = (
+        ("arm64", "aarch64-pc-windows-msvc")
+        if platform.machine().casefold() in {"arm64", "aarch64"}
+        else ("x64", "x86_64-pc-windows-msvc")
+    )
+    modules = shim.parent / "node_modules"
+    package = modules / "@openai" / "codex"
+    vendors = (
+        package / "node_modules" / "@openai" / f"codex-win32-{arch}" / "vendor",
+        modules / "@openai" / f"codex-win32-{arch}" / "vendor",
+        package / "vendor",
+    )
+    for vendor in vendors:
+        for binary_dir in ("bin", "codex"):
+            binary = vendor / target / binary_dir / "codex.exe"
+            if binary.is_file():
+                return Agent(shim, (str(binary.resolve()),))
+    return None
+
+
 def resolve_agent(path, provider, paths):
     if not path.is_absolute() or not path.is_file():
         return None
@@ -117,6 +140,8 @@ def resolve_agent(path, provider, paths):
         return None
     if provider == "cursor":
         return bundled_cursor(path)
+    if provider == "codex" and (native := bundled_codex(path)):
+        return native
     if provider == "opencode":
         for package in ("@opencode/cli", "opencode-ai"):
             native = path.parent / "node_modules" / package / "bin" / "opencode.exe"
@@ -192,6 +217,12 @@ def executable(provider):
 
 def agent_env(provider, agent, *, configured=False):
     env = os.environ.copy()
+    if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+        # External CLIs need the system libraries, not the desktop bundle's libraries.
+        if original := env.pop("LD_LIBRARY_PATH_ORIG", None):
+            env["LD_LIBRARY_PATH"] = original
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
     for name in tuple(env):
         normalized = name.upper()
         is_key = normalized.endswith(("_API_KEY", "_ACCESS_TOKEN", "_AUTH_TOKEN"))
@@ -338,32 +369,29 @@ def extract_catalog(raw, provider):
     return names(candidates)
 
 
-def codex_catalog(agent, cwd, env):
-    messages = [
-        {
-            "id": 0,
-            "method": "initialize",
-            "params": {"clientInfo": {"name": "revision", "version": __version__}},
-        },
-        {"method": "initialized"},
-        {"id": 1, "method": "model/list", "params": {"limit": 100, "includeHidden": False}},
-    ]
+def codex_status(agent, cwd, env, *, models):
     queue = Queue()
 
     def collect(stream):
-        for event in stream:
-            value = json_object(event)
-            if value.get("id") in (0, 1):
-                queue.put(value)
-        queue.put(None)
+        try:
+            for event in stream:
+                value = json_object(event)
+                if "result" in value or "error" in value:
+                    queue.put(value)
+        finally:
+            queue.put(None)
 
-    argv = agent.argv(
-        "app-server", "-c", 'model_provider="openai"', "-c", "sqlite_home=" + json.dumps(str(cwd))
-    )
     with (
         CODEX_LOCK,
+        TemporaryDirectory(prefix="revision-codex-") as sqlite_home,
         subprocess.Popen(  # noqa: S603 - fixed Codex app-server command
-            argv,
+            agent.argv(
+                "app-server",
+                "-c",
+                'model_provider="openai"',
+                "-c",
+                "sqlite_home=" + json.dumps(sqlite_home),
+            ),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -381,26 +409,72 @@ def codex_catalog(agent, cwd, env):
             proc.stdin.write(dumps(message) + "\n")
             proc.stdin.flush()
 
-        def receive(ident):
-            deadline = monotonic() + 10
-            while monotonic() < deadline:
-                response = queue.get(timeout=max(0.01, deadline - monotonic()))
+        deadline = monotonic() + 45
+        request_id = 0
+
+        def request(method, params):
+            nonlocal request_id
+            request_id += 1
+            send({"id": request_id, "method": method, "params": params})
+            while (remaining := deadline - monotonic()) > 0:
+                response = queue.get(timeout=remaining)
                 if response is None:
                     break
-                if response.get("id") == ident and isinstance(response.get("result"), dict):
+                if response.get("id") != request_id:
+                    continue
+                if isinstance(response.get("result"), dict):
                     return response["result"]
+                error = response.get("error")
+                if isinstance(error, dict):
+                    if error.get("code") == -32601:
+                        raise ProviderError("Update Codex CLI and refresh the connection", "incompatible")
+                    raise classify(str(error.get("message", "")), "Codex app-server request failed")
+                break
+            else:
+                raise Empty
             raise ProviderError("Codex did not return a model catalog", "catalog_unavailable")
 
         try:
-            send(messages[0])
-            receive(0)
-            send(messages[1])
-            send(messages[2])
-            return names(item.get("model") or item.get("id") for item in receive(1).get("data", []))
-        except (Empty, BrokenPipeError) as exc:
+            request("initialize", {"clientInfo": {"name": "revision", "version": __version__}})
+            send({"method": "initialized"})
+            account = request("account/read", {"refreshToken": False}).get("account")
+            if account is None:
+                return "login_required", [], "unavailable"
+            if not isinstance(account, dict) or account.get("type") != "chatgpt":
+                return "other_account", [], "unavailable"
+            if not models:
+                return "account", [], "unavailable"
+            cursor = None
+            seen = set()
+            model_ids = []
+            while True:
+                result = request("model/list", {"cursor": cursor, "limit": 100, "includeHidden": False})
+                items = result.get("data")
+                if not isinstance(items, list):
+                    raise ProviderError("Codex returned an invalid model catalog", "catalog_unavailable")
+                model_ids.extend(
+                    item.get("model") or item.get("id")
+                    for item in items
+                    if isinstance(item, dict) and not item.get("hidden")
+                )
+                cursor = result.get("nextCursor")
+                if cursor is None:
+                    choices = names(model_ids)
+                    return "account", choices, "catalog" if choices else "unavailable"
+                if not isinstance(cursor, str) or not cursor or cursor in seen:
+                    raise ProviderError("Codex returned an invalid model cursor", "catalog_unavailable")
+                seen.add(cursor)
+        except Empty as exc:
+            raise ProviderError("Codex timed out while loading models", "timeout") from exc
+        except OSError as exc:
             raise ProviderError("Codex did not return a model catalog", "catalog_unavailable") from exc
         finally:
-            if proc.poll() is None:
+            # EOF lets the npm launcher reap its native Codex child before the temp directory is removed.
+            with suppress(OSError):
+                proc.stdin.close()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
                 proc.kill()
 
 
@@ -526,15 +600,7 @@ class CliSession:
         if provider == "opencode":
             return self.opencode_status(models)
         if provider == "codex":
-            text = self.call("login", "status", timeout=12, allowed=(0, 1), include_stderr=True)
-            if "using chatgpt" not in text.casefold():
-                return (
-                    ("other_account" if "api key" in text.casefold() else "login_required"),
-                    [],
-                    "unavailable",
-                )
-            if models:
-                return "account", codex_catalog(self.agent, self.cwd, self.env), "catalog"
+            return codex_status(self.agent, self.cwd, self.env, models=models)
         elif provider == "claude":
             value = json_object(self.call("auth", "status", timeout=12, allowed=(0, 1)))
             if value.get("authMethod") != "claude.ai" or value.get("apiProvider") not in (

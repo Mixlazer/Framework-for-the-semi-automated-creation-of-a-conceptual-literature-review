@@ -42,6 +42,50 @@ else:
     raise SystemExit(2)
 """
 
+CODEX_FIXTURE = """
+import json, os, sys
+
+if sys.argv[1:] == ["--version"]:
+    print("codex-cli 0.172.0")
+    raise SystemExit
+if sys.argv[1] == "exec":
+    assert sys.argv[sys.argv.index("--model") + 1] == "codex-second"
+    assert sys.stdin.buffer.read().decode("utf-8") == "Review"
+    print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
+    raise SystemExit
+assert sys.argv[1] == "app-server"
+steps = []
+for line in sys.stdin.buffer:
+    request = json.loads(line)
+    method = request["method"]
+    steps.append(method)
+    if method == "initialized":
+        continue
+    error = None
+    if method == "initialize":
+        print(json.dumps({"method":"notification/test"}), flush=True)
+        result = {"userAgent":"fixture"}
+    elif method == "account/read":
+        assert steps[:3] == ["initialize", "initialized", "account/read"]
+        kind = os.environ.get("FIXTURE_CODEX_ACCOUNT", "chatgpt")
+        result = {"account": {"type":kind} if kind else None}
+    elif method == "model/list":
+        assert kind == "chatgpt"
+        assert request["params"]["includeHidden"] is False
+        if os.environ.get("FIXTURE_CODEX_RPC_ERROR"):
+            error = {"code":-32601,"message":"Method not found"}
+        elif request["params"]["cursor"] is None:
+            result = {"data":[{"id":"internal-id","model":"codex-first"},
+                              {"id":"hidden-model","hidden":True}],"nextCursor":"next-page"}
+        else:
+            assert request["params"]["cursor"] == "next-page"
+            result = {"data":[None,{"id":"codex-second"},{"id":"codex-first"}],"nextCursor":None}
+    else:
+        raise AssertionError(method)
+    reply = {"error":error} if error else {"result":result}
+    print(json.dumps({"id":request["id"], **reply}), flush=True)
+"""
+
 
 class Agents(unittest.TestCase):
     def test_opencode_account_and_local_routes_use_the_same_real_process_boundary(self):
@@ -104,16 +148,37 @@ class Agents(unittest.TestCase):
             self.assertIn(older / "opencode-cli.exe", candidates)
             self.assertNotIn(older.parent / "OpenCode.exe", candidates)
 
-    def test_codex_recognizes_native_status_on_stderr_and_rejects_api_login(self):
-        cli = agents.Agent(Path("/fixture-codex"), ("fixture-codex",))
-        for text, expected in (
-            ("Logged in using ChatGPT\n", "account"),
-            ("Logged in using an API key\n", "other_account"),
-            ("Not logged in\n", "login_required"),
-        ):
-            with patch.object(agents, "run_cli", return_value=text) as run:
-                self.assertEqual(agents.CliSession("codex", cli, ".").status()[0], expected)
-                self.assertTrue(run.call_args.kwargs["include_stderr"])
+    def test_codex_catalog_and_model_selection_use_native_process_protocol(self):
+        with TemporaryDirectory() as root:
+            script = Path(root) / "fixture codex.py"
+            script.write_text(CODEX_FIXTURE, encoding="utf-8")
+            cli = agents.Agent(script, (sys.executable, str(script)))
+            route = {"provider": "codex"}
+            with patch.object(agents, "executable", return_value=cli):
+                result = providers.catalog(route)
+                self.assertEqual(result["auth"], "account")
+                self.assertEqual(result["models"], ["codex-first", "codex-second"])
+                self.assertEqual(result["version"], "0.172.0")
+                self.assertEqual(providers.run_model({**route, "model": "codex-second"}, "Review"), "ok")
+                for kind, expected in (("apiKey", "other_account"), ("", "login_required")):
+                    with patch.dict(os.environ, {"FIXTURE_CODEX_ACCOUNT": kind}):
+                        options = providers.catalog(route)
+                        self.assertEqual(options["auth"], expected)
+                        self.assertEqual(options["models"], [])
+                with patch.dict(os.environ, {"FIXTURE_CODEX_RPC_ERROR": "1"}):
+                    self.assertEqual(providers.catalog(route)["auth"], "incompatible")
+
+    def test_windows_npm_codex_can_use_native_binary(self):
+        with TemporaryDirectory() as root:
+            modules = Path(root) / "node_modules"
+            triple = "x86_64-pc-windows-msvc"
+            vendor = Path("@openai/codex-win32-x64/vendor") / triple
+            native = modules / "@openai/codex/node_modules" / vendor / "bin/codex.exe"
+            native.parent.mkdir(parents=True)
+            native.touch()
+            with patch.object(agents.platform, "machine", return_value="AMD64"):
+                resolved = agents.bundled_codex(Path(root) / "codex.cmd")
+            self.assertEqual(resolved.prefix, (str(native.resolve()),))
 
     def test_native_json_before_any_plain_text_uses_structured_terminal_result(self):
         stream = (

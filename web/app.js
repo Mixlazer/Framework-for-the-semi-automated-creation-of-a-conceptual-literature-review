@@ -636,7 +636,7 @@ function openManual() {
 }
 function hostedModelNote() {
   return hosted() ? `<p class="state-note">${esc(t("hostedModelInfo"))}
-    <a target="_blank" rel="noopener noreferrer" href="${releasePage}">${esc(t("windowsDownload"))}</a></p>` : "";
+    <a target="_blank" rel="noopener noreferrer" href="${releasePage}">${esc(t("desktopDownload"))}</a></p>` : "";
 }
 function projectFolderInput() {
   if (!localProjects()) return "";
@@ -738,7 +738,7 @@ const connectionText = {
   account:"accountReady", configured:"configuredReady", local:"localReady", api:"apiReady",
   login_required:"loginRequired", other_account:"differentBilling", not_installed:"cliMissing",
   endpoint_unavailable:"endpointUnavailable", incompatible:"cliUpdate", timeout:"connectionTimeout",
-  quota:"quotaReached",
+  quota:"quotaReached", catalog_unavailable:"catalogError",
 };
 const cliIssues = new Set(["login_required","other_account","not_installed","endpoint_unavailable","incompatible"]);
 function requireLaunchable(route,panel) {
@@ -756,7 +756,8 @@ function connectionStatus(panel, route, result) {
   panel.dataset.auth = result.auth || "";
   const code = connectionText[result.auth];
   const catalog = ({catalog:"modelsAvailable", aliases:"aliasesOnly",not_installed:"cliMissing"})[result.mode];
-  status.textContent = [code && t(code),!code && !catalog && t("catalogError"),
+  status.textContent = [code && t(code),result.auth === "account" && !result.models.length && t("catalogError"),
+    !code && !catalog && t("catalogError"),
     result.mode === "aliases" && t("aliasesOnly"),result.models.length && t("modelsLoaded") + " " + result.models.length,
     result.version && "v" + result.version].filter(Boolean).join(" · ") || (catalog ? t(catalog) : t("catalogError"));
   const help = cliHelp[localProviders.has(route.provider) ? "opencode" : route.provider];

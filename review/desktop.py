@@ -1,4 +1,4 @@
-"""Desktop window around the loopback server and Windows installer smoke test."""
+"""Desktop window around the loopback server and packaged application smoke tests."""
 
 import argparse
 import json
@@ -120,7 +120,8 @@ def desktop():
         return choose(webview.FileDialog.FOLDER, start)
 
     def pick_cli(provider):
-        filename = choose(webview.FileDialog.OPEN, Path.home(), file_types=("CLI (*.exe;*.cmd)",))
+        filters = {"file_types": ("CLI (*.exe;*.cmd)",)} if os.name == "nt" else {}
+        filename = choose(webview.FileDialog.OPEN, Path.home(), **filters)
         if filename is None:
             return False
         path = Path(filename)
@@ -136,16 +137,22 @@ def desktop():
         data / "review.sqlite",
         workspace_root=Path.home() / "Revision Projects",
         folder_picker=pick_folder,
-        cli_picker=pick_cli if os.name == "nt" else None,
+        cli_picker=pick_cli,
     )
     with serving(app, APP_PORT) as address:
         window = webview.create_window(APP_NAME, address, width=1280, height=850, min_size=(420, 540))
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         webview.start(
-            gui="edgechromium" if os.name == "nt" else None,
+            gui=desktop_renderer(),
             private_mode=False,
             storage_path=str(data / "webview"),
         )
+
+
+def desktop_renderer():
+    if os.name == "nt":
+        return "edgechromium"
+    return "qt" if sys.platform.startswith("linux") else None
 
 
 def smoke_test(report):
@@ -189,6 +196,22 @@ def smoke_test(report):
                 raise RuntimeError("The installed application did not create its review directory")
             if not (workspace / "index.md").read_text(encoding="utf-8").startswith("# "):
                 raise RuntimeError("The installed application did not export the review index")
+            if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+                import webview
+
+                window = webview.create_window(APP_NAME, address, width=900, height=650)
+                loaded = []
+
+                def check_window():
+                    try:
+                        if window.events.loaded.wait(15):
+                            loaded.append(window.get_current_url())
+                    finally:
+                        window.destroy()
+
+                webview.start(check_window, gui=desktop_renderer(), private_mode=True)
+                if loaded not in ([address], [address + "/"]):
+                    raise RuntimeError("The packaged desktop window did not load the review workspace")
     report.write_text(dumps({"version": __version__, "files": files, "ok": True}), encoding="utf-8")
 
 
@@ -215,10 +238,10 @@ def main():
                 )
     except Exception:
         LOG.exception("Desktop startup failed")
+        runtime = " Проверьте Microsoft Edge WebView2 Runtime." if os.name == "nt" else ""
         message(
             "Не удалось запустить «Ревизию»."  # noqa: RUF001 - Russian interface string.
-            " Проверьте Microsoft Edge WebView2 Runtime. "
-            f"Журнал запуска: {data_home() / 'desktop.log'}"
+            f"{runtime} Журнал запуска: {data_home() / 'desktop.log'}"
         )
         return 1
     return 0
