@@ -1,0 +1,191 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {Miniflare} from "miniflare";
+import {readFile} from "node:fs/promises";
+import {fileURLToPath} from "node:url";
+import {setTimeout as delay} from "node:timers/promises";
+import {claimsFrom,groundedAnswer} from "../sites/knowledge.mjs";
+import {parseAtom} from "../sites/scholar.mjs";
+
+await import("../scripts/build-sites.mjs");
+const root = new URL("../",import.meta.url);
+const domain = "http://review.test";
+const observed=[];
+const quote="A local experiment measured auditable evidence";
+const records={
+  "2305.14325v2":{title:"Debate & Evidence",abstract:quote+" against independent sources."},
+  "2402.18272v1":{title:"Independent Verification",abstract:"A verified baseline for evidence quality."},
+};
+const atom=(values)=> `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">${values.map(id=>`
+  <entry><id>https://arxiv.org/abs/${id}</id><title>${records[id].title.replaceAll("&","&amp;")}</title>
+  <summary>${records[id].abstract}</summary><author><name>Test Author</name></author>
+  <published>2023-05-01T10:00:00Z</published></entry>`).join("")}</feed>`;
+
+const mf = new Miniflare({
+  modules:true, compatibilityDate:"2026-07-30",
+  scriptPath:fileURLToPath(new URL("dist/server/index.js",root)),
+  d1Databases:{DB:"review-d1-test"},
+  bindings:{REVIEW_API_ORIGIN:"https://models.fixture.test",REVIEW_FIXTURE_API_KEY:"fixture-secret"},
+  outboundService:async request=>{
+    const url=new URL(request.url);
+    if (url.hostname==="export.arxiv.org") {
+      const explicit=url.searchParams.get("id_list");
+      const wanted=explicit?Object.keys(records).filter(id=>explicit.split(",").some(key=>id.startsWith(key))):["2305.14325v2"];
+      return new Response(atom(wanted));
+    }
+    if (url.hostname==="api.crossref.org") return Response.json({message:{items:[]}});
+    if (url.hostname==="arxiv.org") return new Response(`<article><section id="methods"><p>${quote} and specific limitations in this simulated experiment.</p></section>
+       <section class="ltx_bibliography"><a href="https://arxiv.org/abs/2402.18272v1">Source</a></section></article>`);
+    if (url.hostname==="models.fixture.test") {
+      assert.equal(request.headers.get("Authorization"),"Bearer fixture-secret");
+      if (url.pathname.endsWith("/models")) return Response.json({data:[{id:"find"},{id:"audit"}]});
+      const {model,messages}=await request.json();
+      const [prompt,payload]=messages[0].content.split("\nInput JSON:\n");
+      const context=JSON.parse(payload);
+      observed.push({model,prompt,context});
+      const output=prompt.includes("Russian")?"Проверяемое свидетельство":"Verified evidence";
+      let obj;
+      if (prompt.includes("bibliographic searches")) obj={queries:["debate evidence"]};
+      else if (prompt.includes("Rank by relevance")) obj={papers:context.papers.map(p=>({id:p.id,summary:output,reason:output}))};
+      else if (prompt.includes("Extract at most")) obj={claims:[
+        {block:context.blocks[0].id,quote,claim:output,limits:output},
+        {block:context.blocks[0].id,quote:"This made up fragment should be rejected",claim:"fabrication"},
+      ]};
+      else if (prompt.includes("Independently assess")) obj={verdicts:context.claims.map(c=>({id:c.id,status:"supported",reason:output}))};
+      else if (prompt.includes("stable ASCII slug")) obj={title:output,intro:output,concepts:[
+        {id:"verification",title:output,definition:output,claims:[context.claims[0].id]},
+        {id:"unverified",title:"Unverified",definition:"Invented",claims:["missing"]},
+      ],edges:[]};
+      else if (prompt.includes("remove overstatements")) obj={concepts:["verification"],edges:[],intro:output};
+      else obj={answer:output+" [1]",citations:[1]};
+      return Response.json({choices:[{message:{content:JSON.stringify(obj)}}]});
+    }
+    throw new Error("Unplanned outbound request " + url.origin);
+  },
+});
+const db=await mf.getD1Database("DB");
+const sql=await readFile(new URL("drizzle/0000_workspace.sql",root),"utf8");
+await db.batch(sql.split("--> statement-breakpoint").map(stmt=>db.prepare(stmt.trim())));
+
+const request=(path,{owner="owner-a",body,headers={}}={})=>mf.dispatchFetch(domain+path,{
+  method:body===undefined?"GET":"POST",
+  headers:{...(owner?{"oai-authenticated-user-id":owner}:{}),...(body===undefined?{}:{"Content-Type":"application/json","X-Review-Request":"1"}),...headers},
+  body:body===undefined?undefined:JSON.stringify(body),
+});
+async function data(path,options) {
+  const response=await request(path,options);
+  const object=await response.json();
+  assert.ok(response.ok,JSON.stringify(object));
+  return object;
+}
+const post=(path,body,options={})=>data("/api/"+path,{...options,body});
+const state=(id=1,owner)=>data("/api/state?project="+id,{owner});
+async function waitJob(project,job,owner) {
+  const expiry=Date.now()+17_000;
+  do {
+    const current=(await data("/api/jobs?project="+project,{owner})).find(j=>j.id===job);
+    if (["done","failed"].includes(current?.state)) return current;
+    await delay(55);
+  } while (Date.now()<expiry);
+  throw new Error("Timed out waiting for job "+job);
+}
+
+try {
+  await test("serves real assets and protects per-owner records and write routes",async()=>{
+    assert.match(await (await request("/",{owner:null})).text(),/app.js/);
+    const css=await request("/styles.css",{owner:null});
+    assert.equal(css.headers.get("X-Content-Type-Options"),"nosniff");
+    assert.match(await css.text(),/mobile-decisions/);
+    assert.equal((await request("/api/state",{owner:null})).status,401);
+    const a=await state();
+    const b=await state(1,"owner-b");
+    assert.notEqual(a.project.id,b.project.id);
+    assert.equal(a.papers.length,11);
+    assert.equal(b.papers.length,11);
+    const newB=await post("projects",{language:"ru",title:"Owner B private review"},{owner:"owner-b"});
+    assert.equal((await request("/api/state?project="+newB.id)).status,404);
+    assert.equal((await request("/api/undo",{body:{project:a.project.id},headers:{"X-Review-Request":"0"}})).status,403);
+    assert.equal((await request("/api/undo",{body:{project:a.project.id},headers:{Origin:"https://other.invalid"}})).status,403);
+    const routes=a.capabilities;
+    assert.equal(routes.nativeAgents,false);
+    assert.deepEqual(routes.embeddings,["lexical"]);
+  });
+
+  await test("preserves concurrent decisions, undo, source versions and graph retrieval",async()=>{
+    const a=await state();
+    const inbox=a.papers.filter(p=>p.status==="inbox");
+    await Promise.all(inbox.slice(0,3).map(p=>post("decision",{project:a.project.id,paper:p.id,status:"later",note:p.title})));
+    const moved=await state(a.project.id);
+    assert.equal(moved.decisions.length,3);
+    await post("undo",{project:a.project.id});
+    assert.equal((await state(a.project.id)).decisions.length,2);
+    const p=a.papers.find(p=>p.status==="include");
+    await post("source",{project:a.project.id,paper:p.id,text:quote,url:p.url});
+    const route="/api/source?project="+a.project.id+"&paper="+encodeURIComponent(p.id);
+    const primary=await data(route);
+    await post("source",{project:a.project.id,paper:p.id,text:quote+" with a distinct appendix.",url:p.url});
+    assert.equal((await data(route+"&version="+primary.version)).blocks[0].text,quote);
+    assert.notEqual((await data(route)).version,primary.version);
+    const result=await data("/api/search?project="+a.project.id+"&q=distinct+appendix");
+    assert.ok(result.matches.some(r=>r.type==="source"&&r.block==="p1-1"));
+    assert.ok(result.citations.every(r=>a.papers.some(p=>p.id===r.paper)));
+  });
+
+  await test("runs new-topic discovery, literature expansion, evidence verification, audit and export in D1",async()=>{
+    const search={provider:"api",model:"find",baseUrl:"https://models.fixture.test/v1",keyEnv:"REVIEW_FIXTURE_API_KEY"};
+    const verify={...search,model:"audit"};
+    const created=await post("projects",{title:"Дебаты и проверка",question:"Как верифицировать результаты дебатов?",language:"ru",search,verify});
+    const project=created.id;
+    assert.deepEqual((await data("/api/catalog?project="+project)).models,["audit","find"]);
+    const research=await post("jobs",{project,kind:"research"});
+    const found=await waitJob(project,research.id);
+    assert.equal(found.state,"done",JSON.stringify(found));
+    assert.equal(found.data.added,2);
+    const corpus=await state(project);
+    assert.equal(corpus.links.length,1);
+    assert.ok(corpus.papers.every(p=>p.status==="inbox"));
+    const first="arxiv:2305.14325";
+    await post("decision",{project,paper:first,status:"include",note:"Критерии соблюдены"});
+    const build=await post("jobs",{project,kind:"build"});
+    const built=await waitJob(project,build.id);
+    assert.equal(built.state,"done",JSON.stringify(built));
+    const review=(await state(project)).review;
+    assert.equal(review.title,"Проверяемое свидетельство");
+    assert.equal(review.concepts.length,1);
+    const evidence=review.concepts[0].evidence[0];
+    assert.equal(evidence.kind,"fulltext");
+    assert.equal(evidence.quote,quote);
+    assert.match(evidence.url,/arxiv\.org\/html\/2305\.14325v2#methods/);
+    assert.equal(review.stale,false);
+    const searchResults=await data("/api/search?project="+project+"&q=свидетельство");
+    assert.ok(searchResults.citations.length);
+    const requested=await post("jobs",{project,kind:"answer",q:"свидетельство"});
+    assert.equal((await waitJob(project,requested.id)).data.answer,"Проверяемое свидетельство [1]");
+    assert.ok(observed.some(x=>x.model==="find"&&x.prompt.includes("bibliographic searches")));
+    assert.ok(observed.some(x=>x.model==="audit"&&x.prompt.includes("remove overstatements")));
+    const exportText=await (await request("/api/export?project="+project)).text();
+    assert.match(exportText,/## Проверяемое свидетельство/);
+    assert.match(exportText,/2305\.14325v2#methods/);
+    await post("settings",{project,language:"en",search,verify,embedding:"lexical"});
+    assert.equal((await state(project)).review,null);
+    const rebuild=await post("jobs",{project,kind:"build"});
+    assert.equal((await waitJob(project,rebuild.id)).state,"done");
+    assert.equal((await state(project)).review.title,"Verified evidence");
+    await post("decision",{project,paper:first,status:"exclude"});
+    assert.equal((await state(project)).review.stale,true);
+    assert.equal((await data("/api/search?project="+project+"&q=evidence")).citations.length,0);
+  });
+
+  await test("rejects entity declarations, fabricated quotations, invalid citations and untrusted endpoints",async()=>{
+    const item=parseAtom(atom(["2305.14325v2"]))[0];
+    assert.equal(item.title,"Debate & Evidence");
+    assert.throws(()=>parseAtom('<!DOCTYPE feed [<!ENTITY x "x">]><feed>&x;</feed>'));
+    const source={url:"https://example.test",blocks:[{id:"p1",text:quote}],version:"digest"};
+    assert.deepEqual(claimsFrom({claims:[{block:"p1",quote:"fabricated claim that is unsupported",claim:"Invented"}]},item,source),[]);
+    assert.throws(()=>groundedAnswer({answer:"Fabricated [2]",citations:[2]},{citations:[{n:1}]}));
+    assert.throws(()=>groundedAnswer({answer:"Uncited fabrication",citations:[]},{citations:[{n:1}]}));
+    const rejected=await request("/api/settings",{body:{project:1,language:"en",search:{
+      provider:"api",model:"m",baseUrl:"https://untrusted-domain.invalid",keyEnv:"REVIEW_FIXTURE_API_KEY"}}});
+    assert.equal(rejected.status,400);
+  });
+} finally { await mf.dispose(); }

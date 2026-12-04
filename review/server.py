@@ -1,0 +1,604 @@
+"""Single-user loopback HTTP service and persistent job runner."""
+
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from . import agents, knowledge, providers, sources, workspaces
+from .store import LANGUAGES, Store, dumps, source_blocks
+
+WEB = Path(__file__).resolve().parents[1] / "web"
+LOG = logging.getLogger("review")
+MAX_BODY = 600_000
+JOB_NAMES = {"discover", "research", "build", "import", "answer"}
+STATIC_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+def line(data, field, limit):
+    value = data.get(field, "")
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    return value.strip()[:limit]
+
+
+def object_field(data, field):
+    value = data.get(field, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{field} must be an object")
+    return value
+
+
+def language_of(data):
+    language = data.get("language")
+    if language not in LANGUAGES:
+        raise ValueError("Invalid language")
+    return language
+
+
+def paper_input(body):
+    identifier = line(body, "identifier", 280)
+    abstract = line(body, "abstract", 11000)
+    title = line(body, "title", 350)
+    if identifier.startswith(("https://doi.org/", "http://doi.org/")):
+        identifier = identifier.split("doi.org/", 1)[1]
+    if identifier.startswith(("https://arxiv.org/", "http://arxiv.org/")):
+        identifier = (
+            identifier.split("arxiv.org/", 1)[1]
+            .removeprefix("abs/")
+            .removeprefix("pdf/")
+            .removesuffix(".pdf")
+        )
+    if sources.ARXIV.fullmatch(identifier):
+        arxiv = re.sub(r"v\d+$", "", identifier)
+        try:
+            return sources.arxiv_query({"id_list": identifier, "max_results": 1})[0]
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            if title:
+                return {
+                    "id": "arxiv:" + arxiv,
+                    "url": "https://arxiv.org/abs/" + identifier,
+                    "arxiv": identifier,
+                    "title": title,
+                    "abstract": abstract,
+                    "origin": "Manual",
+                }
+    if sources.DOI.fullmatch(identifier):
+        doi = identifier.lower()
+        from urllib.parse import quote
+
+        try:
+            result = providers.request_json(sources.CROSSREF + "/" + quote(doi, safe="/"), timeout=7)
+            return sources.crossref_paper(result["message"])
+        except (OSError, ValueError, KeyError, TypeError):
+            if title:
+                return {
+                    "id": "doi:" + doi,
+                    "url": "https://doi.org/" + doi,
+                    "doi": doi,
+                    "title": title,
+                    "abstract": abstract,
+                    "origin": "Manual",
+                }
+    if title:
+        from hashlib import sha256
+
+        url = urlsplit(identifier)
+        if url.scheme == "https" and url.hostname and not url.username and not url.password:
+            return {
+                "id": "manual:" + sha256(identifier.encode()).hexdigest()[:20],
+                "url": identifier,
+                "title": title,
+                "abstract": abstract,
+                "origin": "Manual",
+            }
+    raise ValueError(
+        "Enter an arXiv ID or DOI. If lookup fails, provide the title, or enter an HTTPS URL and title."
+    )
+
+
+class App:
+    def __init__(self, path, *, workspace_root=None, folder_picker=None):
+        self.store = Store(path)
+        self.workspace_root = (
+            Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
+        )
+        self.workspace_lock = Lock()
+        self.folder_picker = folder_picker
+        self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="review-work")
+
+    def capabilities(self):
+        return {
+            "localProjects": True,
+            "folderPicker": self.folder_picker is not None,
+            "nativeDesktop": os.name == "nt",
+            "defaultWorkspace": str(self.workspace_root),
+            **({"embeddings": ["lexical"]} if getattr(sys, "frozen", False) else {}),
+        }
+
+    def sync_workspace(self, project):
+        with self.workspace_lock, self.store.db() as db:
+            db.execute("BEGIN")
+            try:
+                location = workspaces.available_workspace(self.store.project(db, project)["workspace"])
+                if location:
+                    workspaces.materialize(location, self.store.snapshot(db, project))
+            except (OSError, ValueError):
+                LOG.warning("Could not update workspace files for project %s", project)
+                return False
+        return True
+
+    def new_project(self, body):
+        name, question = line(body, "title", 150), line(body, "question", 900)
+        if not name:
+            raise ValueError("Project name is required")
+        language = language_of(body)
+        settings = {
+            role: providers.validate_route(object_field(body, role)) for role in ("search", "verify")
+        }
+        try:
+            parent = workspaces.project_parent(line(body, "parentFolder", 4096), self.workspace_root)
+            with workspaces.create_folder(parent, name) as folder, self.store.db() as db:
+                project = db.execute(
+                    "INSERT INTO projects(title,question,language,settings,workspace) VALUES(?,?,?,?,?)",
+                    (name, question or name, language, dumps(settings), str(folder)),
+                ).lastrowid
+                workspaces.materialize(folder, self.store.snapshot(db, project))
+        except OSError as exc:
+            raise ValueError("Could not create the review files in the chosen folder") from exc
+        return {"id": project, "workspace": str(folder)}
+
+    def get(self, route, query):
+        project = int(query.get("project", ["1"])[0])
+        with self.store.db() as db:
+            if route == "/api/state":
+                return {**self.store.snapshot(db, project), "capabilities": self.capabilities()}
+            if route == "/api/catalog":
+                config = self.store.project(db, project)
+                role = query.get("role", ["search"])[0]
+                if role not in ("search", "verify"):
+                    raise ValueError("Invalid role")
+                raw = {
+                    key: values[0]
+                    for key, values in query.items()
+                    if key in ("provider", "model", "baseUrl", "keyEnv", "auth")
+                }
+                return providers.catalog(raw or config["settings"].get(role, {}))
+            if route == "/api/source":
+                paper = self.store.paper(db, project, query.get("paper", [""])[0])
+                source = self.store.source(db, project, paper, query.get("version", [""])[0])
+                block_id = query.get("block", [""])[0]
+                blocks = source["blocks"]
+                if block_id:
+                    return {
+                        **source,
+                        "blocks": [b for b in blocks if b["id"] == block_id],
+                        "total": len(blocks),
+                    }
+                return {**source, "blocks": blocks[:12], "total": len(blocks)}
+            if route == "/api/jobs":
+                self.store.project(db, project)
+                rows = db.execute(
+                    "SELECT id,kind,state,data FROM jobs WHERE project=? ORDER BY id DESC LIMIT 20",
+                    (project,),
+                )
+                return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+            config = self.store.project(db, project)
+            review = self.store.review(db, project, config["language"])
+            if route == "/api/export":
+                return TextDocument(knowledge.export_index(config, review, self.store.papers(db, project)))
+            if route == "/api/search":
+                return self.search(db, project, config, query.get("q", [""])[0][:400])
+        raise LookupError("Unknown route")
+
+    def search(self, db, project, config, query):
+        snapshot = self.store.snapshot(db, project)
+        corpus = {
+            p["id"]: self.store.source(db, project, p)
+            for p in snapshot["papers"]
+            if p["status"] in ("include", "external")
+        }
+        return knowledge.graph_search(
+            query, config, snapshot["review"], snapshot["papers"], snapshot["links"], corpus
+        )
+
+    def post(self, route, body):
+        if route == "/api/projects":
+            return self.new_project(body)
+        if route == "/api/pick-folder":
+            if self.folder_picker is None:
+                raise LookupError("A native folder picker is unavailable in this session")
+            raw = line(body, "parentFolder", 4096)
+            start = Path(raw).expanduser() if raw else self.workspace_root
+            folder = self.folder_picker(start if start.is_absolute() and start.is_dir() else Path.home())
+            return {"folder": folder}
+        if route == "/api/agent-login":
+            try:
+                agents.open_login(line(body, "provider", 30))
+            except OSError as exc:
+                raise ValueError("The sign-in terminal could not open") from exc
+            return {"ok": True}
+        project = body.get("project")
+        if type(project) is not int:
+            raise ValueError("Project ID required")
+        if route == "/api/open-folder":
+            with self.store.db() as db:
+                folder = workspaces.available_workspace(self.store.project(db, project)["workspace"])
+            if folder is None:
+                raise ValueError("This review has no workspace folder")
+            try:
+                workspaces.open_folder(folder)
+            except OSError as exc:
+                raise ValueError("The workspace folder could not open") from exc
+            return {"ok": True}
+        if route == "/api/papers":
+            paper = paper_input(body)
+        reply = {"ok": True}
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            config = self.store.project(db, project)
+            if route == "/api/settings":
+                settings = config["settings"]
+                language = language_of(body)
+                for role in ("search", "verify"):
+                    settings[role] = providers.validate_route(object_field(body, role))
+                embedding = body.get("embedding", "lexical")
+                if embedding not in ("lexical", *knowledge.EMBEDDERS):
+                    raise ValueError("Unknown embedding setting")
+                settings["embedding"] = embedding
+                db.execute(
+                    "UPDATE projects SET language=?,settings=? WHERE id=?",
+                    (language, dumps(settings), project),
+                )
+            elif route == "/api/decision":
+                self.store.decide(
+                    db, project, line(body, "paper", 300), body.get("status"), line(body, "note", 2500)
+                )
+            elif route == "/api/undo":
+                self.store.undo(db, project)
+            elif route == "/api/papers":
+                reply = {"id": self.store.put_paper(db, project, paper)}
+            elif route == "/api/source":
+                paper = self.store.paper(db, project, line(body, "paper", 300))
+                value = line(body, "text", 260000)
+                if not value:
+                    raise ValueError("Enter source text")
+                ref = line(body, "url", 900) or paper["url"]
+                parts = urlsplit(ref)
+                if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+                    raise ValueError("The source citation must be a public HTTPS URL")
+                self.store.save_source(
+                    db, project, paper, {"kind": "excerpt", "url": ref, "blocks": source_blocks(value)}
+                )
+            elif route == "/api/jobs":
+                kind = body.get("kind")
+                if kind not in JOB_NAMES:
+                    raise ValueError("Unknown job")
+                active = db.execute(
+                    "SELECT id FROM jobs WHERE project=? AND state IN ('queued','running')", (project,)
+                ).fetchone()
+                if active:
+                    raise ValueError("A job is already active for this project")
+                job = db.execute("INSERT INTO jobs(project,kind) VALUES(?,?)", (project, kind)).lastrowid
+            else:
+                raise LookupError("Unknown route")
+        if route == "/api/jobs":
+            self.pool.submit(self.job, job, project, kind, body, config)
+            return {"id": job}
+        return {**reply, "workspaceWarning": not self.sync_workspace(project)}
+
+    def update_job(self, job, state, data):
+        with self.store.db() as db:
+            db.execute("UPDATE jobs SET state=?,data=? WHERE id=?", (state, dumps(data), job))
+
+    def job(self, job, project, kind, body, config):
+        def progress(stage, percent):
+            self.update_job(job, "running", {"stage": stage, "progress": percent})
+
+        progress(kind, 3)
+        try:
+            workspaces.available_workspace(config["workspace"])
+            if kind in ("discover", "research"):
+                data = self.discover(project, config, body, progress, expand=kind == "research")
+            elif kind == "build":
+                with self.store.db() as db:
+                    pairs, revision = knowledge.evidence_payload(self.store, db, project)
+                if not any(p["status"] == "include" for p, _ in pairs):
+                    raise ValueError("Include at least one paper before building a review")
+                settings = config["settings"]
+                if settings.get("verify", {}).get("provider", "builtin") == "builtin":
+                    raise ValueError("Select a verification model to generate analytic cards")
+                if body.get("importSources", True):
+                    missing = [
+                        (p, src)
+                        for p, src in pairs[: knowledge.REVIEW_LIMIT]
+                        if p.get("arxiv") and src["kind"] not in ("fulltext", "excerpt")
+                    ]
+                    if missing:
+                        progress("import", 5)
+                        pairs, revision, warnings = self.import_missing(project, pairs, missing, revision)
+                    else:
+                        warnings = []
+                else:
+                    warnings = []
+                review = knowledge.review_with_models(
+                    config, pairs, settings.get("search", {}), settings.get("verify", {}), progress
+                )
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if self.store.revision(db, project) != revision:
+                        raise ValueError("The corpus changed during generation. Run the build again.")
+                    review["revision"] = revision
+                    db.execute(
+                        "INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
+                        (project, config["language"], dumps(review)),
+                    )
+                data = {
+                    "concepts": len(review["concepts"]),
+                    "omitted": len(review["omitted"]),
+                    "language": config["language"],
+                    "sourceWarnings": warnings,
+                }
+            elif kind == "answer":
+                query = line(body, "q", 400)
+                if (
+                    not query
+                    or config["settings"].get("verify", {}).get("provider", "builtin") == "builtin"
+                ):
+                    raise ValueError("Enter a question and select a verification model")
+                with self.store.db() as db:
+                    retrieved = self.search(db, project, config, query)
+                data = {
+                    **knowledge.answer_query(config, query, retrieved),
+                    "q": query,
+                    "language": config["language"],
+                }
+            else:
+                with self.store.db() as db:
+                    paper = self.store.paper(db, project, line(body, "paper", 300))
+                source = sources.import_arxiv_text(paper)
+                with self.store.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    self.store.save_source(db, project, paper, source)
+                data = {"blocks": len(source["blocks"]), "paper": paper["id"]}
+            if kind != "answer" and not self.sync_workspace(project):
+                data["workspaceWarning"] = True
+            self.update_job(job, "done", {**data, "progress": 100})
+        except providers.ProviderError as exc:
+            self.update_job(job, "failed", {"message": str(exc), "code": exc.code})
+        except (ValueError, LookupError) as exc:
+            self.update_job(job, "failed", {"message": str(exc)})
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.update_job(
+                job,
+                "failed",
+                {
+                    "message": f"Source or local process unavailable ({getattr(exc, 'code', type(exc).__name__)})"
+                },
+            )
+        except Exception:
+            LOG.exception("Unhandled job error")
+            self.update_job(job, "failed", {"code": "internal"})
+
+    def import_missing(self, project, pairs, missing, revision):
+        def acquire(item):
+            paper, _ = item
+            try:
+                return paper, sources.import_arxiv_text(paper)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return paper, None
+
+        imported, warnings = {}, []
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            result = list(pool.map(acquire, missing))
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self.store.revision(db, project) != revision:
+                raise ValueError("The corpus changed during source import. Run the research again.")
+            for paper, source in result:
+                if source is None:
+                    warnings.append(paper["id"])
+                    continue
+                self.store.save_source(db, project, paper, source)
+                imported[paper["id"]] = self.store.source(db, project, paper)
+            revision = self.store.revision(db, project)
+        return [(p, imported.get(p["id"], src)) for p, src in pairs], revision, warnings
+
+    def discover(self, project, config, body, progress, expand=False):
+        query, seed_id = line(body, "query", 350), line(body, "seed", 300)
+        with self.store.db() as db:
+            existing = self.store.papers(db, project)
+            seeds = (
+                [self.store.paper(db, project, seed_id)]
+                if seed_id
+                else [p for p in existing if p["status"] == "include"][:2]
+            )
+        route = config["settings"].get("search", {})
+        question = (
+            config["settings"].get("localizedQuestion", {}).get(config["language"], config["question"])
+        )
+        queries = [query] if query else []
+        if not query and route.get("provider", "builtin") == "builtin":
+            if seeds:
+                queries.append(seeds[0]["title"])
+            else:
+                queries.append(question[:260])
+        if route.get("provider", "builtin") != "builtin":
+            progress("plan", 5)
+            planned = providers.generate(
+                route,
+                knowledge.PROMPTS["plan"],
+                {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
+                config["language"],
+                cwd=config.get("workspace"),
+            ).get("queries", [])
+            if isinstance(planned, list):
+                queries.extend(knowledge.string(item, 180) for item in planned[:3])
+        queries = list(dict.fromkeys(q for q in queries if q))
+        limit = 45 if expand else 65
+        papers, links, warnings = sources.discover(
+            queries, seeds, lambda stage, pct: progress(stage, 5 + int(pct / 65 * (limit - 5)))
+        )
+        if not papers and warnings:
+            raise ValueError("No scholarly catalog returned candidates. " + " · ".join(warnings))
+        progress("rank", limit + 5)
+        ranked = knowledge.rank_discovery(papers, config, route, query or question)
+        if expand and ranked:
+            follow = [p for p in ranked if p.get("arxiv") or p.get("s2") or p.get("doi")][:2]
+            if follow:
+                more, new_edges, issues = sources.discover(
+                    [], follow, lambda _stage, pct: progress("follow", 55 + int(pct / 65 * 25))
+                )
+                links.extend(new_edges)
+                warnings = sorted(set(warnings + issues))
+                candidates = {p["id"]: p for p in [*more, *ranked]}
+                progress("rank", 85)
+                reranked = knowledge.rank_discovery(
+                    list(candidates.values()), config, route, query or question
+                )
+                forced = {p["id"]: p for p in follow}
+                ranked = list(forced.values()) + [p for p in reranked if p["id"] not in forced]
+        if seed_id:
+            # Reference neighbors have better provenance than general query matches.
+            linked_ids = {edge[key] for edge in links for key in ("source", "target")} - {seed_id}
+            ranked = sorted(ranked, key=lambda paper: paper["id"] not in linked_ids)
+        aliases = {p["id"]: p["id"] for p in existing}
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            config = self.store.project(db, project)
+            for paper in ranked[:30]:
+                aliases[paper["id"]] = self.store.put_paper(db, project, paper)
+            registered = 0
+            for edge in links:
+                if edge["source"] in aliases and edge["target"] in aliases:
+                    self.store.put_link(
+                        db,
+                        project,
+                        {**edge, "source": aliases[edge["source"]], "target": aliases[edge["target"]]},
+                    )
+                    registered += 1
+        return {
+            "added": len(set(aliases.values()) - {p["id"] for p in existing}),
+            "links": registered,
+            "warnings": warnings,
+        }
+
+
+class TextDocument:
+    def __init__(self, content):
+        self.content = content
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, app):
+        super().__init__(address, Handler)
+        self.app = app
+        port = self.server_address[1]
+        self.hosts = {f"{address[0]}:{port}", f"localhost:{port}", f"127.0.0.1:{port}"}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format_string, *args):
+        LOG.info(format_string, *args)
+
+    def send(self, code, payload, content_type="application/json; charset=utf-8", filename=None):
+        data = payload if isinstance(payload, bytes) else dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        )
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(data)
+
+    def handle_route(self, method):
+        if self.headers.get("Host", "") not in self.server.hosts:
+            self.send(HTTPStatus.FORBIDDEN, {"error": "Connect through the loopback address"})
+            return
+        origin = self.headers.get("Origin")
+        if origin and origin not in {"http://" + host for host in self.server.hosts}:
+            self.send(HTTPStatus.FORBIDDEN, {"error": "Cross-origin requests are blocked"})
+            return
+        path = urlsplit(self.path)
+        try:
+            if method == "POST":
+                if (
+                    self.headers.get("X-Review-Request") != "1"
+                    or self.headers.get_content_type() != "application/json"
+                ):
+                    self.send(HTTPStatus.FORBIDDEN, {"error": "Expected a local application request"})
+                    return
+                size = int(self.headers.get("Content-Length", "0"))
+                if not 0 < size <= MAX_BODY:
+                    raise ValueError("Request body must be between 1 and 600000 bytes")
+                body = json.loads(self.rfile.read(size))
+                if not isinstance(body, dict):
+                    raise ValueError("Request body must be a JSON object")
+                self.send(200, self.server.app.post(path.path, body))
+            elif path.path.startswith("/api/"):
+                response = self.server.app.get(path.path, parse_qs(path.query))
+                if isinstance(response, TextDocument):
+                    self.send(200, response.content.encode(), "text/markdown; charset=utf-8", "index.md")
+                else:
+                    self.send(200, response)
+            else:
+                file = (WEB / (unquote(path.path).lstrip("/") or "index.html")).resolve()
+                if WEB not in file.parents or file.suffix not in STATIC_TYPES or not file.is_file():
+                    raise LookupError("File not found")
+                self.send(200, file.read_bytes(), STATIC_TYPES[file.suffix])
+        except LookupError as exc:
+            self.send(404, {"error": str(exc)})
+        except (ValueError, TypeError) as exc:
+            self.send(400, {"error": str(exc)})
+        except Exception:
+            LOG.exception("Unhandled request error")
+            self.send(500, {"error": "Internal server error"})
+
+    def do_GET(self):
+        self.handle_route("GET")
+
+    def do_POST(self):
+        self.handle_route("POST")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Conceptual Literature Review")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--data", default=".review-data/review.sqlite")
+    parser.add_argument("--workspace-root", help="Default parent directory for new reviews")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
+    app = App(args.data, workspace_root=args.workspace_root)
+    with Server(("127.0.0.1", args.port), app) as httpd:
+        print("Review workspace: http://127.0.0.1:" + str(httpd.server_address[1]), flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            app.pool.shutdown(wait=False, cancel_futures=True)

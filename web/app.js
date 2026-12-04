@@ -1,0 +1,1000 @@
+import {translations} from "./i18n.js";
+import {icon} from "./icons.js";
+import {bindGraph, drawGraph, esc} from "./graph.js";
+
+const content = document.querySelector("#content");
+const top = document.querySelector("#top");
+const modal = document.querySelector("#modal");
+const jobBox = document.querySelector("#job");
+const toast = document.querySelector("#toast");
+const pages = ["board", "library", "index", "knowledge"];
+const buckets = [
+  {status:"exclude", direction:"left", icon:"cross"},
+  {status:"include", direction:"right", icon:"check"},
+  {status:"external", direction:"up", icon:"link"},
+  {status:"later", direction:"down", icon:"clock"},
+];
+const providerNames = {
+  builtin:"builtin", codex:"Codex CLI", claude:"Claude Code", opencode:"OpenCode", cursor:"Cursor",
+  antigravity:"Google Antigravity", api:"api", lmstudio:"LM Studio · OpenCode", omlx:"oMLX · OpenCode",
+};
+const releasePage = "https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases";
+const cliHelp = {
+  codex:["codex login","https://learn.chatgpt.com/docs/cli"],
+  claude:["claude auth login","https://code.claude.com/docs/en/setup"],
+  opencode:["opencode auth login","https://opencode.ai/docs/cli/providers/"],
+  cursor:["agent login","https://cursor.com/docs/cli/overview"],
+  antigravity:["agy","https://antigravity.google/docs/cli/install/"],
+};
+const localProviders = new Set(["lmstudio","omlx"]);
+const catalogRequests = new WeakMap();
+const providerUrls = {lmstudio:"http://127.0.0.1:1234/v1", omlx:"http://127.0.0.1:8000/v1"};
+const brandIcons = new Set(["codex","claude","opencode","cursor","antigravity","lmstudio","omlx"]);
+const themeSystem = matchMedia("(prefers-color-scheme: dark)");
+const memo = (key, fallback) => {
+  try { return localStorage.getItem("review-" + key) || fallback; } catch { return fallback; }
+};
+function remember(key, value) {
+  try { localStorage.setItem("review-" + key, value); } catch { /* private browser session */ }
+}
+const view = {
+  project: Number(new URLSearchParams(location.search).get("project") || memo("project", "1")) || 1,
+  language:"ru", page:"board", concept:null, selectedPaper:null, selectedTerm:null,
+  graphFilter:"all", paperQuery:"", searchQuery:"", searchResult:null, answer:null,
+  theme:memo("theme", themeSystem.matches ? "dark" : "light"),
+  activeJob:null, seenJob:null, loading:false,
+  camera:{library:{x:0,y:0,zoom:1}, knowledge:{x:0,y:0,zoom:1}},
+};
+let state;
+let toastTimer;
+let historyTimer;
+let historyPinned = false;
+let polling = false;
+let drag = null;
+
+const t = key => translations[view.language][key] || key;
+const tr = (ru, en) => view.language === "ru" ? ru : en;
+const bound = (s, n=580) => String(s ?? "").length > n ? String(s).slice(0,n - 1).trimEnd() + "…" : String(s ?? "");
+const papers = () => state?.papers ?? [];
+const byId = id => papers().find(p => p.id === id);
+const config = () => state?.project.settings ?? {};
+const kept = p => p && ["include","external"].includes(p.status);
+const counts = status => papers().filter(p => p.status === status).length;
+const description = p => p.summaries?.[view.language] || p.abstract || p.summaries?.en || t("noAbstract");
+const title = () => config().localizedTitle?.[view.language] || state?.project.title || "";
+const question = () => config().localizedQuestion?.[view.language] || state?.project.question || "";
+const hosted = () => state?.capabilities?.hosted === true;
+const desktop = () => state?.capabilities?.nativeDesktop === true;
+const localProjects = () => state?.capabilities?.localProjects === true;
+const supportedProviders = () => hosted() ? ["builtin","api"] : Object.keys(providerNames);
+const supportedEmbedders = () => state?.capabilities?.embeddings || ["lexical","e5","frida"];
+const canVerify = () => config().verify?.provider && config().verify.provider !== "builtin";
+const pageHash = (page, id) => "#" + page + (id ? "/" + encodeURIComponent(id) : "");
+const titleForProvider = key => ["builtin", "api"].includes(key) ? t(key) : providerNames[key];
+const activeConcepts = () => (state?.review?.concepts || []).filter(c => c.evidence.some(e => kept(byId(e.paper))));
+const conceptById = id => activeConcepts().find(c => c.id === id);
+
+function external(url, label=t("source"), className="") {
+  let safe;
+  try { safe = new URL(url); } catch { return ""; }
+  if (safe.protocol !== "https:" || safe.username || safe.password) return "";
+  return `<a class="${className}" href="${esc(safe.href)}" target="_blank" rel="noopener noreferrer">${esc(label)} ${icon("external",13)}</a>`;
+}
+function button(label, glyph, action, classes="", extra="") {
+  return `<button type="button" class="btn ${classes}" data-action="${action}" ${extra}>${glyph ? icon(glyph,16) : ""}<span>${esc(label)}</span></button>`;
+}
+function iconButton(label, glyph, action, extra="") {
+  return `<button type="button" class="icon-btn flat" data-action="${action}" aria-label="${esc(label)}" title="${esc(label)}" ${extra}>${icon(glyph,18)}</button>`;
+}
+function jump(page, direction, label=t(page)) {
+  return `<a class="jump ${direction}" href="${pageHash(page)}" title="${esc(label)}" aria-label="${esc(label)}">${icon(direction === "down-jump" ? "down" : direction === "prev" ? "left" : "right",24)}${direction === "down-jump" ? esc(label) : ""}</a>`;
+}
+function sectionHead(heading, description="", extra="", kicker="") {
+  return `<div class="page-head"><div>${kicker ? `<div class="page-kicker">${esc(kicker)}</div>` : ""}<h1>${esc(heading)}</h1>${description ? `<p>${esc(description)}</p>` : ""}</div>${extra ? `<div class="page-actions">${extra}</div>` : ""}</div>`;
+}
+
+async function api(path, body=null, params={}) {
+  const query = new URLSearchParams({project:view.project, ...params});
+  const response = await fetch(`/api/${path}?${query}`, body ? {
+    method:"POST", headers:{"Content-Type":"application/json","X-Review-Request":"1"},
+    body:JSON.stringify({project:view.project, ...body}),
+  } : undefined);
+  const data = await response.json();
+  if (!response.ok) {
+    const error = new Error(data.error || t("appUnavailable"));
+    error.status = response.status;
+    throw error;
+  }
+  if (data.workspaceWarning) announce(t("workspaceWarning"),6800);
+  return data;
+}
+
+function announce(message, ms=3500) {
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, ms);
+}
+async function load() {
+  const project = view.project;
+  const data = await api("state");
+  if (project !== view.project) return;
+  state = data;
+  if (data.project.id !== view.project) {
+    view.project = data.project.id;
+    remember("project", String(view.project));
+  }
+  view.language = data.project.language;
+  document.documentElement.lang = view.language;
+  document.title = t("brand") + " · " + title();
+  render();
+}
+async function loadProject() {
+  try {
+    await load();
+  } catch (error) {
+    if (view.project !== 1) {
+      view.project = 1;
+      remember("project","1");
+      await load();
+    } else {
+      throw error;
+    }
+  }
+  await pollJobs();
+}
+function readHash() {
+  const [page, id] = (location.hash.slice(1) || "board").split("/");
+  view.page = pages.includes(page) ? page : "board";
+  let decoded;
+  try { decoded = id ? decodeURIComponent(id) : null; } catch { decoded = null; }
+  if (view.page === "index") view.concept = decoded;
+  if (view.page === "knowledge") view.selectedTerm = decoded;
+  if (view.page === "library" && decoded) {
+    view.selectedPaper = decoded;
+    view.graphFilter = "all";
+    view.paperQuery = "";
+  }
+}
+function go(page, ident) {
+  const hash = pageHash(page, ident);
+  if (location.hash !== hash) location.hash = hash;
+  else if (page === "library" && ident) selectPaper(ident);
+  else if (page === "knowledge" && ident) selectConcept(ident);
+}
+
+function renderTop() {
+  top.innerHTML = `<div class="topbar"><a class="brand" href="#board"><span class="brand-mark">${icon("logo",18)}</span>${esc(t("brand"))}</a>
+    <select class="project-select" id="project-picker" aria-label="${esc(t("projectName"))}" title="${esc(title())}">${state.projects.map(p =>
+      `<option value="${p.id}" ${p.id === view.project ? "selected" : ""}>${esc(p.id === view.project ? title() : p.title)}</option>`).join("")}</select>
+    <nav class="top-tabs" aria-label="${esc(t("contents"))}">${pages.slice(0,3).map(p => `<a href="#${p}" ${view.page === p || view.page === "knowledge" && p === "index" ? 'aria-current="page"' : ""}>${esc(t(p))}</a>`).join("")}</nav>
+    <div class="top-actions">${iconButton(t("newProject"),"plus","new-project")}
+    <button class="theme-switch" type="button" role="switch" aria-checked="${view.theme === "dark"}" data-action="theme" aria-label="${esc(t("theme"))}" title="${esc(t("theme"))}">
+      <span class="theme-track"><span class="theme-thumb">${icon(view.theme === "dark" ? "moon" : "sun",11)}</span></span></button>
+    ${iconButton(t("journal"),"journal","journal")}${iconButton(t("settings"),"gear","settings")}</div></div>`;
+  top.querySelector("#project-picker").addEventListener("change", async event => {
+    await switchProject(Number(event.target.value));
+  });
+}
+async function switchProject(project) {
+  if (!Number.isInteger(project)) return;
+  Object.assign(view, {project, concept:null, selectedPaper:null, selectedTerm:null, paperQuery:"",
+    graphFilter:"all", searchQuery:"", searchResult:null, answer:null, activeJob:null, seenJob:null});
+  remember("project", String(project));
+  history.replaceState(null, "", "/");
+  view.page = "board";
+  await loadProject();
+}
+function render() {
+  if (!state) return;
+  document.querySelector("#skip").textContent = t("skip");
+  renderTop();
+  const renderers = {board:renderBoard, library:renderPublications, index:renderIndex, knowledge:renderKnowledge};
+  content.parentElement.dataset.page = view.page;
+  renderers[view.page]();
+  document.querySelector("#footer").innerHTML = `<div class="foot-inner"><span>${esc(t("reviewTitle"))}</span>
+    <a target="_blank" rel="noopener noreferrer" href="https://github.com/kraidiky/grokking-conceptual-review">Grokking Conceptual Review ${icon("external",12)}</a></div>`;
+}
+
+function card(p, style) {
+  return `<article class="study-card ${style}" ${style === "top-card" ? `data-card="${esc(p.id)}"` : 'aria-hidden="true" inert'}>
+    <div class="card-top"><small>${esc(t("queue"))}</small>${iconButton(t("expand"),"external","paper",`data-id="${esc(p.id)}"`)}</div>
+    <div class="card-main"><p class="byline">${esc((p.authors || []).slice(0,2).join(", "))}${p.year ? " · " + esc(p.year) : ""}</p><h2>${esc(p.title)}</h2><p>${esc(description(p))}</p></div>
+    <div class="card-foot"><span>${esc(p.origin === "Curated pilot" ? tr("Стартовый корпус", "Curated corpus") : p.origin || "")}</span>${external(p.url)}</div></article>`;
+}
+function renderBoard() {
+  historyPinned = false;
+  const queue = papers().filter(p => p.status === "inbox");
+  const deck = queue.length ?
+    [...queue.slice(0,3)].reverse().map((p, index, list) => card(p, ["top-card","behind","backmost"][list.length - 1 - index])).join("") :
+    `<div class="study-card empty">${icon("check",25)}<h2>${esc(t("emptyTitle"))}</h2><p>${esc(t("emptyText"))}</p>${button(t("find"),"search","find","small")}</div>`;
+  const controls = button(t("addPaper"),"plus","add") +
+    (counts("include") ? button(t("researchCorpus"),"spark","build") : "") +
+    button(t("find"),"search","find","primary");
+  content.innerHTML = `<section class="arena" aria-labelledby="board-heading">
+    <div class="board-toolbar"><h1 id="board-heading" class="visually-hidden">${esc(t("sortTitle"))}</h1>
+    <div class="page-actions">${controls}</div></div>
+    ${buckets.map(b => `<button type="button" class="bucket" data-direction="${b.direction}" data-status="${b.status}" aria-expanded="false" aria-controls="bucket-history" aria-label="${esc(t(b.status))}">
+    <span class="bucket-icon">${icon(b.icon,18)}</span><span class="bucket-copy"><strong>${esc(t(b.status))}</strong><small>${esc(t(b.status + "Help"))}</small></span><b class="bucket-count">${counts(b.status)}</b><span class="tray-slot" aria-hidden="true"></span></button>`).join("")}
+    <div class="deck">${deck}</div><section id="bucket-history" class="bucket-history" hidden></section>
+    ${jump("library","next")}
+    ${queue.length ? `<div class="mobile-decisions" aria-label="${esc(t("decision"))}">${buckets.map(b =>
+      button(t(b.status),b.icon,"send","small",`data-status="${b.status}"`)).join("")}</div>` : ""}
+    <div class="sort-footer"><span>${esc(t("awaiting"))} <strong>${queue.length}</strong> · ${esc(t("included"))} <strong>${counts("include")}</strong></span>
+    <span class="key-hint">${esc(t("selectHint"))} <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd></span>
+    ${iconButton(t("undo"),"undo","undo",state.decisions.length ? "" : "disabled")}</div></section>`;
+  bindBuckets();
+  bindDrag();
+  bindTouchDecisions();
+}
+function bindTouchDecisions() {
+  const row = content.querySelector(".mobile-decisions");
+  if (!row) return;
+  let start;
+  row.addEventListener("touchstart", event => {
+    const button = event.target.closest("button[data-status]");
+    const touch = event.touches[0];
+    start = button && event.touches.length === 1 ? {button,x:touch.clientX,y:touch.clientY} : null;
+  }, {passive:true});
+  row.addEventListener("touchcancel", () => { start = null; });
+  row.addEventListener("touchend", event => {
+    const touch = event.changedTouches[0];
+    if (!start || !touch) return;
+    const {button,x,y} = start;
+    start = null;
+    if (Math.hypot(touch.clientX - x,touch.clientY - y)>14 ||
+        !button.contains(document.elementFromPoint(touch.clientX,touch.clientY))) return;
+    event.preventDefault();
+    actions.send(button);
+  }, {passive:false});
+}
+function dismissHistory() {
+  const arena = content.querySelector(".arena");
+  if (!arena) return;
+  delete arena.dataset.history;
+  const panel = content.querySelector("#bucket-history");
+  panel.hidden = true;
+  content.querySelectorAll(".bucket").forEach(b => b.setAttribute("aria-expanded","false"));
+  historyPinned = false;
+}
+function showHistory(bucket, pinned=false) {
+  const arena = content.querySelector(".arena");
+  if (!arena) return;
+  clearTimeout(historyTimer);
+  const {status, direction} = bucket.dataset;
+  if (pinned && historyPinned && arena.dataset.history === status) {
+    dismissHistory();
+    return;
+  }
+  historyPinned = pinned;
+  arena.dataset.history = status;
+  content.querySelectorAll(".bucket").forEach(b => b.setAttribute("aria-expanded", String(b === bucket)));
+  const panel = content.querySelector("#bucket-history");
+  const records = state.decisions.filter(d => d.new_status === status).map(d => d.paper);
+  const list = [...new Set([...records, ...papers().filter(p => p.status === status).map(p => p.id)])]
+    .map(byId).filter(p => p?.status === status);
+  const horizontal = direction === "up" || direction === "down";
+  panel.className = "bucket-history " + direction + (horizontal ? " horizontal" : "");
+  panel.dataset.status = status;
+  panel.hidden = false;
+  panel.innerHTML = `<div class="history-head"><strong>${esc(t(status))}</strong><small>${list.length}</small>${iconButton(t("close"),"cross","history-close")}</div>
+    <div class="history-scroller">${list.length ? list.map(p => `<button class="history-paper" type="button" data-action="paper" data-id="${esc(p.id)}">${esc(p.title)}</button>`).join("") : `<small>${esc(t("emptyBucket"))}</small>`}</div>
+    <div class="history-help">${iconButton(t("prev"),horizontal ? "left" : "up","history-prev")}
+    ${button(t("choose"),buckets.find(b => b.status === status).icon,"send","small",`data-status="${status}" ${counts("inbox") ? "" : "disabled"}`)}
+    ${iconButton(t("next"),horizontal ? "right" : "down","history-next")}</div>`;
+  if (pinned) panel.querySelector(".history-paper")?.focus({preventScroll:true});
+}
+function bindBuckets() {
+  const delayClose = () => {
+    clearTimeout(historyTimer);
+    historyTimer = setTimeout(() => { if (!historyPinned && !modal.open) dismissHistory(); },190);
+  };
+  content.querySelectorAll(".bucket").forEach(bucket => {
+    bucket.addEventListener("pointerenter", event => {
+      if (!drag && !historyPinned && event.pointerType !== "touch") showHistory(bucket);
+    });
+    bucket.addEventListener("pointerleave", delayClose);
+    bucket.addEventListener("click", () => { if (!drag) showHistory(bucket, true); });
+  });
+  const panel = content.querySelector("#bucket-history");
+  panel.addEventListener("pointerenter", () => clearTimeout(historyTimer));
+  panel.addEventListener("pointerleave", delayClose);
+  panel.addEventListener("wheel", event => {
+    const scroller = panel.querySelector(".history-scroller");
+    if (panel.classList.contains("horizontal") && scroller.scrollWidth > scroller.clientWidth && event.deltaY) {
+      event.preventDefault();
+      scroller.scrollLeft += event.deltaY;
+    }
+  }, {passive:false});
+}
+function markTarget(status) {
+  content.querySelectorAll(".bucket").forEach(b => b.classList.toggle("active", b.dataset.status === status));
+}
+function bindDrag() {
+  const card = content.querySelector(".top-card");
+  if (!card) return;
+  card.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || event.target.closest("button,a")) return;
+    dismissHistory();
+    drag = {x:event.clientX, y:event.clientY, id:event.pointerId, status:null};
+    card.setPointerCapture(event.pointerId);
+    card.classList.add("dragging");
+  });
+  card.addEventListener("pointermove", event => {
+    if (drag?.id !== event.pointerId) return;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    const x = dx / (innerWidth < 600 ? 46 : 105), y = dy / 73;
+    const direction = Math.abs(x) > Math.abs(y) ? (x < 0 ? "left" : "right") : (y < 0 ? "up" : "down");
+    drag.status = Math.max(Math.abs(x),Math.abs(y)) > 1 ? buckets.find(b => b.direction === direction).status : null;
+    markTarget(drag.status);
+    card.style.transform = `translate(${dx}px,${dy}px) rotate(${Math.min(11,Math.max(-11,dx * .032))}deg)`;
+  });
+  for (const kind of ["pointerup","pointercancel","lostpointercapture"]) card.addEventListener(kind, event => {
+    if (drag?.id !== event.pointerId) return;
+    const status = kind === "pointerup" ? drag.status : null;
+    drag = null;
+    markTarget(null);
+    card.style.transform = "";
+    card.classList.remove("dragging");
+    if (status) decide(card.dataset.card, status);
+  });
+}
+async function decide(id, status, note) {
+  const paper = byId(id);
+  if (!paper || view.loading) return;
+  view.loading = true;
+  try {
+    await api("decision", {paper:id, status, note:note ?? paper.note ?? ""});
+    if (modal.open) modal.close();
+    await load();
+    announce(t(status));
+  } catch (error) { announce(error.message); }
+  finally { view.loading = false; }
+}
+
+function publicationNodes() {
+  const q = view.paperQuery.trim().toLocaleLowerCase(view.language);
+  return papers().filter(p => (view.graphFilter === "all" || kept(p)) &&
+    (!q || [p.title, p.year, description(p), ...(p.authors || [])].some(v => String(v ?? "").toLocaleLowerCase(view.language).includes(q))))
+    .map(p => ({...p, label:(p.authors?.[0]?.split(" ").at(-1) || bound(p.title,18)) + (p.year ? " " + p.year : "")}));
+}
+function graphSidebarPaper(p) {
+  if (!p) return `<p>${esc(t("clickGraph"))}</p>`;
+  return `<h3>${esc(p.title)}</h3><span data-status="${esc(p.status)}" class="eyebrow">${esc(t(p.status))}</span>
+    <p>${esc((p.authors ?? []).join(", "))}${p.year ? " · " + esc(p.year) : ""}</p>
+    <p>${esc(description(p))}</p><div class="graph-side-actions">${external(p.url,t("source"),"btn small")}
+    ${button(t("expand"),"file","paper","small",`data-id="${esc(p.id)}"`)}${button(t("related"),"search","related","small",`data-id="${esc(p.id)}"`)}</div>`;
+}
+function activeNode(id, edges) {
+  const connected = new Set(edges.filter(e => e.source === id || e.target === id).flatMap(e => [e.source,e.target]));
+  if (id) connected.add(id);
+  content.querySelectorAll("[data-node]").forEach(node => {
+    const selected = node.dataset.node === id;
+    node.classList.toggle("selected",selected);
+    node.classList.toggle("subdued", Boolean(id) && !connected.has(node.dataset.node));
+    node.setAttribute("aria-pressed",String(selected));
+  });
+}
+function selectPaper(id) {
+  const p = byId(id);
+  if (!p) return;
+  view.selectedPaper = id;
+  content.querySelector("#paper-inspector").innerHTML = graphSidebarPaper(p);
+  activeNode(id,state.links);
+}
+function renderPublicationStage() {
+  const nodes = publicationNodes();
+  const allowed = new Set(nodes.map(n => n.id));
+  const edges = state.links.filter(e => allowed.has(e.source) && allowed.has(e.target));
+  if (!allowed.has(view.selectedPaper)) view.selectedPaper = nodes[0]?.id ?? null;
+  const stage = content.querySelector(".graph-stage");
+  stage.innerHTML = nodes.length ? drawGraph(nodes,edges,"papers",translations[view.language]) :
+    `<div class="graph-empty">${esc(t("noPapers"))}</div>`;
+  content.querySelector("#paper-inspector").innerHTML = graphSidebarPaper(byId(view.selectedPaper));
+  content.querySelector("#paper-list").innerHTML = nodes.map(p => `<button type="button" data-action="paper-node" data-id="${esc(p.id)}">${esc(p.title)}</button>`).join("");
+  bindGraph(stage,selectPaper,view.camera.library);
+  activeNode(view.selectedPaper,edges);
+}
+function renderPublications() {
+  content.innerHTML = `${sectionHead(t("paperGraph"),t("publicationsDesc"),button(t("find"),"search","find","primary"),title())}
+  <section class="panel graph-shell"><div class="graph-stage"></div><aside class="graph-side">
+    <select id="graph-filter" aria-label="${esc(t("filter"))}"><option value="all" ${view.graphFilter === "all" ? "selected" : ""}>${esc(t("graphAll"))}</option><option value="corpus" ${view.graphFilter === "corpus" ? "selected" : ""}>${esc(t("graphIncluded"))}</option></select>
+    <input id="paper-query" type="search" aria-label="${esc(t("publicationSearch"))}" placeholder="${esc(t("publicationSearch"))}" value="${esc(view.paperQuery)}">
+    <section id="paper-inspector" class="paper-detail" aria-live="polite"></section><div id="paper-list" class="graph-list"></div></aside></section>${jump("board","prev")}${jump("index","next")}`;
+  content.querySelector("#graph-filter").addEventListener("change", event => { view.graphFilter = event.target.value; renderPublicationStage(); });
+  content.querySelector("#paper-query").addEventListener("input", event => { view.paperQuery = event.target.value; renderPublicationStage(); });
+  renderPublicationStage();
+}
+
+function evidenceCard(e) {
+  const p = byId(e.paper);
+  const label = e.n ? "[" + e.n + "] " : "";
+  const status = e.status === "curated" ? "curatedStatus" : e.status;
+  return `<div class="source-card">${external(e.url,label + (p?.title || e.title || t("source")))}
+    <small>${esc(t(e.kind))} · ${esc(e.block)}${status ? " · " + esc(t(status)) : ""}</small>
+    ${e.quote ? `<blockquote>${esc(e.quote)}</blockquote>` : ""}<p>${esc(e.claim)}</p>
+    ${e.quote && e.kind !== "annotated" ? button(t("viewSource"),"file","saved-source","small",`data-id="${esc(e.paper)}" data-block="${esc(e.block)}" data-version="${esc(e.sourceVersion || "")}"`) : ""}
+    ${e.limits ? `<small>${esc(t("limitations"))} · ${esc(e.limits)}</small>` : ""}
+    ${e.reason && ["uncertain","rejected"].includes(e.status) ? `<small>${esc(e.reason)}</small>` : ""}</div>`;
+}
+function conceptBody(c) {
+  return `<h2>${esc(c.title)}</h2><p>${esc(c.definition)}</p>
+    ${c.aliases?.length ? `<h3>${esc(t("aliases"))}</h3><p>${esc(c.aliases.join(" · "))}</p>` : ""}
+    <h3>${esc(t("evidence"))}</h3>${c.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
+}
+function renderIndex() {
+  const review = state.review;
+  const concepts = activeConcepts();
+  const concept = conceptById(view.concept);
+  const controls = `<a class="btn" href="/api/export?project=${view.project}" download="index.md">${icon("download",16)}${esc(t("export"))}</a>` +
+    button(t("build"),"spark","build","primary");
+  let body = `<h2>${esc(t("emptyReview"))}</h2><p>${esc(t("emptyReviewHelp"))}</p>`;
+  if (review && !concept) {
+    body = `<span class="eyebrow">${esc(t(review.origin === "curated" ? "curated" : "modelReview"))}</span><h2>${esc(review.title)}</h2>
+      <p>${esc(review.intro)}</p>${concepts.length ? `<h3>${esc(t("concepts"))}</h3><div class="term-list">${concepts.map(c =>
+      `<button type="button" data-action="open-concept" data-id="${esc(c.id)}">${esc(c.title)}${icon("right",16)}</button>`).join("")}</div>` : ""}
+      ${review.notes?.some(e => kept(byId(e.paper))) ? `<details><summary>${esc(t("reviewNotes"))}</summary>${review.notes.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}</details>` : ""}`;
+  }
+  if (concept) body = conceptBody(concept);
+  content.innerHTML = `${sectionHead(t("reviewTitle"),t("reviewDescription"),controls,title())}
+  ${review?.stale ? `<p class="state-note">${esc(t("stale"))}</p>` : ""}
+  ${searchPanel()}
+  <section class="panel index-layout"><aside class="index-nav"><h2>${esc(t("contents"))}</h2>
+    <button type="button" data-action="open-concept" aria-current="${!concept}">${esc(t("overview"))}</button>${concepts.map(c =>
+    `<button type="button" data-action="open-concept" data-id="${esc(c.id)}" aria-current="${c.id === concept?.id}">${esc(c.title)}</button>`).join("")}</aside>
+  <article class="index-main">${body}</article></section>${jump("library","prev")}${jump("knowledge","down-jump",t("showGraph"))}`;
+  bindSearch();
+}
+
+function selectConcept(id) {
+  const term = conceptById(id);
+  if (!term) return;
+  view.selectedTerm = id;
+  const relations = state.review.edges.filter(e => e.source === id || e.target === id).flatMap(e => {
+    const other = conceptById(e.source === id ? e.target : e.source);
+    if (!other) return [];
+    return [button((e.source === id ? "→ " : "← ") + other.title + " · " + e.label,"","term-node","small",`data-id="${esc(other.id)}"`)];
+  });
+  content.querySelector("#concept-inspector").innerHTML = `<h3>${esc(term.title)}</h3><p>${esc(term.definition)}</p>
+    ${button(t("browseIndex"),"file","open-concept","small",`data-id="${esc(id)}"`)}
+    ${relations.length ? `<div class="graph-side-actions concept-relations">${relations.join("")}</div>` : ""}
+    <h3>${esc(t("evidence"))}</h3>
+    ${term.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
+  activeNode(id,state.review.edges);
+}
+function renderSearchResults() {
+  const output = content.querySelector("#search-results");
+  if (!output) return;
+  const result = view.searchResult;
+  const answer = view.answer;
+  if (!result && !answer) {
+    output.replaceChildren();
+    return;
+  }
+  const matches = result?.matches || [];
+  const heading = result?.method === "lexical+graph" ? t("graphLexical") : result?.method;
+  output.innerHTML = `${answer ? `<h3>${esc(t("answer"))}</h3><p>${esc(answer.answer || t("noAnswer"))}</p>
+    ${answer.citations?.length ? `<h3>${esc(t("graphSources"))}</h3>${answer.citations.map(evidenceCard).join("")}` : ""}` : ""}
+    ${result ? `<p><small>${esc(heading)}${result.warning ? " · " + esc(t("embedderWarning")) : ""}</small></p>
+    ${matches.length ? `<div class="result-list">${matches.map(m => `<button type="button" data-action="${({concept:"term-node",paper:"paper",source:"saved-source"})[m.type]}" data-id="${esc(m.id)}"
+      data-block="${esc(m.block)}" data-version="${esc(m.sourceVersion)}">
+      <span><strong>${esc(m.title)}</strong><small>${esc(bound(m.text,205))}${m.via ? " · " + esc(t("graphVia")) : ""}</small></span>${icon("right",16)}</button>`).join("")}</div>` : `<p>${esc(t("noResults"))}</p>`}` : ""}`;
+}
+function searchPanel() {
+  return `<section class="panel search-panel"><form class="search-form" id="graph-search">
+    <input type="search" id="knowledge-query" required maxlength="400" value="${esc(view.searchQuery)}" aria-label="${esc(t("searchGraph"))}" placeholder="${esc(t("searchGraph"))}">
+    <button type="submit" class="btn primary">${icon("search",16)}${esc(t("submitSearch"))}</button>
+    ${button(t("useAi"),"spark","answer","",canVerify() ? "" : `disabled title="${esc(t("emptyReviewHelp"))}"`)}</form>
+    <div id="search-results" aria-live="polite"></div></section>`;
+}
+function bindSearch() {
+  renderSearchResults();
+  content.querySelector("#graph-search").addEventListener("submit", event => {
+    event.preventDefault();
+    runSearch();
+  });
+}
+function renderKnowledge() {
+  const concepts = activeConcepts();
+  const known = new Set(concepts.map(c => c.id));
+  const edges = (state.review?.edges || []).filter(e => known.has(e.source) && known.has(e.target));
+  const stage = drawGraph(concepts,edges,"concepts",translations[view.language]);
+  content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),button(t("browseIndex"),"file","open-concept"),title())}
+  ${state.review?.stale ? `<p class="state-note">${esc(t("stale"))}</p>` : ""}
+  ${searchPanel()}
+  <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${esc(t("noGraph"))}</aside></section>${jump("index","prev")}`;
+  bindGraph(content.querySelector(".graph-stage"),selectConcept,view.camera.knowledge);
+  if (concepts.length) selectConcept(known.has(view.selectedTerm) ? view.selectedTerm : concepts[0].id);
+  bindSearch();
+}
+async function runSearch(withAnswer=false) {
+  const input = content.querySelector("#knowledge-query");
+  const query = input?.value.trim();
+  if (!query) { input?.focus(); return; }
+  view.searchQuery = query;
+  view.answer = null;
+  const project = view.project;
+  if (withAnswer) {
+    view.searchResult = null;
+    renderSearchResults();
+    await startJob("answer",{q:query});
+    return;
+  }
+  const output = content.querySelector("#search-results");
+  output.textContent = t("loading");
+  try {
+    const result = await api("search",null,{q:query});
+    if (view.project !== project || view.searchQuery !== query) return;
+    view.searchResult = result;
+    renderSearchResults();
+  } catch (error) { output.textContent = error.message; }
+}
+
+function dialog(title, body) {
+  modal.innerHTML = `<header class="modal-head"><h2 id="modal-heading">${esc(title)}</h2>
+    ${iconButton(t("close"),"cross","close")}</header><div class="modal-content">${body}</div>`;
+  if (!modal.open) modal.showModal();
+  modal.scrollTop = 0;
+}
+function labeled(key, field, attrs="", value="", element="input") {
+  const opening = `<${element} name="${field}" ${attrs}`;
+  return `<label class="form-label">${esc(t(key))}${element === "textarea" ? opening + ">" + esc(value) + "</textarea>" :
+    opening + ` value="${esc(value)}">`}</label>`;
+}
+function formFooter(label, extra="") {
+  return `<div class="modal-actions">${button(t("cancel"),"","close")}<button class="btn primary" type="submit">${esc(label)}</button>${extra}</div><p data-form-error role="alert" hidden></p>`;
+}
+function bindForm(selector, handler) {
+  const form = modal.querySelector(selector);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const error = form.querySelector("[data-form-error]");
+    const submits = [...form.querySelectorAll("[type=submit]")];
+    const data = Object.fromEntries(new FormData(form,event.submitter));
+    submits.forEach(button => { button.disabled = true; });
+    if (error) error.hidden = true;
+    try {
+      await handler(data, form);
+    } catch (exc) {
+      if (error) { error.hidden = false; error.textContent = exc.message; }
+      else announce(exc.message);
+    } finally { submits.forEach(button => { button.disabled = false; }); }
+  });
+}
+function openPaper(id) {
+  const p = byId(id);
+  if (!p) return;
+  dialog(p.title, `<p>${esc((p.authors ?? []).join(", "))}${p.year ? " · " + esc(p.year) : ""}</p>
+    <p>${esc(description(p))}</p>
+    ${p.triage?.[view.language] ? `<p class="state-note">${esc(p.triage[view.language])}</p>` : ""}
+    <div class="graph-side-actions">${external(p.url,t("source"),"btn small")}
+    ${button(t("related"),"search","related","small",`data-id="${esc(p.id)}"`)}
+    ${button(t("viewSource"),"file","saved-source","small",`data-id="${esc(p.id)}"`)}
+    ${button(t("importText"),"plus","paste","small",`data-id="${esc(p.id)}"`)}
+    ${p.arxiv ? button(t(hosted() ? "importHtml" : "importPdf"),"download","import","small",`data-id="${esc(p.id)}"`) : ""}</div>
+    <form id="paper-form" class="modal-actions" data-paper="${esc(p.id)}">
+    ${labeled("notes","note",'maxlength="2500"',p.note,"textarea")}
+    <button class="btn" type="submit">${esc(t("save"))}</button></form>
+    <h3>${esc(t("decision"))}</h3><div class="choice-list">${[...buckets,{status:"inbox",icon:"layers"}].map(b =>
+      button(t(b.status),b.icon,"move", b.status === p.status ? "small current" : "small",
+      `data-status="${b.status}" data-id="${esc(p.id)}" ${b.status === p.status ? 'aria-pressed="true"' : ""}`)).join("")}</div>`);
+  bindForm("#paper-form", data => decide(p.id,p.status,data.note));
+}
+async function openSavedSource(id, block, version) {
+  const p = byId(id);
+  if (!p) return;
+  const source = await api("source",null,{paper:id,...(block ? {block} : {}),...(version ? {version} : {})});
+  dialog(t("sourceText"), `<p>${esc(p.title)}</p><p>${esc(t(source.kind))} · ${esc(t("sourceCount"))} ${source.total} ${external(source.url)}</p>
+    ${source.blocks.length ? source.blocks.map(b => `<div class="source-block"><small>${esc(b.id)}</small><p>${esc(b.text)}</p></div>`).join("") : `<p>${esc(t("emptySource"))}</p>`}
+    <div class="modal-actions">${button(t("prev"),"left","paper","small",`data-id="${esc(id)}"`)}</div>`);
+}
+function openExcerpt(id) {
+  const p = byId(id);
+  if (!p) return;
+  dialog(t("importText"), `<form id="excerpt-form"><p>${esc(p.title)}</p>
+    ${labeled("sourceUrl","url",'type="url" maxlength="900"',p.url)}
+    ${labeled("sourceText","text",'required maxlength="260000" rows="8"',"","textarea")}
+    ${formFooter(t("save"))}</form>`);
+  bindForm("#excerpt-form", async data => {
+    await api("source",{paper:id,...data});
+    await load();
+    openPaper(id);
+    announce(t("done"));
+  });
+}
+function openJournal() {
+  const records = state.decisions.filter(d => byId(d.paper));
+  dialog(t("journal"),`<div class="dialog-table">${records.length ? records.map(d => `<button type="button" data-action="paper" data-id="${esc(d.paper)}" data-status="${esc(d.new_status)}"><span>${esc(byId(d.paper).title)}</span><small>${esc(t(d.new_status))}</small></button>`).join("") :
+    `<p>${esc(t("noJournal"))}</p>`}</div>${button(t("undo"),"undo","undo","",records.length ? "" : "disabled")}`);
+}
+function openDiscovery(seed) {
+  dialog(t("find"), `<form id="discover-form"><p>${esc(t("aboutSearch"))}</p>
+    <p class="field-hint">${esc(t("searchRoute"))} · ${esc(titleForProvider(config().search?.provider || "builtin"))}</p>
+    ${labeled("searchLabel","query",`maxlength="350" placeholder="${esc(t("searchPlaceholder"))}"`)}
+    <label class="form-label">${esc(t("seed"))}<select name="seed"><option value="">${esc(t("automatic"))}</option>
+    ${papers().map(p => `<option value="${esc(p.id)}" ${p.id === seed ? "selected" : ""}>${esc(p.title)}</option>`).join("")}</select></label>
+    <label class="inline-choice"><input type="checkbox" name="expand" ${seed ? "" : "checked"}>${esc(t("followReferences"))}</label>
+    ${formFooter(t("startSearch"))}</form>`);
+  bindForm("#discover-form", async data => {
+    await startJob(data.expand ? "research" : "discover",data,true);
+    modal.close();
+  });
+}
+function openManual() {
+  dialog(t("addPaper"),`<form id="manual-form">
+    ${labeled("identifier","identifier",'required maxlength="280"')}
+    ${labeled("titleOptional","title",'maxlength="350"')}
+    ${labeled("abstractOptional","abstract",'maxlength="11000"',"","textarea")}
+    ${formFooter(t("addPaper"))}</form>`);
+  bindForm("#manual-form", async data => {
+    await api("papers",data);
+    modal.close();
+    go("board");
+    await load();
+    announce(t("done"));
+  });
+}
+function hostedModelNote() {
+  return hosted() ? `<p class="state-note">${esc(t("hostedModelInfo"))}
+    <a target="_blank" rel="noopener noreferrer" href="${releasePage}">${esc(t("windowsDownload"))}</a></p>` : "";
+}
+function projectFolderInput() {
+  if (!localProjects()) return "";
+  const previous = memo("workspace-parent","");
+  return `<div class="workspace-input"><label class="form-label">${esc(t("parentFolder"))}
+    <input name="parentFolder" value="${esc(previous)}" placeholder="${esc(state.capabilities.defaultWorkspace)}" maxlength="4096" autocomplete="off"></label>
+    ${state.capabilities.folderPicker ? button(t("browseFolder"),"folder","choose-folder") : ""}
+    <small class="field-hint">${esc(t("parentFolderHint"))}</small></div>`;
+}
+function workspaceDetails() {
+  const location = state.project.workspace;
+  if (!location) return "";
+  return `<div class="workspace-info"><span><strong>${esc(t("workspaceFolder"))}</strong><code>${esc(location)}</code></span>
+    ${desktop() ? button(t("openFolder"),"folder","open-folder","small") : ""}</div>`;
+}
+function openNewProject() {
+  const prior = config();
+  const search = prior.search?.provider && prior.search.provider !== "builtin" ? prior.search : {provider:hosted() ? "builtin" : "opencode"};
+  const withoutRun = localProjects() ? `<button class="btn" type="submit" name="without-run" value="1">${esc(t("createOnly"))}</button>` : "";
+  dialog(t("newProject"),`<form id="project-form"><p>${esc(t("researchFlow"))}</p>
+    ${hostedModelNote()}
+    ${labeled("projectName","title",'required maxlength="150"')}
+    ${labeled("newQuestion","question",'maxlength="900"',"","textarea")}
+    <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select></label>
+    ${projectFolderInput()}${routePanel("search",search)}
+    <label class="inline-choice"><input type="checkbox" name="reuse-search" ${canVerify() ? "" : "checked"}>${esc(t("reuseModel"))}</label>
+    ${formFooter(t("createResearch"),withoutRun)}</form>`);
+  const panels = bindRoutePanels({search});
+  const searchSelect = panels[0].querySelector(".provider");
+  searchSelect.addEventListener("change", () => {
+    const box = modal.querySelector('[name="reuse-search"]');
+    box.disabled = searchSelect.value === "builtin";
+    box.checked = searchSelect.value !== "builtin" && !canVerify();
+  });
+  const form = modal.querySelector("#project-form");
+  form.querySelector('[name="reuse-search"]').disabled = searchSelect.value === "builtin";
+  bindForm("#project-form", async data => {
+    const newSearch = getRoute(panels[0]);
+    if (!data["without-run"]) requireLaunchable(newSearch,panels[0]);
+    const verify = data["reuse-search"] ? newSearch : (prior.verify || {provider:"builtin"});
+    const next = await api("projects", {title:data.title,question:data.question,language:data.language,
+      parentFolder:data.parentFolder,search:newSearch,verify});
+    if (data.parentFolder?.trim()) remember("workspace-parent",data.parentFolder.trim());
+    modal.close();
+    await switchProject(next.id);
+    if (!data["without-run"]) await startJob("research");
+    else announce(t("projectCreated"));
+  });
+}
+
+function providerLogo(id) {
+  return brandIcons.has(id) ? `<img alt="" src="/icons/${id}.svg">` : icon(id === "api" ? "link" : "layers",18);
+}
+function routePanel(role, route) {
+  const id = route?.provider || "builtin";
+  const option = key => `<option value="${key}" ${id === key ? "selected" : ""}>${esc(titleForProvider(key))}</option>`;
+  const group = (label, keys) => `<optgroup label="${esc(t(label))}">${keys.map(option).join("")}</optgroup>`;
+  return `<fieldset class="route-fields" data-role="${role}"><legend>${esc(t(role + "Route"))}</legend>
+    <div class="provider-line"><span class="provider-logo" aria-hidden="true">${providerLogo(id)}</span>
+      <select class="provider" aria-label="${esc(t(role + "Route"))}">${hosted() ? ["builtin","api"].map(option).join("") :
+        option("builtin") + group("subscriptionGroup",Object.keys(cliHelp)) + group("localGroup",[...localProviders]) + option("api")}</select></div>
+    <label class="form-label opencode-auth">${esc(t("openCodeMode"))}<select class="auth-mode">
+      <option value="account" ${route?.auth !== "configured" ? "selected" : ""}>${esc(t("openCodeAccount"))}</option>
+      <option value="configured" ${route?.auth === "configured" ? "selected" : ""}>${esc(t("openCodeConfigured"))}</option></select>
+      <small class="field-hint auth-hint"></small></label>
+    <div class="route-url">
+      <label class="form-label">${esc(t("apiUrl"))}<input class="endpoint" aria-label="${esc(t("apiUrl"))}" type="url" maxlength="480" placeholder="https://api.example.com/v1" value="${esc(route?.baseUrl ?? providerUrls[id] ?? "")}"></label>
+      <label class="form-label">${esc(t("keyEnv"))}<input class="key-env" maxlength="75" placeholder="REVIEW_PROVIDER_API_KEY" value="${esc(route?.keyEnv || "")}"></label></div>
+    <div class="model-line"><input class="model" type="text" list="models-${role}" maxlength="210" aria-label="${esc(t("model") + " · " + t(role + "Route"))}" placeholder="${esc(t("modelDefault"))}" value="${esc(route?.model || "")}">
+    <datalist id="models-${role}"></datalist>${iconButton(t("refreshModels"),"refresh","models",`data-role="${role}"`)}</div>
+    <div class="connection-line" aria-live="polite"><small class="catalog-state"></small><span class="cli-tools"></span></div></fieldset>`;
+}
+function getRoute(panel) {
+  const provider = panel.querySelector(".provider").value;
+  return {provider, model:panel.querySelector(".model").value.trim(),
+    baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env").value.trim(),
+    ...(provider === "opencode" ? {auth:panel.querySelector(".auth-mode").value} : {})};
+}
+function refreshRouteView(panel) {
+  const {provider,auth} = getRoute(panel);
+  const externalRoute = provider === "api" || localProviders.has(provider);
+  panel.querySelector(".provider-logo").innerHTML = providerLogo(provider);
+  panel.querySelector(".route-url").hidden = !externalRoute;
+  panel.querySelector(".opencode-auth").hidden = provider !== "opencode";
+  panel.querySelector(".auth-hint").textContent = t(auth === "configured" ? "openCodeConfiguredHint" : "openCodeAccountHint");
+  const modelLine = panel.querySelector(".model-line");
+  modelLine.hidden = provider === "builtin";
+  modelLine.querySelector(".model").placeholder = externalRoute || provider === "opencode" ? t("modelId") : t("modelDefault");
+  panel.querySelector(".catalog-state").textContent = provider === "builtin" ? t("builtinDescription") : "";
+  panel.querySelector(".cli-tools").replaceChildren();
+  delete panel.dataset.auth;
+  catalogRequests.delete(panel);
+}
+const connectionText = {
+  account:"accountReady", configured:"configuredReady", local:"localReady", api:"apiReady",
+  login_required:"loginRequired", other_account:"differentBilling", not_installed:"cliMissing",
+  endpoint_unavailable:"endpointUnavailable", incompatible:"cliUpdate", timeout:"connectionTimeout",
+  quota:"quotaReached",
+};
+const cliIssues = new Set(["login_required","other_account","not_installed","endpoint_unavailable","incompatible"]);
+function requireLaunchable(route,panel) {
+  if ((localProviders.has(route.provider) || ["opencode","api"].includes(route.provider)) && !route.model) {
+    throw new Error(t("pickModelFirst"));
+  }
+  if (cliIssues.has(panel.dataset.auth)) throw new Error(t(connectionText[panel.dataset.auth]));
+}
+function connectionStatus(panel, route, result) {
+  const status = panel.querySelector(".catalog-state");
+  panel.dataset.auth = result.auth || "";
+  const code = connectionText[result.auth];
+  const catalog = ({catalog:"modelsAvailable", aliases:"aliasesOnly",not_installed:"cliMissing"})[result.mode];
+  status.textContent = [code && t(code),!code && !catalog && t("catalogError"),
+    result.mode === "aliases" && t("aliasesOnly"),result.models.length && t("modelsLoaded") + " " + result.models.length,
+    result.version && "v" + result.version].filter(Boolean).join(" · ") || (catalog ? t(catalog) : t("catalogError"));
+  const help = cliHelp[localProviders.has(route.provider) ? "opencode" : route.provider];
+  if (!help) return;
+  const [command,docs] = help;
+  const missing = result.mode === "not_installed";
+  panel.querySelector(".cli-tools").innerHTML = `<a href="${docs}" target="_blank" rel="noopener noreferrer">${esc(t(missing ? "installCli" : "cliDocs"))}</a>
+    ${missing || localProviders.has(route.provider) ? "" : desktop() ?
+      button(t("cliLogin"),"external","agent-login","small",`data-provider="${route.provider}"`) :
+      `<code title="${esc(t("terminalLogin"))}">${esc(command)}</code>`}`;
+}
+async function fetchModels(panel) {
+  const route = getRoute(panel);
+  if (route.provider === "builtin" || (route.provider === "api" && !route.baseUrl)) return;
+  const status = panel.querySelector(".catalog-state");
+  const request = {};
+  catalogRequests.set(panel,request);
+  status.textContent = t("loadingModels");
+  const fingerprint = JSON.stringify(route);
+  const current = () => panel.isConnected && catalogRequests.get(panel) === request;
+  try {
+    const result = await api("catalog",null,{...route,role:panel.dataset.role});
+    if (!current()) return;
+    panel.querySelector("datalist").innerHTML = result.models.map(m => `<option value="${esc(m)}"></option>`).join("");
+    if (result.models.length && JSON.stringify(getRoute(panel)) === fingerprint && !route.model &&
+        (route.provider === "api" || localProviders.has(route.provider))) panel.querySelector(".model").value = result.models[0];
+    connectionStatus(panel,route,result);
+  } catch (error) {
+    if (current()) status.textContent = error.message;
+  }
+}
+function bindRoutePanels(current) {
+  const panels = [...modal.querySelectorAll(".route-fields")];
+  for (const panel of panels) {
+    refreshRouteView(panel);
+    panel.querySelector(".provider").addEventListener("change", () => {
+      const currentProvider = getRoute(panel).provider;
+      const previous = current[panel.dataset.role]?.provider === currentProvider ? current[panel.dataset.role] : {};
+      panel.querySelector(".endpoint").value = previous.baseUrl || providerUrls[currentProvider] || "";
+      panel.querySelector(".key-env").value = previous.keyEnv || "";
+      panel.querySelector(".model").value = previous.model || "";
+      panel.querySelector(".auth-mode").value = previous.auth || "account";
+      panel.querySelector("datalist").replaceChildren();
+      refreshRouteView(panel);
+      fetchModels(panel);
+    });
+    panel.querySelector(".auth-mode").addEventListener("change", () => {
+      panel.querySelector(".model").value = "";
+      panel.querySelector("datalist").replaceChildren();
+      refreshRouteView(panel);
+      fetchModels(panel);
+    });
+    for (const field of panel.querySelectorAll(".route-url input")) {
+      field.addEventListener("change", () => {
+        panel.querySelector("datalist").replaceChildren();
+        refreshRouteView(panel);
+        fetchModels(panel);
+      });
+    }
+    fetchModels(panel);
+  }
+  return panels;
+}
+function openSettings() {
+  const current = config();
+  dialog(t("settings"),`<form id="settings-form">
+    <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select>
+    <span class="field-hint">${esc(t("langHint"))}</span></label>
+    ${hostedModelNote()}${workspaceDetails()}
+    ${routePanel("search",current.search)}${routePanel("verify",current.verify)}
+    <label class="form-label">${esc(t("embedding"))}<select name="embedding">${supportedEmbedders().map(key =>
+      `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select></label>
+    ${formFooter(t("save"))}</form>`);
+  const panels = bindRoutePanels(current);
+  bindForm("#settings-form", async data => {
+    await api("settings",{...data, ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
+    view.answer = null;
+    view.searchResult = null;
+    modal.close();
+    await load();
+    announce(t("done"));
+  });
+}
+
+async function startJob(kind,data={},propagate=false) {
+  try {
+    const job = await api("jobs",{kind,...data});
+    view.activeJob = job.id;
+    view.seenJob = job.id - 1;
+    announce(t(kind === "build" ? "build" : kind));
+    await pollJobs();
+  } catch (error) {
+    if (propagate) throw error;
+    announce(error.message);
+  }
+}
+function renderJob(job) {
+  if (!job) { jobBox.hidden = true; return; }
+  jobBox.hidden = false;
+  const stage = job.data.stage || job.kind;
+  jobBox.innerHTML = `<div class="job-line"><strong>${esc(t(stage === "build" ? "build" : stage))}</strong>
+    <span>${job.data.progress ?? 0}%</span></div><progress max="100" value="${job.data.progress ?? 0}"></progress>`;
+}
+function jobMessage(job) {
+  const data = job.data;
+  if (job.state === "failed") {
+    const label = connectionText[data.code] || (data.code === "model_required" ? "pickModelFirst" : "");
+    return label ? t(label) : (data.message || t("failed"));
+  }
+  if (["discover","research"].includes(job.kind)) return `${t("added")} ${data.added}${data.warnings.length ? " · " + t("catalogWarnings") + " · " + data.warnings.join(", ") : ""}`;
+  if (job.kind === "build") return `${t("addedConcepts")} ${data.concepts}${data.omitted ? " · " + t("omitted") + " " + data.omitted : ""}${data.sourceWarnings?.length ? " · " + t("partialText") + " " + data.sourceWarnings.length : ""}`;
+  if (job.kind === "import") return `${t("imported")} ${data.blocks}`;
+  return t("completed");
+}
+async function pollJobs() {
+  if (polling || !state) return;
+  polling = true;
+  const project = view.project;
+  try {
+    const jobs = await api("jobs");
+    if (project !== view.project) return;
+    const active = jobs.find(j => ["queued","running"].includes(j.state));
+    renderJob(active);
+    if (active) view.activeJob = active.id;
+    const job = jobs[0];
+    if (!job) { view.seenJob = 0; return; }
+    if (view.seenJob === null && !view.activeJob) {
+      view.seenJob = job.id;
+      return;
+    }
+    if (!active && job.id > (view.seenJob ?? 0)) {
+      view.seenJob = job.id;
+      view.activeJob = null;
+      if (job.kind === "answer" && job.state === "done" && job.data.language === view.language && job.data.q === view.searchQuery) {
+        view.answer = job.data;
+        renderSearchResults();
+      }
+      if (job.state === "done" && job.kind !== "answer") {
+        await load();
+        if (job.kind === "build") go("index");
+      }
+      const message = jobMessage(job) + (job.data.workspaceWarning ? " · " + t("workspaceWarning") : "");
+      announce(message, job.state === "failed" ? 8000 : 4800);
+    }
+  } catch { /* Retry on the next poll. */ }
+  finally { polling = false; }
+}
+async function undo() {
+  await api("undo",{});
+  await load();
+  if (modal.open) openJournal();
+  announce(t("undo"));
+}
+function applyTheme() {
+  document.documentElement.dataset.theme = view.theme;
+  document.querySelector('meta[name="theme-color"]').content = view.theme === "dark" ? "#191c1b" : "#f4f3ef";
+}
+function theme() {
+  view.theme = view.theme === "light" ? "dark" : "light";
+  remember("theme",view.theme);
+  applyTheme();
+  renderTop();
+  top.querySelector("[data-action=theme]")?.focus({preventScroll:true});
+}
+function moveHistory(step) {
+  const panel = content.querySelector("#bucket-history");
+  const scroller = panel?.querySelector(".history-scroller");
+  if (!scroller) return;
+  const horizontal = panel.classList.contains("horizontal");
+  scroller.scrollBy(horizontal ? {left:step * 153,behavior:"smooth"} : {top:step * 91,behavior:"smooth"});
+}
+const actions = {
+  settings:openSettings, theme, journal:openJournal, add:openManual, find:() => openDiscovery(null), undo,
+  "new-project":openNewProject,
+  "choose-folder":async button => {
+    const input = modal.querySelector("[name=parentFolder]");
+    button.disabled = true;
+    try {
+      const result = await api("pick-folder",{parentFolder:input.value});
+      if (result.folder && input.isConnected) input.value = result.folder;
+    } finally { button.disabled = false; }
+  },
+  "open-folder":() => api("open-folder",{}),
+  "agent-login":async button => {
+    button.disabled = true;
+    try {
+      await api("agent-login",{provider:button.dataset.provider});
+      announce(t("loginStarted"),5500);
+    } finally { button.disabled = false; }
+  },
+  close:() => modal.close(), "history-close":dismissHistory, "history-prev":() => moveHistory(-1), "history-next":() => moveHistory(1),
+  paper:button => openPaper(button.dataset.id),
+  move:button => decide(button.dataset.id,button.dataset.status,modal.querySelector("[name=note]")?.value),
+  send:button => {
+    const p = papers().find(p => p.status === "inbox");
+    if (p) return decide(p.id,button.dataset.status);
+  },
+  related:button => openDiscovery(button.dataset.id),
+  "saved-source":button => openSavedSource(button.dataset.id,button.dataset.block,button.dataset.version), paste:button => openExcerpt(button.dataset.id),
+  import:async button => { await startJob("import",{paper:button.dataset.id},true); modal.close(); },
+  "open-concept":button => go("index",button.dataset.id),
+  "paper-node":button => selectPaper(button.dataset.id),
+  "term-node":button => view.page === "index" ? go("index",button.dataset.id) : selectConcept(button.dataset.id),
+  build:() => {
+    if (!canVerify()) { announce(t("emptyReviewHelp")); return openSettings(); }
+    return startJob("build");
+  },
+  models:button => fetchModels(modal.querySelector(`[data-role="${button.dataset.role}"]`)),
+  answer:() => runSearch(true),
+  retry:loadProject,
+};
+document.addEventListener("click", async event => {
+  const button = event.target.closest("[data-action]");
+  if (!button || button.disabled) return;
+  try { await actions[button.dataset.action]?.(button); }
+  catch (error) { announce(error.message,6500); }
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !modal.open) dismissHistory();
+  if (view.page !== "board" || modal.open || event.altKey || event.ctrlKey || event.metaKey ||
+      event.target.closest("input,textarea,select,button,a,dialog")) return;
+  const directions = {ArrowLeft:"left",ArrowRight:"right",ArrowUp:"up",ArrowDown:"down"};
+  const direction = directions[event.key];
+  const paper = papers().find(p => p.status === "inbox");
+  if (direction && paper) {
+    event.preventDefault();
+    decide(paper.id,buckets.find(b => b.direction === direction).status);
+  }
+});
+document.querySelector("#skip").addEventListener("click", event => {
+  event.preventDefault();
+  content.focus();
+  content.scrollIntoView({block:"start"});
+});
+window.addEventListener("hashchange", () => {
+  readHash();
+  render();
+  window.scrollTo({top:0});
+  content.focus({preventScroll:true});
+});
+applyTheme();
+readHash();
+content.textContent = t("loading");
+loadProject().catch(error => {
+  content.innerHTML = error.status === 401 ?
+    `<p>${esc(t("signInFirst"))}</p><a class="btn primary" target="_top" href="/signin-with-chatgpt?returnTo=%2F">${esc(t("signIn"))}</a>` :
+    `<p>${esc(t("appUnavailable"))} ${esc(error.message)}</p>${button(t("retry"),"refresh","retry")}`;
+});
+setInterval(pollJobs,1800);

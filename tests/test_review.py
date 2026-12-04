@@ -1,0 +1,382 @@
+import json
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from review import agents, knowledge, providers, sources
+from review.server import App, Server
+from review.store import Store, source_blocks
+
+QUOTE = "Controlled evidence prevents repeated false answers"
+PAPER = "https://example.test/confirmed"
+
+
+class MockModel(BaseHTTPRequestHandler):
+    def send(self, value):
+        data = json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        model = "search-fixture" if self.path.startswith("/find/") else "verify-fixture"
+        self.send({"data": [{"id": model}]})
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        prompt = data["messages"][0]["content"]
+        instruction, payload = prompt.split("\nInput JSON:\n", 1)
+        payload = json.loads(payload)
+        label = "Проверка свидетельств" if "field in Russian" in instruction else "Evidence verification"
+        self.server.calls.append((self.path, data["model"], instruction, payload))
+        if "Rank bibliographic candidates" in instruction:
+            result = {
+                "papers": [{"id": p["id"], "summary": label, "reason": label} for p in payload["papers"]]
+            }
+        elif "bibliographic queries" in instruction:
+            result = {"queries": ["verification factual reliability"]}
+        elif "Extract at most three" in instruction:
+            result = {
+                "claims": [
+                    {
+                        "block": payload["blocks"][0]["id"],
+                        "quote": QUOTE,
+                        "claim": label,
+                        "limits": label,
+                        "type": "finding",
+                    },
+                    {
+                        "block": payload["blocks"][0]["id"],
+                        "quote": "Fabricated quote from another imagined paper",
+                        "claim": label,
+                    },
+                ]
+            }
+        elif "Independently check" in instruction:
+            result = {
+                "verdicts": [
+                    {"id": p["id"], "status": "supported", "reason": label} for p in payload["claims"]
+                ]
+            }
+        elif "Build a conceptual review" in instruction:
+            result = {
+                "title": label,
+                "intro": label,
+                "concepts": [
+                    {
+                        "id": "verification",
+                        "title": label,
+                        "definition": label,
+                        "claims": [payload["claims"][0]["id"]],
+                    },
+                    {
+                        "id": "fabricated",
+                        "title": "Fabricated",
+                        "definition": "No valid origin",
+                        "claims": ["unknown"],
+                    },
+                ],
+                "edges": [
+                    {
+                        "source": "verification",
+                        "target": "fabricated",
+                        "label": "invalid",
+                        "claims": ["unknown"],
+                    }
+                ],
+            }
+        elif "Review the synthesized" in instruction:
+            result = {"concepts": ["verification"], "edges": [], "intro": label}
+        else:
+            result = {"answer": label + " [1]", "citations": [1]}
+        self.send({"choices": [{"message": {"content": json.dumps(result, ensure_ascii=False)}}]})
+
+    def log_message(self, *_):
+        pass
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = Path(self.dir.name) / "review.sqlite"
+
+    def test_seed_statuses_and_versions(self):
+        store = Store(self.path)
+        with store.db() as db:
+            data = store.snapshot(db, 1)
+            self.assertEqual(len(data["papers"]), 11)
+            self.assertEqual(len(data["review"]["concepts"]), 6)
+            self.assertTrue(any(e["kind"] == "cites" for e in data["links"]))
+            known = {p["id"] for p in data["papers"]}
+            self.assertTrue(all({e["source"], e["target"]} <= known for e in data["links"]))
+            pid = "arxiv:2610.22138"
+            store.decide(db, 1, pid, "exclude", "Scope")
+            self.assertFalse(store.review(db, 1, "ru")["stale"])
+            store.decide(db, 1, pid, "include", "Core")
+            self.assertTrue(store.review(db, 1, "ru")["stale"])
+            store.undo(db, 1)
+            self.assertEqual(store.paper(db, 1, pid)["status"], "exclude")
+            self.assertTrue(store.review(db, 1, "ru")["stale"])
+            paper = store.paper(db, 1, "arxiv:2509.05396")
+            ident = store.put_paper(db, 1, {**paper, "id": "oa:temp", "arxiv": "2509.05396v2"})
+            self.assertEqual(ident, paper["id"])
+            self.assertEqual(store.paper(db, 1, ident)["status"], "include")
+            first = {"kind": "excerpt", "url": paper["url"], "blocks": source_blocks("Initial passage")}
+            second = {**first, "blocks": source_blocks("Revised passage")}
+            store.save_source(db, 1, paper, first)
+            version = store.source(db, 1, paper)["version"]
+            store.save_source(db, 1, paper, second)
+            self.assertEqual(store.source(db, 1, paper, version)["blocks"], first["blocks"])
+            self.assertEqual(store.source(db, 1, paper)["blocks"], second["blocks"])
+            self.assertEqual(len(store.papers(db, 1)), 11)
+
+    def test_graph_search_does_not_expose_excluded_papers(self):
+        store = Store(self.path)
+        with store.db() as db:
+            store.decide(db, 1, "arxiv:2509.05396", "exclude", "Excluded")
+            state = store.snapshot(db, 1)
+            result = knowledge.graph_search(
+                "wrong consensus", state["project"], state["review"], state["papers"], state["links"]
+            )
+            self.assertTrue(result["matches"])
+            self.assertTrue(any(match["via"] for match in result["matches"]))
+            self.assertNotIn("arxiv:2509.05396", {c["paper"] for c in result["citations"]})
+            markdown = knowledge.export_index(state["project"], state["review"], state["papers"])
+            self.assertIn("## Конформность агентов", markdown)
+            self.assertNotIn("Talk Isn't Always Cheap", markdown)
+
+    def test_claim_quotes_must_match_exact_locators(self):
+        paper = {"id": "test"}
+        source = {
+            "kind": "fulltext",
+            "url": "https://arxiv.org/pdf/2509.05396v2",
+            "version": "version",
+            "blocks": [{"id": "p2-1", "page": 2, "text": QUOTE + " within the source experiment."}],
+        }
+        wrong = {"block": "p1-1", "quote": QUOTE, "claim": "A"}
+        fabricated = {"block": "p2-1", "quote": "Completely invented text not in source", "claim": "B"}
+        right = {"block": "p2-1", "quote": QUOTE, "claim": "C"}
+        claims = knowledge.validated_claims({"claims": [wrong, fabricated, right]}, paper, source)
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["url"], source["url"] + "#page=2")
+        self.assertEqual(claims[0]["sourceVersion"], "version")
+
+    def test_unsupported_answers_and_unanchored_edges_are_rejected(self):
+        cited = {"citations": [{"n": 1, "claim": "Valid claim"}]}
+        config = {"language": "en", "settings": {"verify": {"provider": "api"}}}
+        for proposed in [
+            {"answer": "Unsupported response", "citations": []},
+            {"answer": "Unexpected citation [2]", "citations": [2]},
+            {"answer": "Unlisted citation [1]", "citations": []},
+        ]:
+            with (
+                self.subTest(proposed=proposed),
+                patch.object(providers, "generate", return_value=proposed),
+                self.assertRaises(providers.ProviderError),
+            ):
+                knowledge.answer_query(config, "What evidence exists?", cited)
+        claims = [{"id": "p1:1"}, {"id": "p2:1"}]
+        raw = {
+            "concepts": [
+                {"id": "first", "title": "First", "definition": "A", "claims": ["p1:1"]},
+                {"id": "second", "title": "Second", "definition": "B", "claims": ["p2:1"]},
+            ],
+            "edges": [
+                {"source": "first", "target": "second", "label": "unanchored", "claims": ["p1:1"]},
+                {"source": "first", "target": "second", "label": "anchored", "claims": ["p1:1", "p2:1"]},
+            ],
+        }
+        review = knowledge.generated_review(raw, claims, {"title": "Test"})
+        self.assertEqual([edge["label"] for edge in review["edges"]], ["anchored"])
+
+    def test_network_json_rejects_non_http_schemes(self):
+        with self.assertRaises(ValueError):
+            providers.request_json("file:///example")
+        with self.assertRaises(ValueError):
+            providers.request_json("https://dummy:dummy@example.test")
+
+    def test_provider_protocols(self):
+        self.assertEqual(
+            agents.normalized_output(
+                '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}', "codex"
+            ),
+            "ok",
+        )
+        self.assertEqual(
+            agents.normalized_output(
+                '{"type":"text","part":{"text":"a"}}\n{"type":"text","part":{"text":"b"}}', "opencode"
+            ),
+            "ab",
+        )
+        for provider in ("claude", "cursor", "antigravity"):
+            self.assertEqual(agents.normalized_output('{"result":"ok"}', provider), "ok")
+        self.assertEqual(
+            agents.extract_catalog("openai/model-a\nprovider/model-b\n", "opencode"),
+            ["openai/model-a", "provider/model-b"],
+        )
+        with self.assertRaises(ValueError):
+            providers.validate_route({"provider": "lmstudio", "baseUrl": "https://outside.test/v1"})
+        agent = agents.Agent(Path("/testing/bin"), ("/testing/bin",))
+        with (
+            patch.object(agents, "executable", return_value=agent),
+            patch.object(
+                agents,
+                "run_cli",
+                side_effect=[
+                    "1.2.3",
+                    '{"type":"text","part":{"text":"ok"}}',
+                ],
+            ) as run,
+        ):
+            self.assertEqual(
+                providers.run_model({"provider": "lmstudio", "model": "small-local"}, "prompt"), "ok"
+            )
+            cfg = json.loads(run.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+            self.assertEqual(cfg["enabled_providers"], ["revision-local"])
+            self.assertEqual(cfg["model"], "revision-local/small-local")
+            self.assertEqual(cfg["small_model"], cfg["model"])
+            self.assertIn("revision-local/small-local", run.call_args.args[0])
+
+    def test_live_http_model_routes_language_retrieval_and_export(self):
+        mock = ThreadingHTTPServer(("127.0.0.1", 0), MockModel)
+        mock.calls = []
+        Thread(target=mock.serve_forever, daemon=True).start()
+        self.addCleanup(mock.server_close)
+        self.addCleanup(mock.shutdown)
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        service = Server(("127.0.0.1", 0), app)
+        Thread(target=service.serve_forever, daemon=True).start()
+        self.addCleanup(service.server_close)
+        self.addCleanup(service.shutdown)
+        base = f"http://127.0.0.1:{service.server_port}"
+        endpoint = f"http://127.0.0.1:{mock.server_port}"
+        local_headers = {"X-Review-Request": "1"}
+
+        def post(path, **data):
+            return providers.request_json(base + "/api/" + path, data, headers=local_headers)
+
+        project = post(
+            "projects", title="Review test", question="When is verification reliable?", language="en"
+        )["id"]
+
+        def scoped(path, **data):
+            return post(path, project=project, **data)
+
+        def get(path):
+            return providers.request_json(base + "/api/" + path)
+
+        def job(kind, **kwargs):
+            key = scoped("jobs", kind=kind, **kwargs)["id"]
+            start = monotonic()
+            while monotonic() - start < 8:
+                status = next(j for j in get(f"jobs?project={project}") if j["id"] == key)
+                if status["state"] in ("done", "failed"):
+                    self.assertEqual(status["state"], "done", status)
+                    return status["data"]
+                sleep(0.04)
+            self.fail(f"{kind} did not complete")
+
+        search = {"provider": "api", "model": "search-fixture", "baseUrl": endpoint + "/find/v1"}
+        verify = {"provider": "api", "model": "verify-fixture", "baseUrl": endpoint + "/verify/v1"}
+        self.assertEqual(providers.catalog(search)["models"], ["search-fixture"])
+        self.assertEqual(providers.catalog(verify)["models"], ["verify-fixture"])
+        scoped("settings", language="en", search=search, verify=verify, embedding="lexical")
+        ident = scoped("papers", identifier=PAPER, title="A registered article", abstract=QUOTE)["id"]
+        scoped("decision", paper=ident, status="include", note="Included")
+        scoped("source", paper=ident, text=QUOTE + " after independent evaluation.", url=PAPER)
+        self.assertEqual(job("build")["concepts"], 1)
+        review = get(f"state?project={project}")["review"]
+        self.assertEqual(review["title"], "Evidence verification")
+        self.assertEqual(len(review["concepts"][0]["evidence"]), 1)
+        self.assertEqual(review["edges"], [])
+        self.assertEqual(review["concepts"][0]["evidence"][0]["quote"], QUOTE)
+        passages = get(f"search?project={project}&q=independent+evaluation")["matches"]
+        self.assertTrue(any(x["type"] == "source" and x["block"] == "p1-1" for x in passages))
+        self.assertEqual(job("answer", q="verification")["answer"], "Evidence verification [1]")
+        scoped("settings", language="ru", search=search, verify=verify, embedding="lexical")
+        self.assertIsNone(get(f"state?project={project}")["review"])
+        job("build")
+        self.assertEqual(get(f"state?project={project}")["review"]["title"], "Проверка свидетельств")
+        found = {
+            "id": "candidate",
+            "url": "https://example.test/candidate",
+            "title": "Verified search result",
+            "origin": "fixture",
+            "arxiv": "2509.05396",
+        }
+        neighbor = {
+            "id": "neighbor",
+            "url": "https://example.test/neighbor",
+            "title": "Citation neighbor",
+            "origin": "fixture",
+        }
+        edge = {"source": "candidate", "target": "neighbor", "kind": "cites", "origin": "fixture"}
+        requested = []
+
+        def discover(queries, seeds, progress):
+            requested.append((queries, [p["id"] for p in seeds]))
+            progress("references", 65)
+            return ([found], [], []) if queries else ([neighbor], [edge], [])
+
+        with patch.object(sources, "discover", side_effect=discover):
+            self.assertEqual(job("research", query="related")["added"], 2)
+        self.assertEqual(len(requested), 2)
+        self.assertIn("verification factual reliability", requested[0][0])
+        self.assertEqual(requested[1], ([], ["candidate"]))
+        state = get(f"state?project={project}")
+        self.assertEqual(state["links"], [edge])
+        candidate = next(p for p in state["papers"] if p["id"] == "candidate")
+        self.assertEqual(candidate["status"], "inbox")
+        self.assertEqual(candidate["summaries"]["ru"], "Проверка свидетельств")
+        self.assertTrue(
+            any(
+                path.startswith("/find/")
+                and model == "search-fixture"
+                and "bibliographic queries" in instruction
+                for path, model, instruction, _ in mock.calls
+            )
+        )
+        self.assertTrue(
+            any(
+                path.startswith("/verify/")
+                and model == "verify-fixture"
+                and "Independently check" in instruction
+                for path, model, instruction, _ in mock.calls
+            )
+        )
+        with self.assertRaises(HTTPError) as denied:
+            providers.request_json(base + "/api/undo", {"project": project})
+        self.assertEqual(denied.exception.code, 403)
+        self.assertEqual(len(get("state?project=1")["papers"]), 11)
+
+    def test_store_concurrent_changes_preserve_notes_and_state(self):
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        ids = ["arxiv:2610.22138", "arxiv:2503.13657", "arxiv:2402.18272"]
+        with ThreadPoolExecutor() as pool:
+            list(
+                pool.map(
+                    lambda p: app.post(
+                        "/api/decision", {"project": 1, "paper": p, "status": "later", "note": p}
+                    ),
+                    ids,
+                )
+            )
+        with app.store.db() as db:
+            self.assertEqual(len(app.store.snapshot(db, 1)["decisions"]), 3)
+            for ident in ids:
+                self.assertEqual(app.store.paper(db, 1, ident)["note"], ident)
+
+
+if __name__ == "__main__":
+    unittest.main()
