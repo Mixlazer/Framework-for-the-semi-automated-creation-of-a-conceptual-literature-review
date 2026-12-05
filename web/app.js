@@ -236,6 +236,7 @@ async function switchProject(project) {
   remember("project", String(project));
   history.replaceState(null, "", view.page === "board" ? "/" : pageHash(view.page,view.concept));
   state = null;
+  jobBox.hidden = true;
   content.innerHTML = `<p class="initial">${esc(t("loading"))}</p>`;
   await loadProject();
 }
@@ -1034,7 +1035,7 @@ function renderResearch(arena, job) {
   text(".research-warning",modelIssueText(data.modelIssue));
   const stages = [...new Set([...(data.stages || []),stage])].filter(step => step !== "queued").slice(-6);
   const list = motion.querySelector(".research-steps");
-  const markup = stages.map(step => `<li ${step === stage ? 'aria-current="step"' : ""}>${esc(t(step))}</li>`).join("");
+  const markup = stages.length > 1 ? stages.map(step => `<li ${step === stage ? 'aria-current="step"' : ""}>${esc(t(step))}</li>`).join("") : "";
   if (list.innerHTML !== markup) list.innerHTML = markup;
 }
 function renderJob(job) {

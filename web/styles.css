@@ -423,7 +423,7 @@ button, a { touch-action: manipulation; }
 
 /* Topic tabs stay on one row, with the full list available from the overflow button. */
 .topic-strip { position: relative; display: flex; align-items: center; gap: 4px; flex: 1 1 0; min-width: 0; }
-.topic-scroll { display: flex; flex: 1 1 auto; min-width: 0; gap: 3px; overflow-x: auto; scrollbar-width: none; padding: 3px 2px; }
+.topic-scroll { display: flex; flex: 0 1 auto; min-width: 0; gap: 3px; overflow-x: auto; scrollbar-width: none; padding: 3px 2px; }
 .topic-scroll::-webkit-scrollbar { display: none; }
 .topic-tab, .topic-menu-item { display: flex; align-items: center; gap: 7px; color: var(--muted); min-width: 0; border: 1px solid transparent; background: transparent; padding: 6px 9px; text-align: left; }
 .topic-tab { flex: 0 0 auto; max-width: min(178px, 42vw); min-height: 36px; border-radius: 9px 9px 5px 5px; font-size: .79rem; }
