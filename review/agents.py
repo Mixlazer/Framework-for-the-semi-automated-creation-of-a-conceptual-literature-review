@@ -30,6 +30,7 @@ MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+,=\[\]\-]{0,180}(?:#[A-Za-z0-
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 VERSION = re.compile(r"\bv?(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]+)?)\b", re.I)
 CODEX_LOCK = Lock()
+CODEX_CATALOG = "https://chatgpt.com/backend-api/codex/models"
 KNOWN_NODE_ENTRIES = {
     "codex": ("@openai/codex/bin/codex.js",),
     "claude": ("@anthropic-ai/claude-code/cli.js",),
@@ -271,20 +272,29 @@ def agent_env(provider, agent, *, configured=False):
 
 def classify(message, fallback="Agent returned an error"):
     text = ANSI.sub("", message).casefold()
+    if re.search(
+        r"\b(model_not_found|model_not_available|unsupported_model)\b"
+        r"|\bmodel\b[^\n]{0,135}\b(?:does not exist|not supported|is not available|not found)\b",
+        text,
+    ):
+        return ProviderError("The selected model was rejected by the provider", "model_unavailable")
     if any(
         marker in text
         for marker in (
             "rate limit",
-            "quota",
-            "usage limit",
+            "exceeded your current quota",
+            "quota exceeded",
+            "usage limit reached",
+            "hit your usage limit",
             "too many requests",
             "insufficient credits",
-            "usage_limit",
+            "insufficient_quota",
+            "usage_limit_reached",
             "resource_exhausted",
             "ratelimit",
             "rate_limit",
         )
-    ):
+    ) or re.search(r"\b(?:http(?: status)?|status(?: code)?)\s*[:=]?\s*429\b", text):
         return ProviderError("The provider reported a quota or rate limit", "quota")
     if any(
         marker in text
@@ -292,8 +302,8 @@ def classify(message, fallback="Agent returned an error"):
             "not logged in",
             "unauthorized",
             "sign in",
-            "401",
-            "authentication",
+            "http 401",
+            "authentication failed",
             "login required",
             "not authenticated",
         )
@@ -335,7 +345,9 @@ def run_cli(
     stdout = result.stdout.decode("utf-8-sig", errors="replace")
     stderr = result.stderr.decode("utf-8-sig", errors="replace")
     if result.returncode not in allowed:
-        raise classify(stderr + stdout, f"Agent exited with code {result.returncode}")
+        errors = [event for event in json_events(stdout) if event.get("type") in ("error", "turn.failed")]
+        failure = dumps(errors[-1]) if errors else stderr or stdout
+        raise classify(failure, f"Agent exited with code {result.returncode}")
     return stdout + stderr if include_stderr else stdout
 
 
@@ -387,7 +399,7 @@ def extract_catalog(raw, provider):
     return names(candidates)
 
 
-def codex_status(agent, cwd, env, *, models):
+def codex_status(agent, cwd, env, *, details):
     queue = Queue()
 
     def collect(stream):
@@ -399,6 +411,11 @@ def codex_status(agent, cwd, env, *, models):
         finally:
             queue.put(None)
 
+    catalog_args = (
+        ("-c", "model_providers.openai.model_catalog_url=" + json.dumps(CODEX_CATALOG))
+        if details is not None
+        else ()
+    )
     with (
         CODEX_LOCK,
         TemporaryDirectory(prefix="revision-codex-") as sqlite_home,
@@ -407,6 +424,7 @@ def codex_status(agent, cwd, env, *, models):
                 "app-server",
                 "-c",
                 'model_provider="openai"',
+                *catalog_args,
                 "-c",
                 "sqlite_home=" + json.dumps(sqlite_home),
             ),
@@ -460,24 +478,39 @@ def codex_status(agent, cwd, env, *, models):
                 return "login_required", [], "unavailable"
             if not isinstance(account, dict) or account.get("type") != "chatgpt":
                 return "other_account", [], "unavailable"
-            if not models:
+            if details is None:
+                return "account", [], "unavailable"
+            config = request("config/read", {"includeLayers": False}).get("config", {})
+            match config:
+                case {"model_providers": {"openai": {"model_catalog_url": url}}} if url == CODEX_CATALOG:
+                    confirmed = not config.get("model_catalog_json")
+                case _:
+                    confirmed = False
+            if not confirmed:
                 return "account", [], "unavailable"
             cursor = None
             seen = set()
-            model_ids = []
+            labels = {}
             while True:
                 result = request("model/list", {"cursor": cursor, "limit": 100, "includeHidden": False})
                 items = result.get("data")
                 if not isinstance(items, list):
                     raise ProviderError("Codex returned an invalid model catalog", "catalog_unavailable")
-                model_ids.extend(
-                    item.get("model") or item.get("id")
-                    for item in items
-                    if isinstance(item, dict) and not item.get("hidden")
-                )
+                for item in items:
+                    if not isinstance(item, dict) or item.get("hidden"):
+                        continue
+                    model, label = item.get("model"), item.get("displayName")
+                    if isinstance(model, str) and MODEL_ID.fullmatch(model):
+                        labels.setdefault(
+                            model,
+                            label.strip()[:120] if isinstance(label, str) and label.strip() else model,
+                        )
+                        if item.get("isDefault") is True:
+                            details["defaultModel"] = model
                 cursor = result.get("nextCursor")
                 if cursor is None:
-                    choices = names(model_ids)
+                    choices = list(labels)
+                    details["modelLabels"] = labels
                     return "account", choices, "catalog" if choices else "unavailable"
                 if not isinstance(cursor, str) or not cursor or cursor in seen:
                     raise ProviderError("Codex returned an invalid model cursor", "catalog_unavailable")
@@ -592,7 +625,7 @@ def agy_cloud_profile(env):
 
 
 class CliSession:
-    def __init__(self, provider, agent, cwd, *, configured=False):
+    def __init__(self, provider, agent, cwd, *, configured=False, timeout=180):
         self.provider = cli_name(provider)
         self.agent = agent
         self.cwd = cwd
@@ -600,8 +633,11 @@ class CliSession:
         self.env = agent_env(self.provider, agent, configured=configured)
         self.version = ""
         self.major = 0
+        self.catalog_details = {}
+        self.timeout = timeout
 
     def call(self, *args, **kwargs):
+        kwargs.setdefault("timeout", self.timeout)
         return run_cli(self.agent.argv(*args), cwd=self.cwd, env=self.env, **kwargs)
 
     def check_version(self):
@@ -622,7 +658,9 @@ class CliSession:
         if provider == "opencode":
             return self.opencode_status(models)
         if provider == "codex":
-            return codex_status(self.agent, self.cwd, self.env, models=models)
+            return codex_status(
+                self.agent, self.cwd, self.env, details=self.catalog_details if models else None
+            )
         elif provider == "claude":
             value = json_object(self.call("auth", "status", timeout=12, allowed=(0, 1)))
             if value.get("authMethod") != "claude.ai" or value.get("apiProvider") not in (
@@ -807,7 +845,14 @@ def cli_catalog(route):
             "mode": "unavailable",
             "version": cli.version if cli else "",
         }
-    return {"available": True, "models": models, "auth": auth, "mode": mode, "version": cli.version}
+    return {
+        "available": True,
+        "models": models,
+        "auth": auth,
+        "mode": mode,
+        "version": cli.version,
+        **cli.catalog_details,
+    }
 
 
 def open_login(provider):
@@ -835,14 +880,20 @@ def open_login(provider):
 
 def normalized_output(stdout, provider):
     if provider == "codex":
-        lines = []
+        lines, errors = [], []
         for event in json_events(stdout):
             kind, item = event.get("type"), event.get("item", {})
-            if kind in ("error", "turn.failed"):
+            if kind == "turn.failed":
                 raise classify(dumps(event))
+            if kind == "error":
+                errors.append(event)
             if kind == "item.completed" and item.get("type") == "agent_message":
                 lines.append(item["text"])
-        return lines[-1] if lines else ""
+        if lines:
+            return lines[-1]
+        if errors:
+            raise classify(dumps(errors[-1]))
+        return ""
     if provider in {"opencode", *LOCAL_RUNTIMES}:
         parts = []
         for event in json_events(stdout):
@@ -871,13 +922,19 @@ def normalized_output(stdout, provider):
     return dumps(result)
 
 
-def run_agent(route, prompt, *, cwd=None, local=None):
+def run_agent(route, prompt, *, cwd=None, local=None, timeout=None):
     provider, model = route["provider"], route["model"]
     agent = executable(provider)
     if not agent:
         raise ProviderError("Install the selected CLI and refresh its connection", "not_installed")
     with TemporaryDirectory(prefix="revision-run-") as fallback:
-        session = CliSession(provider, agent, cwd or fallback, configured=route.get("auth") == "configured")
+        session = CliSession(
+            provider,
+            agent,
+            cwd or fallback,
+            configured=route.get("auth") == "configured",
+            timeout=timeout or 180,
+        )
         answer = normalized_output(session.submit(provider, model, prompt, local=local), provider)
     if not answer.strip():
         raise ProviderError("The agent returned no structured response", "empty_response")

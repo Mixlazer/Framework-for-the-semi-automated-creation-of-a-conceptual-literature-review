@@ -54,7 +54,12 @@ async function getApi(env,ctx,owner,path,query) {
   const {state}=await readProject(env.DB,owner,requested);
   const id=state.project.id;
   switch (path) {
-    case "/api/state": return json({...publicState(state),projects:await projects(env.DB,owner),capabilities});
+    case "/api/state": {
+      const active=await env.DB.prepare(`SELECT DISTINCT j.project FROM workspace_job j
+        JOIN workspace_project p ON p.id=j.project WHERE p.owner=? AND j.status IN ('queued','running')`).bind(owner).all();
+      return json({...publicState(state),projects:await projects(env.DB,owner),capabilities,
+        activeJobProjects:active.results.map(row=>row.project)});
+    }
     case "/api/jobs": {
       const rows=await listJobs(env.DB,id);
       if (rows.some(j=>["queued","running"].includes(j.state))) ctx.waitUntil(tick(env,owner,id));

@@ -325,19 +325,38 @@ class ReviewTests(unittest.TestCase):
 
         def discover(queries, seeds, progress):
             requested.append((queries, [p["id"] for p in seeds]))
-            progress("references", 65)
-            return ([found], [], []) if queries else ([neighbor], [edge], [])
+            progress(65)
+            if queries:
+                return [found], [], []
+            if seeds[0]["id"] == "candidate":
+                staged = get(f"state?project={project}")["papers"]
+                self.assertTrue(any(p["id"] == "candidate" and p["status"] == "inbox" for p in staged))
+                scoped("decision", paper="candidate", status="later", note="Sorted during search")
+                return [neighbor], [edge], []
+            return [], [], []
 
         with patch.object(sources, "discover", side_effect=discover):
             self.assertEqual(job("research", query="related")["added"], 2)
-        self.assertEqual(len(requested), 2)
+        self.assertEqual(len(requested), 3)
         self.assertIn("verification factual reliability", requested[0][0])
-        self.assertEqual(requested[1], ([], ["candidate"]))
+        self.assertEqual(requested[-1], ([], ["candidate"]))
         state = get(f"state?project={project}")
         self.assertEqual(state["links"], [edge])
         candidate = next(p for p in state["papers"] if p["id"] == "candidate")
-        self.assertEqual(candidate["status"], "inbox")
+        self.assertEqual(candidate["status"], "later")
+        self.assertEqual(candidate["note"], "Sorted during search")
         self.assertEqual(candidate["summaries"]["ru"], "Проверка свидетельств")
+        with (
+            patch.object(
+                providers, "generate", side_effect=providers.ProviderError("HTTP 429", "quota")
+            ) as model,
+            patch.object(sources, "discover", return_value=([found], [], [])) as catalog,
+        ):
+            degraded = job("discover", query="reliability")
+        self.assertEqual(degraded["modelIssue"]["code"], "quota")
+        self.assertEqual(degraded["stages"], ["plan", "catalogs", "references", "rank", "saveResults"])
+        self.assertEqual(catalog.call_args_list[0].args[0], ["reliability"])
+        model.assert_called_once()
         self.assertTrue(
             any(
                 path.startswith("/find/")

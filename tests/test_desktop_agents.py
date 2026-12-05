@@ -70,17 +70,24 @@ for line in sys.stdin.buffer:
         assert steps[:3] == ["initialize", "initialized", "account/read"]
         kind = os.environ.get("FIXTURE_CODEX_ACCOUNT", "chatgpt")
         result = {"account": {"type":kind} if kind else None}
+    elif method == "config/read":
+        assert any("chatgpt.com/backend-api/codex/models" in arg for arg in sys.argv)
+        result = {"config": {"model_providers": {"openai": {
+            "model_catalog_url": "https://chatgpt.com/backend-api/codex/models"
+        }}}}
+        if os.environ.get("FIXTURE_CODEX_OVERRIDE"):
+            result["config"]["model_catalog_json"] = "/local/catalog.json"
     elif method == "model/list":
         assert kind == "chatgpt"
         assert request["params"]["includeHidden"] is False
         if os.environ.get("FIXTURE_CODEX_RPC_ERROR"):
             error = {"code":-32601,"message":"Method not found"}
         elif request["params"]["cursor"] is None:
-            result = {"data":[{"id":"internal-id","model":"codex-first"},
+            result = {"data":[{"id":"internal-id","model":"codex-first","displayName":"First model","isDefault":True},
                               {"id":"hidden-model","hidden":True}],"nextCursor":"next-page"}
         else:
             assert request["params"]["cursor"] == "next-page"
-            result = {"data":[None,{"id":"codex-second"},{"id":"codex-first"}],"nextCursor":None}
+            result = {"data":[None,{"model":"codex-second"},{"id":"placeholder"}],"nextCursor":None}
     else:
         raise AssertionError(method)
     reply = {"error":error} if error else {"result":result}
@@ -165,6 +172,10 @@ class Agents(unittest.TestCase):
                 self.assertEqual(result["auth"], "account")
                 self.assertEqual(result["models"], ["codex-first", "codex-second"])
                 self.assertEqual(result["version"], "0.172.0")
+                self.assertEqual(result["modelLabels"]["codex-first"], "First model")
+                self.assertEqual(result["defaultModel"], "codex-first")
+                with patch.dict(os.environ, {"FIXTURE_CODEX_OVERRIDE": "1"}):
+                    self.assertEqual(providers.catalog(route)["models"], [])
                 self.assertEqual(providers.run_model({**route, "model": "codex-second"}, "Review"), "ok")
                 for kind, expected in (("apiKey", "other_account"), ("", "login_required")):
                     with patch.dict(os.environ, {"FIXTURE_CODEX_ACCOUNT": kind}):
@@ -191,6 +202,11 @@ class Agents(unittest.TestCase):
             '{"event":"session_started"}\n{"event":"result","result":{"status":"SUCCESS","response":"ok"}}'
         )
         self.assertEqual(agents.normalized_output(stream, "antigravity"), "ok")
+        stream = '{"type":"error","message":"retry after rate limit"}\n' + (
+            '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+        )
+        self.assertEqual(agents.normalized_output(stream, "codex"), "ok")
+        self.assertEqual(agents.classify("Redirected to a quota status page").code, "agent_error")
         with self.assertRaisesRegex(providers.ProviderError, "quota"):
             agents.normalized_output('{"type":"error","error":{"message":"rate limit"}}', "opencode")
 

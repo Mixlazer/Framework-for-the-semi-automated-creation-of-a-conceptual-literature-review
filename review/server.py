@@ -168,7 +168,12 @@ class App:
         project = int(query.get("project", ["1"])[0])
         with self.store.db() as db:
             if route == "/api/state":
-                return {**self.store.snapshot(db, project), "capabilities": self.capabilities()}
+                active = db.execute("SELECT DISTINCT project FROM jobs WHERE state IN ('queued','running')")
+                return {
+                    **self.store.snapshot(db, project),
+                    "capabilities": self.capabilities(),
+                    "activeJobProjects": [row["project"] for row in active],
+                }
             if route == "/api/catalog":
                 config = self.store.project(db, project)
                 role = query.get("role", ["search"])[0]
@@ -315,15 +320,22 @@ class App:
             db.execute("UPDATE jobs SET state=?,data=? WHERE id=?", (state, dumps(data), job))
 
     def job(self, job, project, kind, body, config):
-        def progress(stage, percent):
-            self.update_job(job, "running", {"stage": stage, "progress": percent})
+        snapshot = {"stages": []}
 
-        progress(kind, 3)
+        def progress(stage, percent, **details):
+            if stage != snapshot.get("stage"):
+                snapshot["stages"].append(stage)
+                for key in ("source", "checked", "total"):
+                    snapshot.pop(key, None)
+            snapshot.update(stage=stage, progress=max(percent, snapshot.get("progress", 0)), **details)
+            self.update_job(job, "running", snapshot)
+
         try:
             workspaces.available_workspace(config["workspace"])
             if kind in ("discover", "research"):
                 data = self.discover(project, config, body, progress, expand=kind == "research")
             elif kind == "build":
+                progress(kind, 3)
                 with self.store.db() as db:
                     pairs, revision = knowledge.evidence_payload(self.store, db, project)
                 if not any(p["status"] == "include" for p, _ in pairs):
@@ -363,6 +375,7 @@ class App:
                     "sourceWarnings": warnings,
                 }
             elif kind == "answer":
+                progress(kind, 3)
                 query = line(body, "q", 400)
                 if (
                     not query
@@ -377,6 +390,7 @@ class App:
                     "language": config["language"],
                 }
             else:
+                progress(kind, 3)
                 with self.store.db() as db:
                     paper = self.store.paper(db, project, line(body, "paper", 300))
                 source = sources.import_arxiv_text(paper)
@@ -386,22 +400,23 @@ class App:
                 data = {"blocks": len(source["blocks"]), "paper": paper["id"]}
             if kind != "answer" and not self.sync_workspace(project):
                 data["workspaceWarning"] = True
-            self.update_job(job, "done", {**data, "progress": 100})
+            self.update_job(job, "done", {**snapshot, **data, "progress": 100})
         except providers.ProviderError as exc:
-            self.update_job(job, "failed", {"message": str(exc), "code": exc.code})
+            self.update_job(job, "failed", {**snapshot, "message": str(exc), "code": exc.code})
         except (ValueError, LookupError) as exc:
-            self.update_job(job, "failed", {"message": str(exc)})
+            self.update_job(job, "failed", {**snapshot, "message": str(exc)})
         except (OSError, subprocess.SubprocessError) as exc:
             self.update_job(
                 job,
                 "failed",
                 {
-                    "message": f"Source or local process unavailable ({getattr(exc, 'code', type(exc).__name__)})"
+                    **snapshot,
+                    "message": f"Source or local process unavailable ({getattr(exc, 'code', type(exc).__name__)})",
                 },
             )
         except Exception:
             LOG.exception("Unhandled job error")
-            self.update_job(job, "failed", {"code": "internal"})
+            self.update_job(job, "failed", {**snapshot, "code": "internal"})
 
     def import_missing(self, project, pairs, missing, revision):
         def acquire(item):
@@ -437,73 +452,121 @@ class App:
                 else [p for p in existing if p["status"] == "include"][:2]
             )
         route = config["settings"].get("search", {})
-        question = (
-            config["settings"].get("localizedQuestion", {}).get(config["language"], config["question"])
-        )
+        route_view = {key: route[key] for key in ("provider", "model", "modelLabel") if key in route}
+        question = knowledge.localized_question(config)
         queries = [query] if query else []
-        if not query and route.get("provider", "builtin") == "builtin":
-            if seeds:
-                queries.append(seeds[0]["title"])
-            else:
-                queries.append(question[:260])
+        model_issue = None
+
+        def model_failed(stage, percent, error):
+            nonlocal model_issue
+            model_issue = {"stage": stage, "code": error.code, "provider": route["provider"]}
+            progress(stage, percent, modelIssue=model_issue)
+
         if route.get("provider", "builtin") != "builtin":
-            progress("plan", 5)
-            planned = providers.generate(
-                route,
-                knowledge.PROMPTS["plan"],
-                {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
-                config["language"],
-                cwd=config.get("workspace"),
-            ).get("queries", [])
-            if isinstance(planned, list):
-                queries.extend(knowledge.string(item, 180) for item in planned[:3])
-        queries = list(dict.fromkeys(q for q in queries if q))
-        limit = 45 if expand else 65
-        papers, links, warnings = sources.discover(
-            queries, seeds, lambda stage, pct: progress(stage, 5 + int(pct / 65 * (limit - 5)))
-        )
-        if not papers and warnings:
-            raise ValueError("No scholarly catalog returned candidates. " + " · ".join(warnings))
-        progress("rank", limit + 5)
-        ranked = knowledge.rank_discovery(papers, config, route, query or question)
-        if expand and ranked:
-            follow = [p for p in ranked if p.get("arxiv") or p.get("s2") or p.get("doi")][:2]
-            if follow:
-                more, new_edges, issues = sources.discover(
-                    [], follow, lambda _stage, pct: progress("follow", 55 + int(pct / 65 * 25))
-                )
-                links.extend(new_edges)
-                warnings = sorted(set(warnings + issues))
-                candidates = {p["id"]: p for p in [*more, *ranked]}
-                progress("rank", 85)
-                reranked = knowledge.rank_discovery(
-                    list(candidates.values()), config, route, query or question
-                )
-                forced = {p["id"]: p for p in follow}
-                ranked = list(forced.values()) + [p for p in reranked if p["id"] not in forced]
+            progress("plan", 5, route=route_view)
+            try:
+                planned = providers.generate(
+                    route,
+                    knowledge.PROMPTS["plan"],
+                    {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
+                    config["language"],
+                    cwd=config.get("workspace"),
+                    timeout=35,
+                ).get("queries", [])
+                if isinstance(planned, list):
+                    queries.extend(knowledge.string(item, 180) for item in planned[:3])
+            except providers.ProviderError as exc:
+                model_failed("plan", 5, exc)
+        queries = list(dict.fromkeys(q for q in queries if q)) or [
+            seeds[0]["title"] if seeds else question[:260]
+        ]
+        candidates, aliases = {}, {p["id"]: p["id"] for p in existing}
+        edges, warnings, added = [], set(), set()
+
+        def ordered(papers):
+            ranked = knowledge.rank_discovery(papers, config, {}, query or question)
+            if seed_id:
+                linked = {edge[key] for edge in edges for key in ("source", "target")} - {seed_id}
+                ranked.sort(key=lambda paper: paper["id"] not in linked)
+            return ranked
+
+        def publish(papers, cap, *, include_links=False):
+            with self.store.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                known = {p["id"] for p in self.store.papers(db, project)}
+                for paper in papers:
+                    ident = paper["id"]
+                    if len(added) >= cap and ident not in aliases and ident not in known:
+                        continue
+                    target = self.store.put_paper(db, project, paper)
+                    aliases[ident] = target
+                    if target not in known:
+                        known.add(target)
+                        added.add(target)
+                if not include_links:
+                    return 0
+                registered = 0
+                for edge in edges:
+                    if edge["source"] in aliases and edge["target"] in aliases:
+                        self.store.put_link(
+                            db,
+                            project,
+                            {**edge, "source": aliases[edge["source"]], "target": aliases[edge["target"]]},
+                        )
+                        registered += 1
+                return registered
+
+        def collect(stage, first, last, searches, anchors, cap):
+            progress(stage, first, added=len(added), route=route_view)
+
+            def batch_progress(percent, batch=(), **details):
+                if batch and len(added) < cap:
+                    publish(ordered(batch)[:3], cap)
+                progress(stage, first + int(percent / 65 * (last - first)), added=len(added), **details)
+
+            papers, links, issues = sources.discover(searches, anchors, batch_progress)
+            for paper in papers:
+                candidates[paper["id"]] = {
+                    **candidates.get(paper["id"], {}),
+                    **{k: v for k, v in paper.items() if v},
+                }
+            edges.extend(links)
+            warnings.update(issues)
+
         if seed_id:
-            # Reference neighbors have better provenance than general query matches.
-            linked_ids = {edge[key] for edge in links for key in ("source", "target")} - {seed_id}
-            ranked = sorted(ranked, key=lambda paper: paper["id"] not in linked_ids)
-        aliases = {p["id"]: p["id"] for p in existing}
-        with self.store.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            config = self.store.project(db, project)
-            for paper in ranked[:30]:
-                aliases[paper["id"]] = self.store.put_paper(db, project, paper)
-            registered = 0
-            for edge in links:
-                if edge["source"] in aliases and edge["target"] in aliases:
-                    self.store.put_link(
-                        db,
-                        project,
-                        {**edge, "source": aliases[edge["source"]], "target": aliases[edge["target"]]},
-                    )
-                    registered += 1
+            collect("references", 12, 27, [], seeds, 6)
+            publish(ordered(candidates.values()), 6)
+        collect("catalogs", 28 if seed_id else 12, 45, queries, [], 10)
+        publish(ordered(candidates.values()), 10)
+        progress("catalogs", 45, added=len(added))
+        if seeds and not seed_id:
+            collect("references", 46, 61, [], seeds, 13)
+        if not candidates and warnings:
+            raise ValueError("No scholarly catalog returned candidates. " + " · ".join(sorted(warnings)))
+        preliminary = ordered(candidates.values())
+        if expand:
+            follow = [p for p in preliminary if p.get("arxiv") or p.get("s2") or p.get("doi")][:2]
+            follow = [p for p in follow if p["id"] not in {seed["id"] for seed in seeds}]
+            if follow:
+                collect("follow", 63, 81, [], follow, 16)
+                publish(ordered(candidates.values()), 16)
+                progress("follow", 81, added=len(added))
+        progress("rank", 84, added=len(added))
+        ranked = ordered(candidates.values())
+        if ranked and not model_issue and route.get("provider", "builtin") != "builtin":
+            try:
+                model_ranked = knowledge.rank_discovery(ranked, config, route, query or question)
+                ranked_ids = {paper["id"] for paper in model_ranked}
+                ranked = model_ranked + [p for p in ranked if p["id"] not in ranked_ids]
+            except providers.ProviderError as exc:
+                model_failed("rank", 84, exc)
+        progress("saveResults", 96, added=len(added))
+        registered = publish(ranked[:40], 30, include_links=True)
         return {
-            "added": len(set(aliases.values()) - {p["id"] for p in existing}),
+            "added": len(added),
             "links": registered,
-            "warnings": warnings,
+            "warnings": sorted(warnings),
+            "modelIssue": model_issue,
         }
 
 

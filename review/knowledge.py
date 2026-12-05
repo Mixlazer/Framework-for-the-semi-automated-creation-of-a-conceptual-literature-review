@@ -141,6 +141,7 @@ def rank_discovery(papers, config, route, query):
         {"question": localized_question(config), "papers": data},
         language,
         cwd=config.get("workspace"),
+        timeout=45,
     )
     ranked, by_id = {}, {p["id"]: p for p in candidates}
     for row in rows(result, "papers"):

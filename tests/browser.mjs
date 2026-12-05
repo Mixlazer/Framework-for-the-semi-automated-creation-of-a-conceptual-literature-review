@@ -128,20 +128,29 @@ try {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth));
   await page.setViewportSize({width:1150,height:850});
   let submitted;
+  let activeResearch;
   await page.route("**/api/catalog?*", route => {
     const provider = new URL(route.request().url()).searchParams.get("provider");
     const models = provider === "codex" ? ["codex-first","codex-second"] : ["fixture/model-v1"];
-    return route.fulfill({json:{available:true,mode:"catalog",auth:"account",models}});
+    return route.fulfill({json:{available:true,mode:"catalog",auth:"account",models,
+      modelLabels:provider === "codex" ? {"codex-second":"Codex Research Model"} : {}}});
   });
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   const searchRoute = page.locator('#settings-form fieldset[data-role="search"]');
   await searchRoute.locator("select.provider").selectOption("codex");
   await searchRoute.locator("select.catalog-models").selectOption("codex-second");
   assert.equal(await searchRoute.locator("input.model").inputValue(),"codex-second");
+  await page.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
+  await page.locator(".board-toolbar").getByRole("button",{name:"Discover papers"}).click();
+  await page.getByText("Search model · Codex CLI · Codex Research Model",{exact:true}).waitFor();
   await page.keyboard.press("Escape");
   await page.route("**/api/jobs?*", route => {
-    if(route.request().method() !== "POST") return route.continue();
+    if(route.request().method() !== "POST") {
+      const project=Number(new URL(route.request().url()).searchParams.get("project"));
+      return project === submitted?.project ? route.fulfill({json:[activeResearch]}) : route.continue();
+    }
     submitted=route.request().postDataJSON();
+    activeResearch={id:99,kind:submitted.kind,state:"running",data:{stage:"plan",progress:5,stages:["plan"]}};
     return route.fulfill({json:{id:99}});
   });
   await page.getByRole("button",{name:"New review",exact:true}).click();
@@ -152,12 +161,20 @@ try {
   const parentFolder = join(dir,"Review workspaces");
   await mkdir(parentFolder);
   await projectForm.locator('[name="parentFolder"]').fill(parentFolder);
-  assert.equal(await projectForm.locator("select.provider").inputValue(),"opencode");
+  await projectForm.locator("select.provider").selectOption("opencode");
   await projectForm.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
   await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
   assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1");
   await page.getByRole("button",{name:"Create and start research"}).click();
-  await page.getByText("Queue complete",{exact:true}).waitFor();
+  await page.locator('[data-search="center"] .research-motion h2').getByText("Planning queries",{exact:true}).waitFor();
+  const arriving=await page.request.post(local+"/api/papers",{headers:{"X-Review-Request":"1"},
+    data:{project:2,identifier:"https://example.test/arrival",title:"An arriving publication"}});
+  assert.ok(arriving.ok());
+  activeResearch={...activeResearch,data:{stage:"catalogs",progress:45,added:1,stages:["plan","catalogs"]}};
+  await page.locator('[data-search="dock"] .top-card').getByText("An arriving publication",{exact:true}).waitFor();
+  await page.locator("#content").focus();
+  await page.keyboard.press("ArrowUp");
+  await page.locator('[data-search="center"] .research-motion h2').getByText("Searching scholarly catalogs",{exact:true}).waitFor();
   await page.waitForFunction(() => localStorage.getItem("review-project")==="2");
   assert.equal(submitted.kind,"research");
   assert.equal(submitted.project,2);
@@ -169,6 +186,22 @@ try {
   assert.equal(added.project.workspace,workspace);
   assert.match(await readFile(join(workspace,"index.md"),"utf8"),/Open diffusion models/);
   assert.equal(JSON.parse(await readFile(join(workspace,"project.json"),"utf8")).search.model,"fixture/model-v1");
+  for (let index=0; index<9; index++) {
+    const created=await page.request.post(local+"/api/projects",{headers:{"X-Review-Request":"1"},
+      data:{title:`Independent research topic ${index}`,language:"en",parentFolder}});
+    assert.ok(created.ok());
+  }
+  await page.reload();
+  await page.locator('[data-search="center"] .research-motion h2').waitFor();
+  const overflow=page.locator(".topic-overflow");
+  await overflow.locator("summary").click();
+  await overflow.getByRole("button",{name:"Independent research topic 8"}).click();
+  await page.getByRole("tab",{name:"Independent research topic 8"}).waitFor();
+  assert.equal(await page.getByRole("tab",{name:"Open diffusion models"}).getAttribute("data-busy"),"true");
+  await page.getByRole("tab",{name:"Open diffusion models"}).click();
+  await page.locator('[data-search="center"] .research-motion h2').waitFor();
+  activeResearch={...activeResearch,state:"done",data:{added:1,progress:100,warnings:[]}};
+  await page.getByText("Added 1",{exact:true}).waitFor();
   assert.deepEqual(errors,[]);
 
   const mobile = await browser.newContext({viewport:{width:320,height:740},isMobile:true,hasTouch:true,deviceScaleFactor:2});
