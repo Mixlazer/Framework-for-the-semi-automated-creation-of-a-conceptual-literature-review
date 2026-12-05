@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
@@ -348,14 +348,18 @@ def discover(queries, seeds, progress):
 
     found, links, warnings = {}, [], set()
     with ThreadPoolExecutor(max_workers=5) as pool:
-        for index, (_name, (papers, edges), warning) in enumerate(pool.map(safe, work), 1):
+        tasks = [pool.submit(safe, task) for task in work]
+        for index, task in enumerate(as_completed(tasks), 1):
+            name, (papers, edges), warning = task.result()
             if warning:
                 warnings.add(warning)
             for paper in papers:
                 old = found.get(paper["id"], {})
                 found[paper["id"]] = {**old, **{k: v for k, v in paper.items() if v}}
             links.extend(edges)
-            progress("references", round(index / max(1, len(work)) * 65))
+            progress(
+                round(index / len(tasks) * 65), source=name, checked=index, total=len(tasks), batch=papers
+            )
     return list(found.values()), links, sorted(warnings)
 
 

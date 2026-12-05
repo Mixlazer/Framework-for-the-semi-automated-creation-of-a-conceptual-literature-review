@@ -79,6 +79,7 @@ def validate_route(raw):
     model = str(raw.get("model", "")).strip()
     if model and not agents.MODEL_ID.fullmatch(model):
         raise ValueError("Invalid model ID")
+    label = str(raw.get("modelLabel", "")).strip()[:120]
     key_env = str(raw.get("keyEnv", "")).strip()
     if key_env and not ENV_KEY.fullmatch(key_env):
         raise ValueError("Key variable must be OPENAI_API_KEY or REVIEW_<NAME>_API_KEY")
@@ -89,6 +90,7 @@ def validate_route(raw):
     return {
         "provider": provider,
         "model": model,
+        **({"modelLabel": label} if model and label else {}),
         **({"auth": auth} if provider == "opencode" else {}),
         "baseUrl": base_url,
         "keyEnv": key_env if provider in {*ENDPOINTS, "api"} else "",
@@ -125,7 +127,7 @@ def catalog(raw):
     }
 
 
-def run_model(raw, prompt, *, cwd=None):
+def run_model(raw, prompt, *, cwd=None, timeout=None):
     route = validate_route(raw)
     provider, model = (route[key] for key in ("provider", "model"))
     if provider == "api":
@@ -136,12 +138,14 @@ def run_model(raw, prompt, *, cwd=None):
                 route["baseUrl"] + "/chat/completions",
                 {"model": model, "messages": [{"role": "user", "content": prompt}]},
                 headers=api_headers(route),
-                timeout=100,
+                timeout=timeout or 100,
             )
             return result["choices"][0]["message"]["content"]
-        except (HTTPError, URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
-            status = f" ({exc.code})" if isinstance(exc, HTTPError) else ""
-            raise ProviderError(f"API generation failed{status}") from exc
+        except HTTPError as exc:
+            code = {401: "login_required", 429: "quota"}.get(exc.code, "agent_error")
+            raise ProviderError(f"API generation failed (HTTP {exc.code})", code) from exc
+        except (URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ProviderError("API generation failed") from exc
     if provider == "builtin":
         raise ProviderError("Select a model provider")
     local = None
@@ -150,10 +154,10 @@ def run_model(raw, prompt, *, cwd=None):
             raise ProviderError("Select a model advertised by the local server", "model_required")
         key = api_headers(route).get("Authorization", "Bearer local").removeprefix("Bearer ")
         local = (route["baseUrl"], key)
-    return agents.run_agent(route, prompt, cwd=cwd, local=local)
+    return agents.run_agent(route, prompt, cwd=cwd, local=local, timeout=timeout)
 
 
-def generate(route, instruction, payload, language, *, cwd=None):
+def generate(route, instruction, payload, language, *, cwd=None, timeout=None):
     language_name = {"ru": "Russian", "en": "English"}[language]
     prompt = (
         f"You are a conceptual literature review assistant. Write every generated natural-language field in {language_name}. "
@@ -164,7 +168,7 @@ def generate(route, instruction, payload, language, *, cwd=None):
         + "\nInput JSON:\n"
         + dumps(payload)
     )
-    answer = run_model(route, prompt, cwd=cwd)
+    answer = run_model(route, prompt, cwd=cwd, timeout=timeout)
     if not isinstance(answer, str):
         raise ProviderError("Expected text from model")
     decoder = json.JSONDecoder()

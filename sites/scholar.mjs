@@ -23,7 +23,11 @@ export async function fetchText(url,options={},limit=1_000_000) {
   let reader;
   try {
     const response = await fetch(url,{...options,redirect:"manual",signal:controller.signal});
-    if (!response.ok) throw new Problem("The upstream service returned HTTP " + response.status,502);
+    if (!response.ok) {
+      const error=new Problem("The upstream service returned HTTP " + response.status,502);
+      error.upstreamStatus=response.status;
+      throw error;
+    }
     if (!response.body) throw new Problem("The upstream service returned an empty body",502);
     reader = response.body.getReader();
     const chunks = [], decoder = new TextDecoder();
