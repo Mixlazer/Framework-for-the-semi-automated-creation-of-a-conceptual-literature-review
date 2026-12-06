@@ -192,12 +192,12 @@ class Store:
     def put_link(self, db, project, link):
         source, target, kind = (link[key] for key in ("source", "target", "kind"))
         if source == target:
-            return
+            return 0
         if kind == "related":
             source, target = sorted((source, target))
-        db.execute(
+        return db.execute(
             "INSERT OR IGNORE INTO links VALUES(?,?,?,?,?)", (project, source, target, kind, link["origin"])
-        )
+        ).rowcount
 
     def decide(self, db, project, paper_id, status, note):
         if status not in STATUSES:

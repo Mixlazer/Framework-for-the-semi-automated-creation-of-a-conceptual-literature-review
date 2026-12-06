@@ -7,9 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from time import monotonic
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-from review import agents, providers
+from review import agents, providers, sources
 from review.server import App
 from review.store import SCHEMA
 
@@ -146,6 +149,38 @@ class Agents(unittest.TestCase):
                 self.assertEqual(runtime["settings"]["baseURL"], "http://127.0.0.1:8001/v1")
                 self.assertFalse(local["hasKey"])
 
+    def test_cli_deadline_survives_a_helper_inheriting_output(self):
+        child = "import time; time.sleep(8)"
+        parent = (
+            "import subprocess, sys, time; "
+            f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+            "time.sleep(8)"
+        )
+        started = monotonic()
+        with self.assertRaises(providers.ProviderError) as error:
+            agents.run_cli(
+                [sys.executable, "-c", parent], cwd=Path.cwd(), env=os.environ.copy(), timeout=0.5
+            )
+        self.assertEqual(error.exception.code, "timeout")
+        self.assertLess(monotonic() - started, 7)
+
+    def test_opencode_final_step_returns_even_if_cli_stays_open(self):
+        events = [
+            {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            {"type": "text", "part": {"text": "Result after the tool"}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ]
+        lines = chr(10).join(json.dumps(event) for event in events)
+        program = f"import time; print({lines!r}, flush=True); time.sleep(8)"
+        output = agents.run_cli(
+            [sys.executable, "-c", program],
+            cwd=Path.cwd(),
+            env=os.environ.copy(),
+            timeout=4,
+            finish_event=agents.opencode_finished,
+        )
+        self.assertEqual(agents.normalized_output(output, "opencode"), "Result after the tool")
+
     def test_windows_opencode_discovers_new_and_legacy_desktop_installations(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -219,6 +254,151 @@ class Agents(unittest.TestCase):
             set(),
         )
         self.assertEqual(agents.opencode_accounts('[{"id":"openai","connections":[null]}]'), set())
+
+
+class NativeResearch(unittest.TestCase):
+    def test_agent_drives_search_and_graph_is_saved_to_the_correct_project(self):
+        seed = {
+            "id": "arxiv:2501.00123",
+            "arxiv": "2501.00123",
+            "title": "Seed on agent reliability",
+            "url": "https://arxiv.org/abs/2501.00123",
+        }
+        candidate = {
+            "id": "arxiv:2501.00456",
+            "arxiv": "2501.00456",
+            "title": "Reliability across tools",
+            "url": "https://arxiv.org/abs/2501.00456",
+            "abstract": "Evidence about tool reliability.",
+        }
+        edge = {"source": seed["id"], "target": candidate["id"], "kind": "cites", "origin": "arXiv"}
+        with TemporaryDirectory() as root:
+            app = App(Path(root) / "review.sqlite")
+            new = app.new_project(
+                {
+                    "title": "Tool reliability",
+                    "language": "en",
+                    "search": {"provider": "opencode", "model": "openai/test"},
+                }
+            )
+            project = new["id"]
+            self.addCleanup(app.pool.shutdown)
+            with app.store.db() as db:
+                app.store.put_paper(db, project, seed)
+                config = app.store.project(db, project)
+
+            def catalog(queries, seeds, progress, *, catalog="auto"):
+                self.assertEqual(catalog, "auto")
+                if queries:
+                    self.assertEqual(queries, ["tool reliability benchmarks"])
+                    progress(65, [candidate], source="arXiv", checked=1, total=1)
+                    return [candidate], [], ["Crossref: HTTP 429"]
+                self.assertEqual(seeds[0]["id"], seed["id"])
+                return [candidate], [edge], []
+
+            def run_agent(route, prompt, *, literature_url, timeout, ready):
+                self.assertEqual(route["provider"], "opencode")
+                self.assertIn("Tool reliability", prompt)
+                self.assertGreater(timeout, 60)
+                ready()
+
+                def call(method, params=None):
+                    payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+                    request = Request(  # noqa: S310 - test uses only the loopback MCP endpoint
+                        literature_url,
+                        data=json.dumps(payload).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urlopen(request, timeout=5) as response:  # noqa: S310
+                        return json.load(response)["result"]
+
+                init = call("initialize", {"protocolVersion": "2025-03-26"})
+                self.assertEqual(init["protocolVersion"], "2025-03-26")
+                self.assertEqual(len(call("tools/list")["tools"]), 2)
+                params = {"name": "search_papers", "arguments": {"query": "tool reliability benchmarks"}}
+                self.assertIn(candidate["id"], call("tools/call", params)["content"][0]["text"])
+                self.assertIn(candidate["id"], call("tools/call", params)["content"][0]["text"])
+                refs = {"name": "trace_citations", "arguments": {"id": seed["id"]}}
+                self.assertIn(candidate["id"], call("tools/call", refs)["content"][0]["text"])
+                return json.dumps(
+                    {
+                        "papers": [
+                            {"id": candidate["id"], "reason": "Direct evidence"},
+                            {"id": "invented-paper", "summary": "Invalid"},
+                        ]
+                    }
+                )
+
+            stages = Mock()
+            with (
+                patch.object(providers, "run_model", side_effect=run_agent),
+                patch.object(sources, "discover", side_effect=catalog) as lookup,
+            ):
+                result = app.discover(project, config, {"seed": seed["id"]}, stages, expand=True)
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(result["added"], 1)
+            self.assertEqual(result["links"], 1)
+            self.assertIsNone(result["modelIssue"])
+            self.assertEqual(result["warnings"], ["Crossref: HTTP 429"])
+            self.assertTrue(
+                {
+                    "agentConnect",
+                    "agentPlan",
+                    "agentSearch",
+                    "agentReferences",
+                    "agentScreen",
+                    "saveResults",
+                }
+                <= {call.args[0] for call in stages.call_args_list}
+            )
+            with app.store.db() as db:
+                state = app.store.snapshot(db, project)
+                self.assertEqual([p["id"] for p in state["papers"]], [seed["id"], candidate["id"]])
+                self.assertEqual(state["papers"][1]["triage"]["en"], "Direct evidence")
+                self.assertEqual(state["links"][0]["target"], candidate["id"])
+                self.assertNotIn(candidate["id"], {p["id"] for p in app.store.papers(db, 1)})
+
+    def test_search_continues_after_cli_timeout_before_first_tool(self):
+        candidate = {"id": "p1", "title": "A verified candidate", "url": "https://example.test/paper"}
+        with TemporaryDirectory() as root:
+            app = App(Path(root) / "review.sqlite")
+            new = app.new_project(
+                {
+                    "title": "Fallback",
+                    "language": "en",
+                    "search": {"provider": "codex", "model": "fixture"},
+                }
+            )
+            with app.store.db() as db:
+                config = app.store.project(db, new["id"])
+            stages = Mock()
+            with (
+                patch.object(
+                    providers, "run_model", side_effect=providers.ProviderError("Timeout", "timeout")
+                ),
+                patch.object(sources, "discover", return_value=([candidate], [], [])) as lookup,
+            ):
+                result = app.discover(new["id"], config, {"query": "fallback"}, stages)
+            lookup.assert_called_once()
+            self.assertEqual(result["added"], 1)
+            self.assertEqual(result["modelIssue"]["code"], "timeout")
+            self.assertTrue(result["modelIssue"]["fallback"])
+            self.assertIn("catalogFallbackStage", [call.args[0] for call in stages.call_args_list])
+
+    def test_catalog_pauses_after_a_rate_limit_and_retries_a_short_retry_after(self):
+        limit = sources.CatalogLimit(0)
+        short_limit = HTTPError("https://example.test", 429, "limited", {"Retry-After": "1"}, None)
+        with patch.object(sources, "sleep") as pause:
+            retry = Mock(side_effect=[short_limit, ["paper"]])
+            self.assertEqual(limit.call(retry), ["paper"])
+            pause.assert_called_with(1)
+        long_limit = HTTPError("https://example.test", 429, "limited", {"Retry-After": "90"}, None)
+        blocked = Mock(side_effect=long_limit)
+        with self.assertRaises(sources.CatalogLimited):
+            limit.call(blocked)
+        with self.assertRaises(sources.CatalogLimited):
+            limit.call(blocked)
+        self.assertEqual(blocked.call_count, 1)
 
 
 class Workspaces(unittest.TestCase):

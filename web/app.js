@@ -60,6 +60,7 @@ let historyPinned = false;
 let stateRequest = 0;
 let topicPollCursor = 0;
 let topMarkup = "";
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const topicResize = new ResizeObserver(() => updateTopicOverflow());
 let drag = null;
 
@@ -154,6 +155,9 @@ async function loadProject() {
     if (project === 1 || error.status !== 404) throw error;
     view.project = 1;
     remember("project","1");
+    const url = new URL(location.href);
+    url.searchParams.delete("project");
+    history.replaceState(null,"",url);
     await load();
   }
   await pollJobs();
@@ -232,9 +236,13 @@ async function switchProject(project) {
   topicNavigation.set(view.project, Object.fromEntries(Object.keys(navigationDefaults()).map(key => [key,view[key]])));
   if (modal.open) modal.close();
   drag = null;
-  Object.assign(view, navigationDefaults(), topicNavigation.get(project), {project, loading:false});
+  const page = view.page, saved = topicNavigation.get(project);
+  Object.assign(view, navigationDefaults(), saved, {project, page, loading:false});
   remember("project", String(project));
-  history.replaceState(null, "", view.page === "board" ? "/" : pageHash(view.page,view.concept));
+  const url = new URL(location.href);
+  url.searchParams.set("project", String(project));
+  url.hash = pageHash(page, {library:view.selectedPaper,index:view.concept,knowledge:view.selectedTerm}[page]);
+  history.replaceState(null, "", url);
   state = null;
   jobBox.hidden = true;
   content.innerHTML = `<p class="initial">${esc(t("loading"))}</p>`;
@@ -302,9 +310,6 @@ function renderBoard() {
       }).join("") :
       `<div class="study-card empty">${icon("check",25)}<h2>${esc(t("emptyTitle"))}</h2><p>${esc(t("emptyText"))}</p>${button(t("find"),"search","find","small")}</div>`;
     bindDrag();
-  } else if (priorIds && queue.some(p => !priorIds.has(p.id))) {
-    deck.animate([{filter:"drop-shadow(0 6px 6px var(--forest))"},{filter:"none"}],
-      {duration:matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : 560,easing:"ease-out"});
   }
   boardQueues.set(arena,{ids,signature});
   const controls = button(t("addPaper"),"plus","add") +
@@ -403,36 +408,53 @@ function bindBuckets() {
     }
   }, {passive:false});
 }
-function markTarget(status) {
-  content.querySelectorAll(".bucket").forEach(b => b.classList.toggle("active", b.dataset.status === status));
-}
 function bindDrag() {
   const card = content.querySelector(".top-card");
   if (!card) return;
+  const targets = new Map([...content.querySelectorAll(".bucket")].map(b => [b.dataset.direction,b]));
+  const targetAt = (dx,dy) => {
+    const x = dx / (innerWidth < 600 ? 46 : 105), y = dy / 73;
+    if (Math.max(Math.abs(x),Math.abs(y)) <= 1) return null;
+    const direction = Math.abs(x) > Math.abs(y) ? (x < 0 ? "left" : "right") : (y < 0 ? "up" : "down");
+    return targets.get(direction);
+  };
   card.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || event.target.closest("button,a")) return;
+    if (drag || view.loading || event.button !== 0 || event.target.closest("button,a")) return;
     dismissHistory();
-    drag = {x:event.clientX, y:event.clientY, id:event.pointerId, status:null};
+    drag = {x:event.clientX, y:event.clientY, id:event.pointerId, target:null, frame:0};
     card.setPointerCapture(event.pointerId);
     card.classList.add("dragging");
   });
   card.addEventListener("pointermove", event => {
-    if (drag?.id !== event.pointerId) return;
-    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
-    const x = dx / (innerWidth < 600 ? 46 : 105), y = dy / 73;
-    const direction = Math.abs(x) > Math.abs(y) ? (x < 0 ? "left" : "right") : (y < 0 ? "up" : "down");
-    drag.status = Math.max(Math.abs(x),Math.abs(y)) > 1 ? buckets.find(b => b.direction === direction).status : null;
-    markTarget(drag.status);
-    card.style.transform = `translate(${dx}px,${dy}px) rotate(${Math.min(11,Math.max(-11,dx * .032))}deg)`;
+    const gesture = drag;
+    if (gesture?.id !== event.pointerId) return;
+    gesture.dx = event.clientX - gesture.x;
+    gesture.dy = event.clientY - gesture.y;
+    if (gesture.frame) return;
+    gesture.frame = requestAnimationFrame(() => {
+      gesture.frame = 0;
+      if (drag !== gesture) return;
+      const {dx,dy} = gesture;
+      const target = targetAt(dx,dy);
+      if (target !== gesture.target) {
+        gesture.target?.classList.remove("active");
+        target?.classList.add("active");
+        gesture.target = target;
+      }
+      card.style.transform = "translate3d(" + dx + "px," + dy + "px,0) rotate(" +
+        Math.min(11,Math.max(-11,dx * .032)) + "deg)";
+    });
   });
   for (const kind of ["pointerup","pointercancel","lostpointercapture"]) card.addEventListener(kind, event => {
     if (drag?.id !== event.pointerId) return;
-    const status = kind === "pointerup" ? drag.status : null;
+    const gesture = drag;
+    const target = kind === "pointerup" ? targetAt(event.clientX - gesture.x,event.clientY - gesture.y) : null;
     drag = null;
-    markTarget(null);
+    cancelAnimationFrame(gesture.frame);
+    gesture.target?.classList.remove("active");
     card.style.transform = "";
     card.classList.remove("dragging");
-    if (status) decide(card.dataset.card, status);
+    if (target) decide(card.dataset.card, target.dataset.status);
   });
 }
 async function decide(id, status, note) {
@@ -493,8 +515,13 @@ function renderPublicationStage() {
   activeNode(view.selectedPaper,edges);
 }
 function renderPublications() {
+  const shell = content.querySelector(".graph-shell");
+  if (shell?.dataset.project === String(view.project) && shell.lang === view.language) {
+    renderPublicationStage();
+    return;
+  }
   content.innerHTML = `${sectionHead(t("paperGraph"),t("publicationsDesc"),button(t("find"),"search","find","primary"),title())}
-  <section class="panel graph-shell"><div class="graph-stage"></div><aside class="graph-side">
+  <section class="panel graph-shell" data-project="${view.project}" lang="${view.language}"><div class="graph-stage"></div><aside class="graph-side">
     <select id="graph-filter" aria-label="${esc(t("filter"))}"><option value="all" ${view.graphFilter === "all" ? "selected" : ""}>${esc(t("graphAll"))}</option><option value="corpus" ${view.graphFilter === "corpus" ? "selected" : ""}>${esc(t("graphIncluded"))}</option></select>
     <input id="paper-query" type="search" aria-label="${esc(t("publicationSearch"))}" placeholder="${esc(t("publicationSearch"))}" value="${esc(view.paperQuery)}">
     <section id="paper-inspector" class="paper-detail" aria-live="polite"></section><div id="paper-list" class="graph-list"></div></aside></section>${jump("board","prev")}${jump("index","next")}`;
@@ -976,7 +1003,7 @@ function openSettings() {
 }
 
 function topicJobs(project) {
-  if (!topics.has(project)) topics.set(project,{active:null,seen:null,shown:0,reload:false});
+  if (!topics.has(project)) topics.set(project,{active:null,seen:null,shown:0,links:0,reload:false});
   return topics.get(project);
 }
 async function startJob(kind,data={},propagate=false,project=view.project) {
@@ -986,6 +1013,7 @@ async function startJob(kind,data={},propagate=false,project=view.project) {
     topic.active = {id:job.id,kind,state:"queued",data:{stage:"queued",progress:0}};
     topic.seen = job.id - 1;
     topic.shown = 0;
+    topic.links = 0;
     jobTopics.add(project);
     refreshTopicActivity();
     if (view.project === project) renderJob(topic.active);
@@ -997,14 +1025,40 @@ async function startJob(kind,data={},propagate=false,project=view.project) {
 }
 function modelIssueText(issue) {
   if (!issue) return "";
-  const label = connectionText[issue.code];
+  const label = connectionText[issue.code] || ({no_search_tools:"agentNoTools",no_agent_candidates:"agentEmpty"})[issue.code];
   const reason = label ? t(label) : t("modelSearchFailed");
-  return `${t(issue.stage)} · ${reason} ${t("catalogFallback")}`;
+  return [reason,t(issue.fallback === false ? "partialAgent" : "catalogFallback")].join(" ");
+}
+function jobDetail(data) {
+  return [
+    data.activity,
+    data.source && data.total && (data.source + " " + data.checked + "/" + data.total),
+    data.found > 0 && t("candidatesFound") + " " + data.found,
+    data.added > 0 && t("added") + " " + data.added,
+    !data.activity && !data.source && !data.found && !data.added && routeLabel(data.route || config().search),
+  ].filter(Boolean).join(" · ");
+}
+const panelAnimations = new WeakMap();
+function moveResearchPanel(arena, panel, position) {
+  const previous = arena.dataset.search;
+  if (previous === position) return;
+  const moving = previous && previous !== "idle" && position !== "idle" && !reducedMotion.matches;
+  const before = moving ? panel.getBoundingClientRect() : null;
+  panelAnimations.get(panel)?.cancel();
+  arena.dataset.search = position;
+  if (!before) return;
+  const after = panel.getBoundingClientRect();
+  const dx = before.x + (before.width - after.width) / 2 - after.x;
+  const dy = before.y + (before.height - after.height) / 2 - after.y;
+  panelAnimations.set(panel,panel.animate(
+    [{transform:"translate3d(" + dx + "px," + dy + "px,0)"},{transform:"translate3d(0,0,0)"}],
+    {duration:260,easing:"cubic-bezier(.22,.78,.28,1)"}
+  ));
 }
 function renderResearch(arena, job) {
   const motion = arena.querySelector(".research-motion");
   const running = Boolean(job && isDiscovery(job.kind));
-  arena.dataset.search = running ? (arena.querySelector(".top-card") ? "dock" : "center") : "idle";
+  moveResearchPanel(arena,motion,running ? (arena.querySelector(".top-card") ? "dock" : "center") : "idle");
   motion.setAttribute("aria-hidden",String(!running));
   for (const control of arena.querySelectorAll('[data-action="find"]')) control.disabled = running;
   if (!running) return;
@@ -1016,7 +1070,8 @@ function renderResearch(arena, job) {
   };
   if (motion.dataset.stage !== stage) {
     motion.dataset.stage = stage;
-    const glyphs = {queued:"clock",plan:"spark",catalogs:"search",references:"link",follow:"graph",rank:"layers",saveResults:"check"};
+    const glyphs = {queued:"clock",plan:"spark",catalogs:"search",references:"link",follow:"graph",rank:"layers",saveResults:"check",
+      agentConnect:"clock",agentPlan:"spark",agentSearch:"search",agentReferences:"link",agentScreen:"layers",catalogFallbackStage:"search"};
     motion.querySelector(".research-orbit span").innerHTML = icon(glyphs[stage] || "search",27);
     motion.querySelector(".research-head h2").animate([{opacity:0,translate:"0 6px"},{opacity:1,translate:"0 0"}],
       {duration:matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : 230});
@@ -1024,14 +1079,9 @@ function renderResearch(arena, job) {
   text(".research-head h2",t(stage));
   text(".research-percent",progress + "%");
   const track = motion.querySelector(".research-track");
-  track.style.setProperty("--progress",progress + "%");
+  track.style.setProperty("--progress",progress / 100);
   track.setAttribute("aria-valuenow",progress);
-  const detail = [
-    data.source && `${data.source} · ${data.checked}/${data.total}`,
-    data.added > 0 && t("added") + " " + data.added,
-    !data.source && !data.added && routeLabel(data.route || config().search),
-  ].filter(Boolean).join(" · ");
-  text(".research-detail",detail);
+  text(".research-detail",jobDetail(data));
   text(".research-warning",modelIssueText(data.modelIssue));
   const stages = [...new Set([...(data.stages || []),stage])].filter(step => step !== "queued").slice(-6);
   const list = motion.querySelector(".research-steps");
@@ -1053,10 +1103,18 @@ function jobMessage(job) {
     const label = connectionText[data.code] || (data.code === "model_required" ? "pickModelFirst" : "");
     return [label ? t(label) : (data.message || t("failed")),modelIssueText(data.modelIssue)].filter(Boolean).join(" · ");
   }
-  if (isDiscovery(job.kind)) return [
-    `${t("added")} ${data.added ?? 0}`,modelIssueText(data.modelIssue),
-    data.warnings?.length && t("catalogWarnings") + " · " + data.warnings.join(", "),
-  ].filter(Boolean).join(" · ");
+  if (isDiscovery(job.kind)) {
+    const limited = [], others = [];
+    for (const warning of data.warnings || []) {
+      if (warning.endsWith(": HTTP 429")) limited.push(warning.slice(0,-10));
+      else others.push(warning);
+    }
+    return [
+      t("added") + " " + (data.added ?? 0),modelIssueText(data.modelIssue),
+      limited.length && t("catalogLimited") + " · " + limited.join(", "),
+      others.length && t("catalogWarnings") + " · " + others.join(", "),
+    ].filter(Boolean).join(" · ");
+  }
   if (job.kind === "build") return `${t("addedConcepts")} ${data.concepts}${data.omitted ? " · " + t("omitted") + " " + data.omitted : ""}${data.sourceWarnings?.length ? " · " + t("partialText") + " " + data.sourceWarnings.length : ""}`;
   if (job.kind === "import") return `${t("imported")} ${data.blocks}`;
   return t("completed");
@@ -1070,7 +1128,10 @@ async function pollTopic(project) {
     const latest = jobs[0], wanted = topic.active?.id;
     const active = jobs.find(j => ["queued","running"].includes(j.state));
     if (wanted && (!latest || latest.id < wanted)) return;
-    if (active && topic.active?.id !== active.id) topic.shown = 0;
+    if (active && topic.active?.id !== active.id) {
+      topic.shown = 0;
+      topic.links = 0;
+    }
     topic.active = active;
     if (active) jobTopics.add(project);
     else jobTopics.delete(project);
@@ -1084,10 +1145,12 @@ async function pollTopic(project) {
     if (project !== view.project || !state) return;
     renderJob(active);
     const added = active?.data.added ?? 0;
-    if (added > topic.shown) topic.reload = true;
+    const links = active?.data.links ?? 0;
+    if (active && (added !== topic.shown || links !== topic.links)) topic.reload = true;
     if (topic.reload && !drag && !view.loading && await load({incoming:true})) {
       topic.reload = false;
       topic.shown = added;
+      topic.links = links;
     }
     if (project !== view.project || topic.reload || !topic.completion) return;
     const job = topic.completion;

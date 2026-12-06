@@ -127,7 +127,7 @@ def catalog(raw):
     }
 
 
-def run_model(raw, prompt, *, cwd=None, timeout=None):
+def run_model(raw, prompt, *, cwd=None, timeout=None, literature_url=None, ready=None):
     route = validate_route(raw)
     provider, model = (route[key] for key in ("provider", "model"))
     if provider == "api":
@@ -154,7 +154,9 @@ def run_model(raw, prompt, *, cwd=None, timeout=None):
             raise ProviderError("Select a model advertised by the local server", "model_required")
         key = api_headers(route).get("Authorization", "Bearer local").removeprefix("Bearer ")
         local = (route["baseUrl"], key)
-    return agents.run_agent(route, prompt, cwd=cwd, local=local, timeout=timeout)
+    return agents.run_agent(
+        route, prompt, cwd=cwd, local=local, timeout=timeout, literature_url=literature_url, ready=ready
+    )
 
 
 def generate(route, instruction, payload, language, *, cwd=None, timeout=None):
@@ -168,14 +170,17 @@ def generate(route, instruction, payload, language, *, cwd=None, timeout=None):
         + "\nInput JSON:\n"
         + dumps(payload)
     )
-    answer = run_model(route, prompt, cwd=cwd, timeout=timeout)
+    return parse_model_json(run_model(route, prompt, cwd=cwd, timeout=timeout))
+
+
+def parse_model_json(answer, *, expected=None):
     if not isinstance(answer, str):
         raise ProviderError("Expected text from model")
     decoder = json.JSONDecoder()
     for match in re.finditer(r"\{", answer):
         try:
             value, _ = decoder.raw_decode(answer[match.start() :])
-            if isinstance(value, dict):
+            if isinstance(value, dict) and (expected is None or expected in value):
                 return value
         except ValueError:
             continue

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdir, mkdtemp, readFile, rm} from "node:fs/promises";
+import {mkdir, mkdtemp, readFile, realpath, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {createRequire} from "node:module";
@@ -46,7 +46,7 @@ try {
   await page.mouse.move(first.x + first.width * .42,first.y + first.height * .45);
   await page.mouse.down();
   await page.mouse.move(first.x + first.width * .42 + 175,first.y + first.height * .45,{steps:10});
-  assert.equal(await zone.evaluate(el => el.classList.contains("active")),true);
+  await page.waitForFunction(() => document.querySelector('.bucket[data-status="include"].active'));
   await page.mouse.up();
   await page.waitForFunction(title => document.querySelector(".top-card h2")?.textContent !== title,firstTitle);
   assert.equal((await zone.locator(".bucket-count").textContent()).trim(),"6");
@@ -170,11 +170,12 @@ try {
   const arriving=await page.request.post(local+"/api/papers",{headers:{"X-Review-Request":"1"},
     data:{project:2,identifier:"https://example.test/arrival",title:"An arriving publication"}});
   assert.ok(arriving.ok());
-  activeResearch={...activeResearch,data:{stage:"catalogs",progress:45,added:1,stages:["plan","catalogs"]}};
+  activeResearch={...activeResearch,data:{stage:"agentSearch",progress:45,added:1,activity:"diffusion benchmarks",source:"arXiv",checked:1,total:2,stages:["plan","agentSearch"]}};
   await page.locator('[data-search="dock"] .top-card').getByText("An arriving publication",{exact:true}).waitFor();
+  await page.locator(".research-motion .research-detail").getByText(/diffusion benchmarks.*arXiv/).waitFor();
   await page.locator("#content").focus();
   await page.keyboard.press("ArrowUp");
-  await page.locator('[data-search="center"] .research-motion h2').getByText("Searching scholarly catalogs",{exact:true}).waitFor();
+  await page.locator('[data-search="center"] .research-motion h2').getByText("Agent searches papers",{exact:true}).waitFor();
   await page.waitForFunction(() => localStorage.getItem("review-project")==="2");
   assert.equal(submitted.kind,"research");
   assert.equal(submitted.project,2);
@@ -183,7 +184,7 @@ try {
   assert.equal(added.project.settings.verify.model,"fixture/model-v1");
   assert.equal(added.project.question,"How are diffusion models evaluated?");
   const workspace = join(parentFolder,"Open diffusion models");
-  assert.equal(added.project.workspace,workspace);
+  assert.equal(await realpath(added.project.workspace),await realpath(workspace));
   assert.match(await readFile(join(workspace,"index.md"),"utf8"),/Open diffusion models/);
   assert.equal(JSON.parse(await readFile(join(workspace,"project.json"),"utf8")).search.model,"fixture/model-v1");
   for (let index=0; index<9; index++) {
@@ -200,8 +201,18 @@ try {
   assert.equal(await page.getByRole("tab",{name:"Open diffusion models"}).getAttribute("data-busy"),"true");
   await page.getByRole("tab",{name:"Open diffusion models"}).click();
   await page.locator('[data-search="center"] .research-motion h2').waitFor();
-  activeResearch={...activeResearch,state:"done",data:{added:1,progress:100,warnings:[]}};
-  await page.getByText("Added 1",{exact:true}).waitFor();
+  activeResearch={...activeResearch,state:"done",data:{added:1,progress:100,warnings:["Crossref: HTTP 429"]}};
+  await page.locator("#toast").getByText("Added 1 · Catalogs temporarily rate-limited · Crossref",{exact:true}).waitFor();
+  await page.locator(".top-tabs").getByRole("link",{name:"Publications",exact:true}).click();
+  await page.locator('.graph-node[aria-label="An arriving publication"]').waitFor();
+  await page.getByRole("tab",{name:"Independent research topic 8"}).click();
+  await page.locator(".graph-empty").waitFor();
+  assert.equal(await page.locator(".graph-node").count(),0);
+  assert.equal(new URL(page.url()).searchParams.get("project"),"11");
+  await page.getByRole("tab",{name:"Open diffusion models"}).click();
+  await page.locator('.graph-node[aria-label="An arriving publication"]').waitFor();
+  await page.reload();
+  await page.locator('.graph-node[aria-label="An arriving publication"]').waitFor();
   assert.deepEqual(errors,[]);
 
   const mobile = await browser.newContext({viewport:{width:320,height:740},isMobile:true,hasTouch:true,deviceScaleFactor:2});

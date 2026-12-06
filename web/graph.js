@@ -18,17 +18,19 @@ function layout(nodes, edges) {
   const points = [...coords.values()];
   if (size === 1) return new Map([[nodes[0].id, {x:centerX,y:centerY}]]);
   for (let iteration = 0; iteration < 108; iteration++) {
+    for (const p of points) {
+      p.dx = (centerX - p.x) * .006;
+      p.dy = (centerY - p.y) * .009;
+    }
+    const repulsion = size > 38 ? 9700 : 12500;
     for (let i = 0; i < size; i++) {
       const a = points[i];
-      a.dx = (centerX - a.x) * .006;
-      a.dy = (centerY - a.y) * .009;
-      for (let j = 0; j < size; j++) {
-        if (j === i) continue;
+      for (let j = i + 1; j < size; j++) {
         const b = points[j], dx = a.x - b.x, dy = a.y - b.y;
-        const dist = Math.max(12, Math.hypot(dx, dy));
-        const strength = (size > 38 ? 9700 : 12500) / (dist * dist);
-        a.dx += dx / dist * strength;
-        a.dy += dy / dist * strength;
+        const distSquared = Math.max(144, dx * dx + dy * dy);
+        const strength = repulsion / (distSquared * Math.sqrt(distSquared));
+        a.dx += dx * strength; a.dy += dy * strength;
+        b.dx -= dx * strength; b.dy -= dy * strength;
       }
     }
     for (const link of edges) {

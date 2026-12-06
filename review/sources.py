@@ -1,14 +1,19 @@
 """Scholarly metadata and source-text acquisition."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
+from time import monotonic, sleep, time
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener
 from xml.etree import ElementTree
@@ -25,6 +30,55 @@ CROSSREF = "https://api.crossref.org/works"
 ATOM = "https://export.arxiv.org/api/query"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 MAX_SOURCE_BYTES = 16_000_000
+
+
+class CatalogLimited(OSError):
+    code = 429
+
+
+class CatalogLimit:
+    def __init__(self, interval):
+        self.interval = interval
+        self.lock = Lock()
+        self.next_request = 0.0
+        self.blocked_until = 0.0
+
+    def call(self, fetch):
+        with self.lock:
+            if monotonic() < self.blocked_until:
+                raise CatalogLimited("Catalog retry window is still active")
+            sleep(max(0, self.next_request - monotonic()))
+            for attempt in range(2):
+                self.next_request = monotonic() + self.interval
+                try:
+                    return fetch()
+                except HTTPError as exc:
+                    if exc.code != 429:
+                        raise
+                    delay = retry_after(exc.headers.get("Retry-After") if exc.headers else None)
+                    if attempt or not 0 <= delay <= 2:
+                        self.blocked_until = monotonic() + max(20, delay)
+                        raise CatalogLimited("Catalog temporarily rate-limited") from exc
+                    sleep(max(delay, self.interval))
+
+
+def retry_after(value):
+    if not value:
+        return -1
+    try:
+        if value.strip().isdigit():
+            return int(value)
+        return max(0, parsedate_to_datetime(value).timestamp() - time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        return -1
+
+
+CATALOG_LIMITS = {
+    "arXiv": CatalogLimit(3),
+    "Crossref": CatalogLimit(0.25),
+    "Semantic Scholar": CatalogLimit(1.1),
+    "OpenAlex": CatalogLimit(0.25),
+}
 
 
 def metadata_text(text):
@@ -103,20 +157,24 @@ def crossref_paper(data):
 
 def s2_request(path, params, timeout=9):
     key = os.getenv("REVIEW_S2_API_KEY")
-    return request_json(
-        S2 + path + "?" + urlencode(params), headers={"x-api-key": key} if key else {}, timeout=timeout
+    return CATALOG_LIMITS["Semantic Scholar"].call(
+        lambda: request_json(
+            S2 + path + "?" + urlencode(params), headers={"x-api-key": key} if key else {}, timeout=timeout
+        )
     )
 
 
 def alex_request(path="", **params):
     params["api_key"] = os.environ["REVIEW_OPENALEX_API_KEY"]
-    return request_json(OPENALEX + path + "?" + urlencode(params), timeout=10)
+    return CATALOG_LIMITS["OpenAlex"].call(
+        lambda: request_json(OPENALEX + path + "?" + urlencode(params), timeout=10)
+    )
 
 
 def arxiv_query(params):
     url = ATOM + "?" + urlencode({"max_results": 16, **params})
     req = Request(url, headers={"Accept": "application/atom+xml", "User-Agent": "ConceptualReview/0.1"})  # noqa: S310 - fixed arXiv HTTPS origin
-    raw = read_http_bytes(req, 9, 2_000_000)
+    raw = CATALOG_LIMITS["arXiv"].call(lambda: read_http_bytes(req, 9, 2_000_000))
     # XML character references in arXiv records need no DOCTYPE or custom entities.
     if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper() or b"\0" in raw:
         raise ValueError("Unexpected XML declarations in arXiv response")
@@ -165,18 +223,20 @@ def search_s2(query):
     return [s2_paper(p) for p in response.get("data", []) if p.get("title") and p.get("paperId")]
 
 
+def crossref_request(path="", **params):
+    if mailto := os.getenv("REVIEW_CROSSREF_MAILTO"):
+        params["mailto"] = mailto
+    query = "?" + urlencode(params) if params else ""
+    return CATALOG_LIMITS["Crossref"].call(lambda: request_json(CROSSREF + path + query, timeout=9))
+
+
 def search_crossref(query):
-    response = request_json(
-        CROSSREF
-        + "?"
-        + urlencode(
-            {
-                "query.bibliographic": query,
-                "rows": 12,
-                "filter": "type:journal-article,type:proceedings-article,type:posted-content",
-            }
-        ),
-        timeout=10,
+    response = crossref_request(
+        **{
+            "query.bibliographic": query,
+            "rows": 12,
+            "filter": "type:journal-article,type:proceedings-article,type:posted-content",
+        }
     )
     return [
         crossref_paper(p) for p in response["message"].get("items", []) if p.get("title") and p.get("DOI")
@@ -264,12 +324,12 @@ def alex_neighbors(paper):
 def crossref_neighbors(paper):
     if not paper.get("doi"):
         return [], []
-    data = request_json(CROSSREF + "/" + quote(paper["doi"], safe="/"), timeout=9)["message"]
+    data = crossref_request("/" + quote(paper["doi"], safe="/"))["message"]
     references = [r["DOI"] for r in data.get("reference", []) if r.get("DOI")][:8]
 
     def fetch(doi):
         try:
-            return crossref_paper(request_json(CROSSREF + "/" + quote(doi, safe="/"), timeout=7)["message"])
+            return crossref_paper(crossref_request("/" + quote(doi, safe="/"))["message"])
         except (OSError, ValueError, KeyError, TypeError):
             return None
 
@@ -317,15 +377,86 @@ def arxiv_neighbors(paper):
     ]
 
 
-def discover(queries, seeds, progress):
-    work = []
-    for query in queries[:4]:
-        work.append(("arXiv", lambda query=query: (search_arxiv(query), [])))
-        work.append(("Crossref", lambda query=query: (search_crossref(query), [])))
-        if os.getenv("REVIEW_OPENALEX_API_KEY"):
-            work.append(("OpenAlex", lambda query=query: (search_alex(query), [])))
-        else:
-            work.append(("Semantic Scholar", lambda query=query: (search_s2(query), [])))
+def openresearch_cli():
+    override = os.getenv("REVISION_ORX_CLI")
+    found = shutil.which("orx")
+    if override or found:
+        exe = Path(override or found)
+        if exe.is_absolute() and exe.is_file() and (os.name != "nt" or exe.suffix.lower() == ".exe"):
+            return exe
+        return None
+    if os.name == "nt":
+        program = Path.home() / "AppData" / "Local" / "Programs" / "OpenResearch" / "orx.exe"
+        if program.is_file():
+            return program
+    return None
+
+
+def search_alphaxiv(query):
+    cli = openresearch_cli()
+    if not cli:
+        return []
+    run = subprocess.run(  # noqa: S603 - fixed CLI and flags, query is a positional argument after --
+        [str(cli), "discover", "--no-telemetry", "keyword", "--limit", "12", "--", query],
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=22,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        check=True,
+    )
+    records = json.loads(run.stdout)
+    if not isinstance(records, list):
+        raise ValueError("Unexpected OpenResearch discovery response")
+    papers = []
+    for record in records[:12]:
+        if not isinstance(record, dict) or record.get("source") != "alphaxiv":
+            continue
+        ident = str(record.get("id") or "")
+        title = metadata_text(str(record.get("title") or ""))
+        if not ARXIV.fullmatch(ident) or not title:
+            continue
+        year = str(record.get("publicationDate") or "")[:4]
+        papers.append(
+            {
+                "id": "arxiv:" + re.sub(r"v\d+$", "", ident),
+                "arxiv": ident,
+                "title": title,
+                "abstract": metadata_text(str(record.get("abstract") or "")),
+                "year": int(year) if year.isdigit() else None,
+                "url": "https://arxiv.org/abs/" + ident,
+                "origin": "alphaXiv",
+            }
+        )
+    return papers
+
+
+def search_catalogs():
+    catalogs = {"arXiv": search_arxiv, "Crossref": search_crossref, "Semantic Scholar": search_s2}
+    if os.getenv("REVIEW_OPENALEX_API_KEY"):
+        catalogs["OpenAlex"] = search_alex
+    if openresearch_cli():
+        catalogs["alphaXiv"] = search_alphaxiv
+    return catalogs
+
+
+def discover(queries, seeds, progress, *, catalog="auto"):
+    catalogs = search_catalogs()
+    chosen = (
+        [catalog]
+        if catalog != "auto"
+        else [
+            "arXiv",
+            "Crossref",
+            "OpenAlex" if os.getenv("REVIEW_OPENALEX_API_KEY") else "Semantic Scholar",
+        ]
+    )
+    if catalog == "auto" and "alphaXiv" in catalogs:
+        chosen.insert(0, "alphaXiv")
+    work = [
+        (name, lambda fetch=catalogs[name], query=query: (fetch(query), []))
+        for query in queries[:4]
+        for name in chosen
+    ]
     for seed in seeds[:3]:
         if seed.get("arxiv"):
             work.append(("arXiv bibliography", lambda seed=seed: arxiv_neighbors(seed)))
@@ -342,7 +473,7 @@ def discover(queries, seeds, progress):
         name, fetch = task
         try:
             return name, fetch(), None
-        except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
             code = getattr(exc, "code", None)
             return name, ([], []), f"{name}: HTTP {code}" if code else f"{name}: unavailable"
 

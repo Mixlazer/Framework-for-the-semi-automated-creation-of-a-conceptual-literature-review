@@ -145,7 +145,7 @@ h1, h2, h3, p { margin: 0; }
 .study-card.behind { inset-inline: 1px; transform: translate(1px, 6px); background: var(--sheet); border-color: var(--sheet-edge); border-bottom-width: 2px; pointer-events: none; }
 .study-card.backmost { inset-inline: 1px; transform: translate(2px, 12px) rotate(-.65deg); background: var(--sheet-alt); border-color: var(--sheet-edge); border-bottom-width: 2px; pointer-events: none; }
 .study-card.top-card { touch-action: none; cursor: grab; user-select: none; }
-.study-card.top-card.dragging { cursor: grabbing; }
+.study-card.top-card.dragging { cursor: grabbing; will-change: transform; }
 .study-card.empty { display: grid; place-content: center; justify-items: center; gap: 11px; text-align: center; padding: 16px; }
 .study-card.empty h2 { font: 400 28px/1.04 var(--serif); }
 .study-card.empty p { max-width: 260px; color: var(--muted); }
@@ -448,12 +448,11 @@ button, a { touch-action: manipulation; }
   overflow: hidden; display: grid; justify-items: center; align-content: center; gap: 13px;
   padding: 18px 22px; pointer-events: none; border: 1px solid color-mix(in srgb,var(--forest) 38%,var(--line));
   border-radius: 17px; color: var(--ink); background: radial-gradient(ellipse at 50% 13%, color-mix(in srgb,var(--forest) 12%,transparent), transparent 67%), var(--card);
-  box-shadow: var(--shadow); visibility: hidden; opacity: 0; scale: .96;
-  transition: top .48s var(--research-ease), left .48s var(--research-ease), translate .48s var(--research-ease),
-    width .48s var(--research-ease), height .48s var(--research-ease), scale .35s var(--research-ease),
-    opacity .24s ease, visibility .24s, padding .35s var(--research-ease), border-radius .35s var(--research-ease);
+  box-shadow: var(--shadow); visibility: hidden; opacity: 0;
+  contain: layout;
+  transition: opacity .16s ease, visibility .16s;
 }
-.arena:is([data-search=center],[data-search=dock]) .research-motion { visibility: visible; opacity: 1; scale: 1; }
+.arena:is([data-search=center],[data-search=dock]) .research-motion { visibility: visible; opacity: 1; }
 .arena[data-search=center] .deck .empty { opacity: 0; pointer-events: none; }
 .arena[data-search=dock] .research-motion {
   top: calc(100% - 48px); left: calc(100% - 18px); translate: -100% -100%;
@@ -461,7 +460,7 @@ button, a { touch-action: manipulation; }
   grid-template-columns: 35px minmax(0,1fr); align-content: center; align-items: center;
 }
 .research-body { width: 100%; min-width: 0; }
-.research-orbit { width: 71px; height: 71px; position: relative; display: grid; place-items: center; color: var(--forest); transition: width .4s, height .4s; }
+.research-orbit { width: 71px; height: 71px; position: relative; display: grid; place-items: center; color: var(--forest); }
 .research-orbit i { position: absolute; inset: 3px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--forest) 32%,transparent); animation: research-orbit 4.5s linear infinite; }
 .research-orbit i:nth-child(2) { inset: 10px; animation-duration: 3.2s; animation-direction: reverse; }
 .research-orbit i:nth-child(3) { inset: 17px; border-style: dotted; animation-duration: 7s; }
@@ -471,7 +470,7 @@ button, a { touch-action: manipulation; }
 .research-head h2 { font: 460 clamp(18px,2.4vw,25px)/1.08 var(--serif); margin: 0; }
 .research-percent { color: var(--forest); font: 700 .76rem/1 var(--mono); white-space: nowrap; }
 .research-track { margin-top: 9px; height: 4px; border-radius: 8px; overflow: hidden; background: var(--hover); }
-.research-track span { display: block; width: var(--progress,0%); height: 100%; border-radius: 8px; background: linear-gradient(90deg,var(--forest),var(--positive)); transition: width .45s var(--research-ease); }
+.research-track span { display: block; width: 100%; height: 100%; transform: scaleX(var(--progress,0)); transform-origin: left center; border-radius: 8px; background: linear-gradient(90deg,var(--forest),var(--positive)); transition: transform .24s var(--research-ease); }
 .research-detail, .research-warning { font-size: .72rem; color: var(--muted); margin: 6px 0 0; overflow: hidden; text-overflow: ellipsis; }
 .research-warning { color: var(--later); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .research-warning:empty, .research-steps:empty, .research-detail:empty { display: none; }
@@ -486,7 +485,7 @@ button, a { touch-action: manipulation; }
 .arena[data-search=dock] .research-track { margin-top: 4px; height: 3px; }
 .arena[data-search=dock] .research-detail { white-space: nowrap; margin-top: 4px; }
 .arena[data-search=dock] :is(.research-steps,.research-warning) { display: none; }
-.study-card.arriving { animation: research-card-in .48s var(--research-ease,cubic-bezier(.26,.75,.33,1)) both; }
+.study-card.arriving { animation: research-card-in .28s var(--research-ease,cubic-bezier(.26,.75,.33,1)) both; }
 .study-card.arriving.backmost { animation-delay: .06s; }
 @keyframes research-orbit { to { rotate: 1turn; } }
 @keyframes research-breathe { from { opacity: .48; } to { opacity: 1; } }

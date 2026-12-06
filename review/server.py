@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import agents, embeddings, knowledge, providers, sources, workspaces
+from . import agents, embeddings, knowledge, literature, providers, sources, workspaces
 from .store import LANGUAGES, Store, dumps, source_blocks
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -82,7 +82,7 @@ def paper_input(body):
         from urllib.parse import quote
 
         try:
-            result = providers.request_json(sources.CROSSREF + "/" + quote(doi, safe="/"), timeout=7)
+            result = sources.crossref_request("/" + quote(doi, safe="/"))
             return sources.crossref_paper(result["message"])
         except (OSError, ValueError, KeyError, TypeError):
             if title:
@@ -168,6 +168,7 @@ class App:
         project = int(query.get("project", ["1"])[0])
         with self.store.db() as db:
             if route == "/api/state":
+                db.execute("BEGIN")
                 active = db.execute("SELECT DISTINCT project FROM jobs WHERE state IN ('queued','running')")
                 return {
                     **self.store.snapshot(db, project),
@@ -325,7 +326,7 @@ class App:
         def progress(stage, percent, **details):
             if stage != snapshot.get("stage"):
                 snapshot["stages"].append(stage)
-                for key in ("source", "checked", "total"):
+                for key in ("source", "checked", "total", "activity", "found"):
                     snapshot.pop(key, None)
             snapshot.update(stage=stage, progress=max(percent, snapshot.get("progress", 0)), **details)
             self.update_job(job, "running", snapshot)
@@ -457,29 +458,8 @@ class App:
         queries = [query] if query else []
         model_issue = None
 
-        def model_failed(stage, percent, error):
-            nonlocal model_issue
-            model_issue = {"stage": stage, "code": error.code, "provider": route["provider"]}
-            progress(stage, percent, modelIssue=model_issue)
+        native_search = route.get("provider") in agents.RESEARCH_PROVIDERS
 
-        if route.get("provider", "builtin") != "builtin":
-            progress("plan", 5, route=route_view)
-            try:
-                planned = providers.generate(
-                    route,
-                    knowledge.PROMPTS["plan"],
-                    {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
-                    config["language"],
-                    cwd=config.get("workspace"),
-                    timeout=35,
-                ).get("queries", [])
-                if isinstance(planned, list):
-                    queries.extend(knowledge.string(item, 180) for item in planned[:3])
-            except providers.ProviderError as exc:
-                model_failed("plan", 5, exc)
-        queries = list(dict.fromkeys(q for q in queries if q)) or [
-            seeds[0]["title"] if seeds else question[:260]
-        ]
         candidates, aliases = {}, {p["id"]: p["id"] for p in existing}
         edges, warnings, added = [], set(), set()
 
@@ -491,30 +471,32 @@ class App:
             return ranked
 
         def publish(papers, cap, *, include_links=False):
+            registered, new_ids = 0, set()
+            remapped = aliases.copy()
             with self.store.db() as db:
                 db.execute("BEGIN IMMEDIATE")
-                known = {p["id"] for p in self.store.papers(db, project)}
+                known = {
+                    row["id"] for row in db.execute("SELECT id FROM papers WHERE project=?", (project,))
+                }
                 for paper in papers:
                     ident = paper["id"]
-                    if len(added) >= cap and ident not in aliases and ident not in known:
+                    if len(added) + len(new_ids) >= cap and ident not in remapped and ident not in known:
                         continue
                     target = self.store.put_paper(db, project, paper)
-                    aliases[ident] = target
+                    remapped[ident] = target
                     if target not in known:
                         known.add(target)
-                        added.add(target)
-                if not include_links:
-                    return 0
-                registered = 0
-                for edge in edges:
-                    if edge["source"] in aliases and edge["target"] in aliases:
-                        self.store.put_link(
-                            db,
-                            project,
-                            {**edge, "source": aliases[edge["source"]], "target": aliases[edge["target"]]},
-                        )
-                        registered += 1
-                return registered
+                        new_ids.add(target)
+                if include_links:
+                    for edge in edges:
+                        source, target = remapped.get(edge["source"]), remapped.get(edge["target"])
+                        if source and target:
+                            registered += self.store.put_link(
+                                db, project, {**edge, "source": source, "target": target}
+                            )
+            aliases.update(remapped)
+            added.update(new_ids)
+            return registered
 
         def collect(stage, first, last, searches, anchors, cap):
             progress(stage, first, added=len(added), route=route_view)
@@ -533,6 +515,78 @@ class App:
             edges.extend(links)
             warnings.update(issues)
 
+        def model_failed(stage, percent, error, *, fallback=True):
+            nonlocal model_issue
+            model_issue = {
+                "stage": stage,
+                "code": error.code,
+                "provider": route["provider"],
+                "fallback": fallback,
+            }
+            progress(stage, percent, modelIssue=model_issue)
+
+        if native_search:
+            topic = {
+                "language": {"ru": "Russian", "en": "English"}[config["language"]],
+                "question": question,
+                "query": query,
+                "seed": seed_id,
+                "anchors": [{"id": p["id"], "title": p["title"]} for p in seeds],
+                "traceReferences": bool(expand or seed_id),
+            }
+
+            phase = "agentConnect"
+
+            def agent_progress(stage, percent, **details):
+                nonlocal phase
+                phase = stage
+                progress(stage, percent, added=len(added), route=route_view, **details)
+
+            def publish_batch(batch):
+                if len(added) < 8:
+                    publish(ordered(batch)[:2], 8)
+
+            found, links, issues, screening, error = literature.run(
+                route, topic, seeds, agent_progress, publish_batch
+            )
+            candidates.update(found)
+            edges.extend(links)
+            warnings.update(issues)
+            if error:
+                model_failed(phase, 86 if candidates else 10, error, fallback=not candidates)
+            if candidates:
+                progress("agentScreen", 90, added=len(added), found=len(candidates))
+                ranked = knowledge.screened_papers(
+                    screening, ordered(candidates.values()), config["language"]
+                )
+                progress("saveResults", 96, added=len(added))
+                registered = publish(ranked, 30, include_links=True)
+                return {
+                    "added": len(added),
+                    "links": registered,
+                    "warnings": sorted(warnings),
+                    "modelIssue": model_issue,
+                }
+            progress("catalogFallbackStage", 10, added=len(added), route=route_view)
+
+        if not native_search and route.get("provider", "builtin") != "builtin":
+            progress("plan", 5, route=route_view)
+            try:
+                planned = providers.generate(
+                    route,
+                    knowledge.PROMPTS["plan"],
+                    {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
+                    config["language"],
+                    cwd=config.get("workspace"),
+                    timeout=120,
+                ).get("queries", [])
+                if isinstance(planned, list):
+                    queries.extend(knowledge.string(item, 180) for item in planned[:3])
+            except providers.ProviderError as exc:
+                model_failed("plan", 5, exc)
+        queries = list(dict.fromkeys(q for q in queries if q)) or [
+            seeds[0]["title"] if seeds else question[:260]
+        ]
         if seed_id:
             collect("references", 12, 27, [], seeds, 6)
             publish(ordered(candidates.values()), 6)
@@ -553,7 +607,12 @@ class App:
                 progress("follow", 81, added=len(added))
         progress("rank", 84, added=len(added))
         ranked = ordered(candidates.values())
-        if ranked and not model_issue and route.get("provider", "builtin") != "builtin":
+        if (
+            ranked
+            and not native_search
+            and not model_issue
+            and route.get("provider", "builtin") != "builtin"
+        ):
             try:
                 model_ranked = knowledge.rank_discovery(ranked, config, route, query or question)
                 ranked_ids = {paper["id"] for paper in model_ranked}

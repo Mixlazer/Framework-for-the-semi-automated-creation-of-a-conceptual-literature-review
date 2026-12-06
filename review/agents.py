@@ -4,6 +4,7 @@ import json
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -11,7 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Queue
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Lock, Thread
 from time import monotonic
 
@@ -26,6 +27,9 @@ COMMANDS = {
     "antigravity": ("agy",),
 }
 LOCAL_RUNTIMES = {"lmstudio", "omlx"}
+RESEARCH_PROVIDERS = {"codex", "claude", "antigravity", "opencode", *LOCAL_RUNTIMES}
+LITERATURE_SERVER = "revision_literature"
+LITERATURE_TOOLS = ("search_papers", "trace_citations")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+,=\[\]\-]{0,180}(?:#[A-Za-z0-9_-]{1,28})?")
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 VERSION = re.compile(r"\bv?(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]+)?)\b", re.I)
@@ -322,32 +326,101 @@ def classify(message, fallback="Agent returned an error"):
     return ProviderError(fallback)
 
 
-def run_cli(
-    argv: Sequence[str], *, cwd, env, input_text=None, timeout=180, allowed=(0,), include_stderr=False
-):
-    options = {
-        "cwd": cwd,
-        "env": env,
-        "capture_output": True,
-        "timeout": timeout,
-        "creationflags": subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    }
-    if input_text is None:
-        options["stdin"] = subprocess.DEVNULL
+def stop_process_tree(process):
+    if os.name == "nt":
+        taskkill = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32" / "taskkill.exe"
+        with suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(  # noqa: S603 - Windows utility and the PID of the process we launched
+                [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                check=False,
+            )
     else:
-        options["input"] = input_text.encode("utf-8")
-    try:
-        result = subprocess.run(argv, **options)  # noqa: S603 - fixed CLI and flags, prompt via stdin
-    except subprocess.TimeoutExpired as exc:
-        raise ProviderError("The local agent timed out", "timeout") from exc
-    except OSError as exc:
-        raise ProviderError("The local agent could not start", "not_installed") from exc
-    stdout = result.stdout.decode("utf-8-sig", errors="replace")
-    stderr = result.stderr.decode("utf-8-sig", errors="replace")
-    if result.returncode not in allowed:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+    with suppress(ProcessLookupError):
+        process.kill()
+
+
+def wait_for_cli(process, output, timeout, finish_event):
+    if finish_event is None:
+        return process.wait(timeout=timeout)
+    deadline = monotonic() + timeout
+    pending = b""
+    with output.open("rb") as reader:
+        while (remaining := deadline - monotonic()) > 0:
+            try:
+                return process.wait(timeout=min(0.25, remaining))
+            except subprocess.TimeoutExpired:
+                lines = (pending + reader.read(1_000_000)).split(b"\n")
+                pending = lines.pop()
+                if any(finish_event(json_object(line)) for line in lines):
+                    # Some standalone OpenCode releases keep a private helper alive after the final step.
+                    try:
+                        return process.wait(timeout=min(1, max(0, deadline - monotonic())))
+                    except subprocess.TimeoutExpired:
+                        stop_process_tree(process)
+                        return 0
+    raise subprocess.TimeoutExpired(process.args, timeout)
+
+
+def opencode_finished(event):
+    part = event.get("part")
+    return event.get("type") == "step_finish" and isinstance(part, dict) and part.get("reason") == "stop"
+
+
+def run_cli(
+    argv: Sequence[str],
+    *,
+    cwd,
+    env,
+    input_text=None,
+    timeout=180,
+    allowed=(0,),
+    include_stderr=False,
+    finish_event=None,
+):
+    # Output files keep a Windows helper that inherits its parent's pipes from defeating the timeout.
+    with TemporaryDirectory(prefix="revision-cli-io-", ignore_cleanup_errors=True) as scratch:
+        output = Path(scratch) / "stdout"
+        with (
+            TemporaryFile() as input_file,
+            output.open("w+b") as output_file,
+            TemporaryFile() as error_file,
+        ):
+            if input_text is not None:
+                input_file.write(input_text.encode("utf-8"))
+                input_file.seek(0)
+            try:
+                with subprocess.Popen(  # noqa: S603 - fixed CLI and flags, prompt via stdin
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    stdin=input_file if input_text is not None else subprocess.DEVNULL,
+                    stdout=output_file,
+                    stderr=error_file,
+                    start_new_session=os.name != "nt",
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                ) as process:
+                    try:
+                        code = wait_for_cli(process, output, timeout, finish_event)
+                    except subprocess.TimeoutExpired as exc:
+                        stop_process_tree(process)
+                        raise ProviderError("The local agent timed out", "timeout") from exc
+            except OSError as exc:
+                raise ProviderError("The local agent could not start", "not_installed") from exc
+            output_file.seek(0)
+            error_file.seek(0)
+            stdout = output_file.read(8_000_000).decode("utf-8-sig", errors="replace")
+            stderr = error_file.read(1_000_000).decode("utf-8-sig", errors="replace")
+    if code not in allowed:
         errors = [event for event in json_events(stdout) if event.get("type") in ("error", "turn.failed")]
         failure = dumps(errors[-1]) if errors else stderr or stdout
-        raise classify(failure, f"Agent exited with code {result.returncode}")
+        raise classify(failure, f"Agent exited with code {code}")
     return stdout + stderr if include_stderr else stdout
 
 
@@ -418,7 +491,7 @@ def codex_status(agent, cwd, env, *, details):
     )
     with (
         CODEX_LOCK,
-        TemporaryDirectory(prefix="revision-codex-") as sqlite_home,
+        TemporaryDirectory(prefix="revision-codex-", ignore_cleanup_errors=True) as sqlite_home,
         subprocess.Popen(  # noqa: S603 - fixed Codex app-server command
             agent.argv(
                 "app-server",
@@ -721,7 +794,7 @@ class CliSession:
             "catalog" if choices else "unavailable",
         )
 
-    def submit(self, provider, model, prompt, *, local=None):
+    def submit(self, provider, model, prompt, *, local=None, literature_url=None, ready=None):
         if provider in LOCAL_RUNTIMES:
             self.check_version()
         else:
@@ -735,9 +808,27 @@ class CliSession:
                 raise ProviderError(
                     "Choose an OpenCode model from a verified OAuth connection", "other_account"
                 )
+        if ready and provider != "codex":
+            ready()
         model_args = ("--model", model) if model else ()
         if provider == "codex":
-            with CODEX_LOCK, TemporaryDirectory(prefix="revision-codex-") as sqlite_home:
+            mcp_args = []
+            if literature_url:
+                prefix = f"mcp_servers.{LITERATURE_SERVER}"
+                mcp_args = [
+                    "-c",
+                    f"{prefix}.url={dumps(literature_url)}",
+                    "-c",
+                    f"{prefix}.startup_timeout_sec=10",
+                    "-c",
+                    f"{prefix}.tool_timeout_sec=75",
+                ]
+            with (
+                CODEX_LOCK,
+                TemporaryDirectory(prefix="revision-codex-", ignore_cleanup_errors=True) as sqlite_home,
+            ):
+                if ready:
+                    ready()
                 return self.call(
                     "exec",
                     "--ephemeral",
@@ -751,12 +842,22 @@ class CliSession:
                     "-c",
                     "sqlite_home=" + json.dumps(sqlite_home),
                     "--json",
+                    *mcp_args,
                     *model_args,
                     "-",
                     input_text=prompt,
                 )
         if provider == "claude":
-            return self.call(*CLAUDE_ARGS, "--output-format", "json", *model_args, input_text=prompt)
+            args = list(CLAUDE_ARGS)
+            if literature_url:
+                args[args.index("--mcp-config") + 1] = dumps(
+                    {"mcpServers": {LITERATURE_SERVER: {"type": "http", "url": literature_url}}}
+                )
+                args += [
+                    "--allowedTools",
+                    *(f"mcp__{LITERATURE_SERVER}__{name}" for name in LITERATURE_TOOLS),
+                ]
+            return self.call(*args, "--output-format", "json", *model_args, input_text=prompt)
         if provider == "cursor":
             return self.call(
                 "--print",
@@ -769,6 +870,23 @@ class CliSession:
                 input_text=prompt,
             )
         if provider == "antigravity":
+            if literature_url:
+                settings = Path(self.cwd) / ".agents"
+                settings.mkdir()
+                (settings / "mcp_config.json").write_text(
+                    dumps(
+                        {
+                            "mcpServers": {
+                                LITERATURE_SERVER: {
+                                    "serverUrl": literature_url,
+                                    "timeoutSeconds": 75,
+                                    "tools": {name: {"eager": True} for name in LITERATURE_TOOLS},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
             message = {"event": "user", "message": {"content": prompt}}
             return self.call(
                 "--mode",
@@ -782,9 +900,9 @@ class CliSession:
                 *model_args,
                 input_text=dumps(message) + "\n",
             )
-        return self.run_opencode(model, prompt, local)
+        return self.run_opencode(model, prompt, local, literature_url)
 
-    def run_opencode(self, model, prompt, local):
+    def run_opencode(self, model, prompt, local, literature_url):
         if "/" not in model and local is None:
             raise ProviderError("Choose the exact OpenCode provider/model ID", "model_required")
         config = {"model": model}
@@ -796,12 +914,32 @@ class CliSession:
             )
         else:
             config.update(permission={"*": "deny"}, share="disabled", small_model=model)
+        if literature_url:
+            server = {"type": "remote", "url": literature_url, "timeout": 75_000}
+            if self.major >= 2:
+                config["mcp"] = {
+                    "servers": {LITERATURE_SERVER: {**server, "codemode": False, "protocol": "legacy"}}
+                }
+                for tool in LITERATURE_TOOLS:
+                    action = f"{LITERATURE_SERVER}_{tool}"
+                    config["permissions"].append({"action": action, "resource": "*", "effect": "allow"})
+                    config["policies"].append(
+                        {"action": "tool.use", "resource": f"{action}:*", "effect": "allow"}
+                    )
+            else:
+                config["mcp"] = {LITERATURE_SERVER: server}
+                config["permission"][f"{LITERATURE_SERVER}_*"] = "allow"
         if local is not None:
+            self.env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
             model_id = model
             model = f"revision-local/{model_id}"
             base, key = local
             entry = {"name": "Revision local inference", "models": {model_id: {"name": model_id}}}
             settings = {"baseURL": base, "apiKey": key}
+            if literature_url:
+                entry["models"][model_id].update(
+                    {"capabilities": {"tools": True}} if self.major >= 2 else {"tool_call": True}
+                )
             if self.major >= 2:
                 entry.update(package="@opencode/ai/providers/openai-compatible", settings=settings)
                 config["providers"] = {"revision-local": entry}
@@ -817,11 +955,20 @@ class CliSession:
         self.env.update(
             OPENCODE_CONFIG_CONTENT=dumps(config),
             OPENCODE_CONFIG_PROJECT_DISABLE="1",
+            OPENCODE_DISABLE_AUTOUPDATE="1",
             OPENCODE_DISABLE_SHARE="1",
             OPENCODE_DISABLE_LSP_DOWNLOAD="1",
             OPENCODE_DISABLE_AUTOCOMPACT="1",
         )
-        return self.opencode("run", "--format", "json", "--model", model, input_text=prompt)
+        return self.opencode(
+            "run",
+            "--format",
+            "json",
+            "--model",
+            model,
+            input_text=prompt,
+            finish_event=opencode_finished if self.major >= 2 else None,
+        )
 
 
 def cli_catalog(route):
@@ -922,20 +1069,23 @@ def normalized_output(stdout, provider):
     return dumps(result)
 
 
-def run_agent(route, prompt, *, cwd=None, local=None, timeout=None):
+def run_agent(route, prompt, *, cwd=None, local=None, timeout=None, literature_url=None, ready=None):
     provider, model = route["provider"], route["model"]
     agent = executable(provider)
     if not agent:
         raise ProviderError("Install the selected CLI and refresh its connection", "not_installed")
-    with TemporaryDirectory(prefix="revision-run-") as fallback:
+    with TemporaryDirectory(prefix="revision-run-", ignore_cleanup_errors=True) as fallback:
         session = CliSession(
             provider,
             agent,
-            cwd or fallback,
+            fallback if literature_url else cwd or fallback,
             configured=route.get("auth") == "configured",
             timeout=timeout or 180,
         )
-        answer = normalized_output(session.submit(provider, model, prompt, local=local), provider)
+        output = session.submit(
+            provider, model, prompt, local=local, literature_url=literature_url, ready=ready
+        )
+        answer = normalized_output(output, provider)
     if not answer.strip():
         raise ProviderError("The agent returned no structured response", "empty_response")
     return answer
