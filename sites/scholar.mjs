@@ -123,7 +123,7 @@ export async function knownPaper(body) {
     const url = urlOf(value).href;
     return {id:"manual:"+(await digest(url)).slice(0,20),url,title,abstract,origin:"Manual"};
   }
-  throw new Problem("Enter an arXiv ID or DOI. For a manual citation, also enter a title.");
+  throw new Problem("Enter an arXiv ID or DOI. For a manual citation, also enter a title.",400,"invalid_paper_identifier");
 }
 
 export async function lookup(queries, env) {

@@ -18,7 +18,7 @@ const projectLanguage=value=>{
 };
 function publicState(state) {
   const {reviews:_,...exposed}=state;
-  return {...exposed,decisions:state.decisions.map(({old_status:_status,old_note:_note,...row})=>row),review:activeReview(state)};
+  return {...exposed,decisions:state.decisions.map(({old_status,old_note:_note,...row})=>({...row,noteOnly:old_status===row.new_status})),review:activeReview(state)};
 }
 
 async function bodyOf(request) {
@@ -57,7 +57,9 @@ async function getApi(env,ctx,owner,path,query) {
     case "/api/state": {
       const active=await env.DB.prepare(`SELECT DISTINCT j.project FROM workspace_job j
         JOIN workspace_project p ON p.id=j.project WHERE p.owner=? AND j.status IN ('queued','running')`).bind(owner).all();
-      return json({...publicState(state),projects:await projects(env.DB,owner),capabilities,
+      const answer=await env.DB.prepare(`SELECT data FROM workspace_job WHERE project=? AND kind='answer' AND status='done'
+        AND json_extract(data,'$.language')=? ORDER BY id DESC LIMIT 1`).bind(id,state.project.language).first();
+      return json({...publicState(state),lastAnswer:answer?JSON.parse(answer.data):null,projects:await projects(env.DB,owner),capabilities,
         activeJobProjects:active.results.map(row=>row.project)});
     }
     case "/api/jobs": {
@@ -69,7 +71,10 @@ async function getApi(env,ctx,owner,path,query) {
       const p=locate(state,query.get("paper"));
       const source=await sourceOf(env.DB,id,p,query.get("version")||"");
       const block=query.get("block");
-      return json({...source,blocks:block?source.blocks.filter(b=>b.id===block):source.blocks.slice(0,12),total:source.blocks.length});
+      const raw=query.get("offset")||"0";
+      if (!/^-?\d+$/.test(raw)) throw new Problem("Invalid source offset");
+      const offset=Math.min(source.blocks.length,Math.max(0,Number(raw)));
+      return json({...source,blocks:block?source.blocks.filter(b=>b.id===block):source.blocks.slice(offset,offset+12),total:source.blocks.length,offset});
     }
     case "/api/catalog": {
       const role=query.get("role")||"search";
@@ -152,7 +157,7 @@ export default {
       if (request.method==="POST") return await postApi(env,ctx,owner,path,await bodyOf(request));
       return json({error:"Method not allowed"},405);
     } catch (error) {
-      if (error instanceof Problem) return json({error:error.message},error.status);
+      if (error instanceof Problem) return json({error:error.message,code:error.code},error.status);
       console.error("review-request",path,error);
       return json({error:"The application request failed"},500);
     }

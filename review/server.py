@@ -50,6 +50,10 @@ def language_of(data):
     return language
 
 
+class InvalidPaperIdentifier(ValueError):
+    pass
+
+
 def paper_input(body):
     identifier = line(body, "identifier", 280)
     abstract = line(body, "abstract", 11000)
@@ -106,7 +110,7 @@ def paper_input(body):
                 "abstract": abstract,
                 "origin": "Manual",
             }
-    raise ValueError(
+    raise InvalidPaperIdentifier(
         "Enter an arXiv ID or DOI. If lookup fails, provide the title, or enter an HTTPS URL and title."
     )
 
@@ -170,8 +174,15 @@ class App:
             if route == "/api/state":
                 db.execute("BEGIN")
                 active = db.execute("SELECT DISTINCT project FROM jobs WHERE state IN ('queued','running')")
+                snapshot = self.store.snapshot(db, project)
+                answer = db.execute(
+                    "SELECT data FROM jobs WHERE project=? AND kind='answer' AND state='done' "
+                    "AND json_extract(data, '$.language')=? ORDER BY id DESC LIMIT 1",
+                    (project, snapshot["project"]["language"]),
+                ).fetchone()
                 return {
-                    **self.store.snapshot(db, project),
+                    **snapshot,
+                    "lastAnswer": json.loads(answer["data"]) if answer else None,
                     "capabilities": self.capabilities(),
                     "activeJobProjects": [row["project"] for row in active],
                 }
@@ -197,7 +208,13 @@ class App:
                         "blocks": [b for b in blocks if b["id"] == block_id],
                         "total": len(blocks),
                     }
-                return {**source, "blocks": blocks[:12], "total": len(blocks)}
+                offset = min(len(blocks), max(0, int(query.get("offset", ["0"])[0])))
+                return {
+                    **source,
+                    "blocks": blocks[offset : offset + 12],
+                    "total": len(blocks),
+                    "offset": offset,
+                }
             if route == "/api/jobs":
                 self.store.project(db, project)
                 rows = db.execute(
@@ -453,7 +470,11 @@ class App:
                 else [p for p in existing if p["status"] == "include"][:2]
             )
         route = config["settings"].get("search", {})
-        route_view = {key: route[key] for key in ("provider", "model", "modelLabel") if key in route}
+        route_view = {
+            key: route[key]
+            for key in ("provider", "model", "modelLabel", "reasoningEffort")
+            if key in route
+        }
         question = knowledge.localized_question(config)
         queries = [query] if query else []
         model_issue = None
@@ -703,6 +724,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, file.read_bytes(), STATIC_TYPES[file.suffix])
         except LookupError as exc:
             self.send(404, {"error": str(exc)})
+        except InvalidPaperIdentifier as exc:
+            self.send(400, {"error": str(exc), "code": "invalid_paper_identifier"})
         except (ValueError, TypeError) as exc:
             self.send(400, {"error": str(exc)})
         except Exception:

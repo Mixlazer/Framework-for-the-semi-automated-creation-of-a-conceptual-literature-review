@@ -109,6 +109,38 @@ class ReviewTests(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.path = Path(self.dir.name) / "review.sqlite"
 
+    def test_equal_titles_keep_distinct_publications_and_edits(self):
+        store = Store(self.path)
+        with store.db() as db:
+            a = {"id": "manual:a", "title": "Shared title", "url": PAPER, "abstract": "A"}
+            b = {**a, "id": "manual:b", "url": "https://example.test/other", "abstract": "B"}
+            store.put_paper(db, 1, a)
+            store.decide(db, 1, a["id"], "inbox", "Note about A")
+            self.assertEqual(store.put_paper(db, 1, b), b["id"])
+            self.assertEqual(store.paper(db, 1, a["id"])["abstract"], "A")
+            self.assertEqual(store.paper(db, 1, b["id"])["note"], "")
+            self.assertTrue(store.snapshot(db, 1)["decisions"][0]["noteOnly"])
+
+    def test_saved_source_pages_keep_the_same_version(self):
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        pid = "arxiv:2509.05396"
+        with app.store.db() as db:
+            paper = app.store.paper(db, 1, pid)
+            original = {
+                "kind": "excerpt",
+                "url": PAPER,
+                "blocks": source_blocks("\n\n".join(map(str, range(20)))),
+            }
+            app.store.save_source(db, 1, paper, original)
+        first = app.get("/api/source", {"paper": [pid]})
+        with app.store.db() as db:
+            app.store.save_source(db, 1, paper, {**original, "blocks": source_blocks("Replacement")})
+        last = app.get("/api/source", {"paper": [pid], "offset": ["12"], "version": [first["version"]]})
+        self.assertEqual(last["blocks"], original["blocks"][12:])
+        self.assertEqual(last["offset"], 12)
+        self.assertEqual(last["total"], 20)
+
     def test_seed_statuses_and_versions(self):
         store = Store(self.path)
         with store.db() as db:
@@ -153,6 +185,41 @@ class ReviewTests(unittest.TestCase):
             markdown = knowledge.export_index(state["project"], state["review"], state["papers"])
             self.assertIn("## Конформность агентов", markdown)
             self.assertNotIn("Talk Isn't Always Cheap", markdown)
+
+    def test_graph_search_prefers_verified_citation_over_duplicate_passage(self):
+        paper = {"id": "fixture", "status": "include", "title": "Bloom filter benchmark", "url": PAPER}
+        text = (
+            "Changing the Bloom filter reduced the measured false-positive rate in the selected workload."
+        )
+        claim = {
+            "paper": paper["id"],
+            "block": "p1-1",
+            "sourceVersion": "one",
+            "status": "supported",
+            "quote": "reduced the measured false-positive rate in the selected workload",
+            "claim": "The false-positive rate fell",
+            "kind": "excerpt",
+            "url": PAPER,
+        }
+        concept = {
+            "id": "rate",
+            "title": "False-positive rate",
+            "definition": "Bloom filter rate",
+            "aliases": [],
+            "evidence": [claim],
+        }
+        source = {"kind": "excerpt", "version": "one", "url": PAPER, "blocks": source_blocks(text)}
+        result = knowledge.graph_search(
+            "false-positive rate",
+            {"language": "en", "settings": {}},
+            {"concepts": [concept]},
+            [paper],
+            [],
+            {paper["id"]: source},
+        )
+        anchored = [item for item in result["citations"] if item.get("sourceVersion") == "one"]
+        self.assertEqual(len(anchored), 1)
+        self.assertEqual(anchored[0]["status"], "supported")
 
     def test_claim_quotes_must_match_exact_locators(self):
         paper = {"id": "test"}
@@ -303,8 +370,12 @@ class ReviewTests(unittest.TestCase):
         passages = get(f"search?project={project}&q=independent+evaluation")["matches"]
         self.assertTrue(any(x["type"] == "source" and x["block"] == "p1-1" for x in passages))
         self.assertEqual(job("answer", q="verification")["answer"], "Evidence verification [1]")
+        self.assertEqual(
+            get(f"state?project={project}")["lastAnswer"]["answer"], "Evidence verification [1]"
+        )
         scoped("settings", language="ru", search=search, verify=verify, embedding="lexical")
         self.assertIsNone(get(f"state?project={project}")["review"])
+        self.assertIsNone(get(f"state?project={project}")["lastAnswer"])
         job("build")
         self.assertEqual(get(f"state?project={project}")["review"]["title"], "Проверка свидетельств")
         found = {

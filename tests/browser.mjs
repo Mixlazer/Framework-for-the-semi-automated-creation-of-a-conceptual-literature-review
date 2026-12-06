@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {mkdir, mkdtemp, readFile, realpath, rm} from "node:fs/promises";
+import {mkdir, mkdtemp, readFile, realpath, rename, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {createRequire} from "node:module";
@@ -30,6 +30,8 @@ try {
   page.on("pageerror", e => errors.push(e.message));
   await page.goto(local);
   await page.getByRole("heading",{name:"Очередь публикаций"}).waitFor();
+  const favicon=await page.locator('link[rel="icon"]').getAttribute("href");
+  assert.equal((await page.request.get(local+favicon)).status(),200);
   assert.equal(await page.locator(".top-card").count(),1);
   assert.notEqual(await page.locator(".behind h2").textContent(),"");
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"board.png")});
@@ -133,16 +135,22 @@ try {
     const provider = new URL(route.request().url()).searchParams.get("provider");
     const models = provider === "codex" ? ["codex-first","codex-second"] : ["fixture/model-v1"];
     return route.fulfill({json:{available:true,mode:"catalog",auth:"account",models,
-      modelLabels:provider === "codex" ? {"codex-second":"Codex Research Model"} : {}}});
+      modelLabels:provider === "codex" ? {"codex-second":"Codex Research Model"} : {},
+      reasoningEfforts:provider === "codex" ? {"codex-second":["low","high"]} : {}}});
   });
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   const searchRoute = page.locator('#settings-form fieldset[data-role="search"]');
   await searchRoute.locator("select.provider").selectOption("codex");
   await searchRoute.locator("select.catalog-models").selectOption("codex-second");
   assert.equal(await searchRoute.locator("input.model").inputValue(),"codex-second");
+  assert.deepEqual(await searchRoute.locator(".reasoning-effort option").evaluateAll(opts=>opts.map(o=>o.value)),["","low","high"]);
+  await searchRoute.getByLabel("Reasoning effort").selectOption("high");
   await page.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
+  await page.getByRole("button",{name:"Settings",exact:true}).click();
+  assert.equal(await searchRoute.getByLabel("Reasoning effort").inputValue(),"high");
+  await page.getByRole("dialog").getByRole("button",{name:"Close",exact:true}).click();
   await page.locator(".board-toolbar").getByRole("button",{name:"Discover papers"}).click();
-  await page.getByText("Search model · Codex CLI · Codex Research Model",{exact:true}).waitFor();
+  await page.getByText("Search model · Codex CLI · Codex Research Model · high",{exact:true}).waitFor();
   await page.keyboard.press("Escape");
   await page.route("**/api/jobs?*", route => {
     if(route.request().method() !== "POST") {
@@ -165,6 +173,9 @@ try {
   await projectForm.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
   await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
   assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1");
+  await projectForm.locator("input.model").fill("fixture/model-v1#high");
+  assert.equal(await projectForm.locator("select.catalog-models").inputValue(),"fixture/model-v1");
+  await projectForm.getByText("OpenCode variant · #high",{exact:true}).waitFor();
   await page.getByRole("button",{name:"Create and start research"}).click();
   await page.locator('[data-search="center"] .research-motion h2').getByText("Planning queries",{exact:true}).waitFor();
   const arriving=await page.request.post(local+"/api/papers",{headers:{"X-Review-Request":"1"},
@@ -181,12 +192,12 @@ try {
   assert.equal(submitted.project,2);
   const added=await (await page.request.get(local+"/api/state?project=2")).json();
   assert.equal(added.project.settings.search.provider,"opencode");
-  assert.equal(added.project.settings.verify.model,"fixture/model-v1");
+  assert.equal(added.project.settings.verify.model,"fixture/model-v1#high");
   assert.equal(added.project.question,"How are diffusion models evaluated?");
   const workspace = join(parentFolder,"Open diffusion models");
   assert.equal(await realpath(added.project.workspace),await realpath(workspace));
   assert.match(await readFile(join(workspace,"index.md"),"utf8"),/Open diffusion models/);
-  assert.equal(JSON.parse(await readFile(join(workspace,"project.json"),"utf8")).search.model,"fixture/model-v1");
+  assert.equal(JSON.parse(await readFile(join(workspace,"project.json"),"utf8")).search.model,"fixture/model-v1#high");
   for (let index=0; index<9; index++) {
     const created=await page.request.post(local+"/api/projects",{headers:{"X-Review-Request":"1"},
       data:{title:`Independent research topic ${index}`,language:"en",parentFolder}});
@@ -253,6 +264,19 @@ try {
   await phone.getByRole("dialog").getByRole("button",{name:"Close",exact:true}).tap();
   await phone.getByRole("link",{name:"Publications",exact:true}).last().tap();
   await phone.getByRole("heading",{name:"Publication graph"}).waitFor();
+  await phone.evaluate(()=>window.scrollTo(0,0));
+  const canvas=await phone.locator("#network").boundingBox();
+  const startX=Math.round(canvas.x+12), startY=Math.round(canvas.y+canvas.height*.65);
+  const unpanned=await phone.locator("#network").getAttribute("viewBox");
+  await touch.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:startX,y:startY}]});
+  for (const distance of [25,75,150]) {
+    await touch.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:startX,y:startY-distance}]});
+  }
+  await touch.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+  await phone.waitForFunction(()=>window.scrollY>0);
+  assert.equal(await phone.locator("#network").getAttribute("viewBox"),unpanned);
+  await phone.getByRole("button",{name:"Drag graph"}).tap();
+  assert.equal(await phone.getByRole("button",{name:"Drag graph"}).getAttribute("aria-pressed"),"true");
   await phone.getByRole("button",{name:"Zoom in",exact:true}).tap();
   dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
@@ -265,12 +289,120 @@ try {
   await phone.locator(".result-list button").first().waitFor();
   dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
+  await phone.getByRole("link",{name:"Terms",exact:true}).tap();
+  await phone.getByRole("heading",{name:"Term graph",exact:true}).waitFor();
+  await phone.getByRole("combobox",{name:"Choose a term"}).waitFor();
+  dimensions=await fits();
+  assert.ok(dimensions.outer<=dimensions.viewport);
   assert.deepEqual(mobileErrors,[]);
   await mobile.close();
+
+  const editor=await browser.newPage({viewport:{width:1366,height:900}});
+  const post=async(path,data)=>{
+    const response=await editor.request.post(`${local}/api/${path}`,{headers:{"X-Review-Request":"1"},data:{project:2,...data}});
+    assert.ok(response.ok(),await response.text());
+    return response.json();
+  };
+  const arrivingId=(await arriving.json()).id;
+  await post("decision",{paper:arrivingId,status:"inbox",note:""});
+  await post("source",{paper:arrivingId,url:"https://example.test/arrival",
+    text:Array.from({length:20},(_,i)=>`Test passage ${i+1}`).join("\n\n")});
+  await editor.goto(`${local}/?project=2#board`);
+  await editor.locator(".top-card [data-action=paper]").click();
+  await editor.getByRole("button",{name:"Open saved source"}).click();
+  await editor.getByRole("button",{name:"Next blocks"}).click();
+  await editor.getByText("Test passage 20",{exact:true}).waitFor();
+  assert.equal(await editor.getByText("Test passage 1",{exact:true}).count(),0);
+  await editor.getByRole("button",{name:"Previous blocks"}).click();
+  await editor.getByText("Test passage 1",{exact:true}).waitFor();
+  await editor.getByRole("button",{name:"Back",exact:true}).click();
+  const missing=workspace+"-missing";
+  await rename(workspace,missing);
+  try {
+    await editor.getByRole("textbox",{name:"Editorial note"}).fill("A new note");
+    await editor.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
+    await editor.locator("#toast").getByText(/Could not refresh the files/).waitFor();
+  } finally { await rename(missing,workspace); }
+  await editor.getByRole("button",{name:"Journal",exact:true}).click();
+  await editor.getByText("Note edited",{exact:true}).waitFor();
+  await editor.getByRole("dialog").getByRole("button",{name:"Undo note edit"}).click();
+  await editor.getByRole("dialog").getByRole("button",{name:"Close"}).click();
+
+  for (let i=0;i<125;i++) await post("papers",{identifier:`https://example.test/item-${i}`,title:`Benchmark entry ${i}`});
+  await editor.reload();
+  await editor.locator('.top-tabs a[href="#library"]').click();
+  await editor.getByText("Shown on the graph 125 / 126").waitFor();
+  const listLast=editor.locator("#paper-list button").last();
+  const selected=await listLast.getAttribute("data-id");
+  assert.equal(await editor.locator(`.graph-node[data-node="${selected}"]`).count(),0);
+  await listLast.click();
+  await editor.locator(`.graph-node.selected[data-node="${selected}"]`).waitFor();
+  assert.ok(await editor.locator(".node-label:visible").count()<5);
+  await editor.locator("#paper-query").fill("Benchmark entry 124");
+  await editor.waitForFunction(()=>document.querySelectorAll(".graph-node").length===1);
+  await editor.goto(`${local}/?project=1#board`);
+  await editor.getByRole("button",{name:"Settings",exact:true}).click();
+  await editor.locator('select[name="language"]').selectOption("ru");
+  await editor.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
+  await editor.getByRole("button",{name:"Добавить статью",exact:true}).click();
+  await editor.locator('[name="identifier"]').fill("invalid publication identifier");
+  await editor.locator('[name="title"]').fill("Invalid citation");
+  await editor.getByRole("dialog").getByRole("button",{name:"Добавить статью",exact:true}).click();
+  await editor.getByRole("alert").filter({hasText:/Введите arXiv ID или DOI/}).waitFor();
+
+  const {id:termProject}=await post("projects",{language:"en",title:"Selection term graph"});
+  const firstTermPaper=await post("papers",{project:termProject,identifier:"https://example.test/filter-design",
+    title:"Cuckoo filter design",abstract:"A Cuckoo filter is a probabilistic data structure. The Cuckoo filter supports deletions."});
+  await post("papers",{project:termProject,identifier:"https://example.test/filter-benchmark",
+    title:"Cuckoo filters and load balancing",abstract:"Cuckoo filters were tested under load balancing. The benchmark evaluated memory usage."});
+  const externalTermPaper=await post("papers",{project:termProject,identifier:"https://example.test/external-paper",
+    title:"Spectral clustering",abstract:"Spectral clustering partitions the graph."});
+  await post("decision",{project:termProject,paper:externalTermPaper.id,status:"external",note:"Background"});
+  await editor.goto(`${local}/?project=${termProject}#board`);
+  await editor.getByRole("link",{name:"Terms",exact:true}).click({timeout:5000});
+  await editor.getByText("Include publications during triage to see their terms here.").waitFor();
+  assert.equal(await editor.locator(".graph-node").count(),0);
+
+  const includeNext=async()=>{
+    await editor.locator('.top-tabs a[href="#board"]').click();
+    const response=editor.waitForResponse(r=>r.url().includes("/api/decision")&&r.request().method()==="POST");
+    await editor.locator(".top-card [data-action=paper]").click();
+    await editor.getByRole("dialog").getByRole("button",{name:"Include",exact:true}).click();
+    assert.ok((await response).ok());
+    await editor.locator("#toast").getByText("Include",{exact:true}).waitFor();
+    await editor.getByRole("link",{name:"Terms",exact:true}).click();
+  };
+  await includeNext();
+  const term=editor.getByRole("button",{name:/^cuckoo filters?$/i});
+  const inspector=editor.locator("#selection-term-inspector");
+  await term.press("Enter");
+  await inspector.getByRole("button",{name:"Cuckoo filter design"}).waitFor();
+  await inspector.getByText("A Cuckoo filter is a probabilistic data structure.",{exact:true}).waitFor();
+  assert.equal(await inspector.getByRole("button",{name:"Cuckoo filters and load balancing"}).count(),0);
+  assert.equal(await editor.getByRole("button",{name:"Spectral clustering",exact:true}).count(),0);
+  await includeNext();
+  await term.press("Enter");
+  await inspector.getByRole("button",{name:"Cuckoo filters and load balancing"}).waitFor();
+  assert.match(await editor.getByRole("combobox",{name:"Choose a term"}).locator("option:checked").innerText(),/\(2\)$/);
+  await inspector.getByRole("button",{name:"Cuckoo filter design"}).click();
+  await editor.getByRole("dialog").getByRole("button",{name:"Exclude",exact:true}).click();
+  await inspector.getByRole("button",{name:"Cuckoo filter design"}).waitFor({state:"hidden"});
+  await inspector.getByRole("button",{name:"Cuckoo filters and load balancing"}).waitFor();
+  const surviving=(await (await editor.request.get(`${local}/api/state?project=${termProject}`)).json()).papers;
+  assert.equal(surviving.find(p=>p.id===firstTermPaper.id).status,"exclude");
+  assert.ok(await editor.locator(".graph-line.related").count());
+  await editor.locator('.top-tabs a[href="#board"]').click();
+  await editor.getByRole("button",{name:"Undo decision",exact:true}).click();
+  await editor.locator(".included-size").getByText("2",{exact:true}).waitFor();
+  await editor.getByRole("link",{name:"Terms",exact:true}).click();
+  await inspector.getByRole("button",{name:"Cuckoo filter design"}).waitFor();
+  await inspector.getByRole("button",{name:"Cuckoo filters and load balancing"}).waitFor();
+  if (process.env.REVIEW_SCREEN_OUT) await editor.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"selection-terms.png"),fullPage:true});
+  await editor.close();
   console.log("Desktop and 320px touch browser workflows passed");
 } finally {
   if (browser) await browser.close();
   processServer.kill();
   if (processServer.exitCode === null && processServer.signalCode === null) await once(processServer,"exit");
-  await rm(dir,{recursive:true,force:true});
+  await rm(dir,{recursive:true,force:true,maxRetries:5});
 }

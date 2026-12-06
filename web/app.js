@@ -1,13 +1,14 @@
 import {translations} from "./i18n.js";
 import {icon} from "./icons.js";
-import {bindGraph, drawGraph, esc} from "./graph.js";
+import {bindGraph, drawGraph, esc, GRAPH_NODE_LIMIT} from "./graph.js";
+import {selectionTermGraph} from "./selection-terms.js";
 
 const content = document.querySelector("#content");
 const top = document.querySelector("#top");
 const modal = document.querySelector("#modal");
 const jobBox = document.querySelector("#job");
 const toast = document.querySelector("#toast");
-const pages = ["board", "library", "index", "knowledge"];
+const pages = ["board", "library", "terms", "index", "knowledge"];
 const buckets = [
   {status:"exclude", direction:"left", icon:"cross"},
   {status:"include", direction:"right", icon:"check"},
@@ -29,15 +30,19 @@ const cliHelp = {
 const localProviders = new Set(["lmstudio","omlx"]);
 const catalogRequests = new WeakMap();
 const catalogLabels = new WeakMap();
+const catalogEfforts = new WeakMap();
+const codexEfforts = ["none","minimal","low","medium","high","xhigh","max","ultra"];
 const topics = new Map();
 const jobTopics = new Set();
 const pollingTopics = new Set();
 const topicNavigation = new Map();
+const graphKeys = new WeakMap();
+const paperListMarkup = new WeakMap();
 const isDiscovery = kind => kind === "discover" || kind === "research";
 const navigationDefaults = () => ({
-  page:"board", concept:null, selectedPaper:null, selectedTerm:null, graphFilter:"all",
+  page:"board", concept:null, selectedPaper:null, selectedTerm:null, selectedDraftTerm:null, graphFilter:"all",
   paperQuery:"", searchQuery:"", searchResult:null, answer:null,
-  camera:{library:{x:0,y:0,zoom:1},knowledge:{x:0,y:0,zoom:1}},
+  camera:{library:{x:0,y:0,zoom:1},terms:{x:0,y:0,zoom:1},knowledge:{x:0,y:0,zoom:1}},
 });
 const providerUrls = {lmstudio:"http://127.0.0.1:1234/v1", omlx:"http://127.0.0.1:8000/v1"};
 const brandIcons = new Set(["codex","claude","opencode","cursor","antigravity","lmstudio","omlx"]);
@@ -72,6 +77,7 @@ const byId = id => papers().find(p => p.id === id);
 const config = () => state?.project.settings ?? {};
 const kept = p => p && ["include","external"].includes(p.status);
 const counts = status => papers().filter(p => p.status === status).length;
+const undoLabel = () => t(state.decisions[0]?.noteOnly ? "undoNote" : "undo");
 const description = p => p.summaries?.[view.language] || p.abstract || p.summaries?.en || t("noAbstract");
 const title = () => config().localizedTitle?.[view.language] || state?.project.title || "";
 const question = () => config().localizedQuestion?.[view.language] || state?.project.question || "";
@@ -84,7 +90,8 @@ const canVerify = () => config().verify?.provider && config().verify.provider !=
 const pageHash = (page, id) => "#" + page + (id ? "/" + encodeURIComponent(id) : "");
 const titleForProvider = key => ["builtin", "api"].includes(key) ? t(key) : providerNames[key] || key;
 const routeLabel = (route={}) => [titleForProvider(route.provider || "builtin"),
-  route.modelLabel || route.model || (route.provider && route.provider !== "builtin" ? t("modelDefault") : "")].filter(Boolean).join(" · ");
+  route.modelLabel || route.model || (route.provider && route.provider !== "builtin" ? t("modelDefault") : ""),
+  route.reasoningEffort].filter(Boolean).join(" · ");
 const activeConcepts = () => (state?.review?.concepts || []).filter(c => c.evidence.some(e => kept(byId(e.paper))));
 const conceptById = id => activeConcepts().find(c => c.id === id);
 
@@ -115,11 +122,10 @@ async function api(path, body=null, params={}) {
   } : undefined);
   const data = await response.json();
   if (!response.ok) {
-    const error = new Error(data.error || t("appUnavailable"));
+    const error = new Error(data.code === "invalid_paper_identifier" ? t("invalidPaperIdentifier") : data.error || t("appUnavailable"));
     error.status = response.status;
     throw error;
   }
-  if (data.workspaceWarning) announce(t("workspaceWarning"),6800);
   return data;
 }
 
@@ -129,7 +135,16 @@ function announce(message, ms=3500) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { toast.hidden = true; }, ms);
 }
-async function load({incoming=false}={}) {
+function announceSaved(result, label) {
+  if (!result.workspaceWarning) return announce(label);
+  if (!modal.open) return announce(t("workspaceWarning"),6800);
+  const notice = document.createElement("p");
+  notice.className = "state-note";
+  notice.setAttribute("role","status");
+  notice.textContent = t("workspaceWarning");
+  modal.querySelector(".modal-content").prepend(notice);
+}
+async function load({incoming=false,restoreAnswer=false}={}) {
   const project = view.project;
   const request = ++stateRequest;
   const data = await api("state",null,{project});
@@ -141,6 +156,12 @@ async function load({incoming=false}={}) {
     remember("project", String(view.project));
   }
   view.language = data.project.language;
+  if (restoreAnswer && data.lastAnswer?.q && !view.searchResult &&
+      (data.lastAnswer.citations || []).every(e => kept(byId(e.paper))) &&
+      (!view.searchQuery || view.searchQuery === data.lastAnswer.q)) {
+    view.searchQuery = data.lastAnswer.q;
+    view.answer = data.lastAnswer;
+  }
   document.documentElement.lang = view.language;
   document.title = t("brand") + " · " + title();
   render();
@@ -149,7 +170,7 @@ async function load({incoming=false}={}) {
 async function loadProject() {
   const project = view.project;
   try {
-    await load();
+    await load({restoreAnswer:true});
   } catch (error) {
     if (view.project !== project) return;
     if (project === 1 || error.status !== 404) throw error;
@@ -158,7 +179,7 @@ async function loadProject() {
     const url = new URL(location.href);
     url.searchParams.delete("project");
     history.replaceState(null,"",url);
-    await load();
+    await load({restoreAnswer:true});
   }
   await pollJobs();
 }
@@ -169,6 +190,7 @@ function readHash() {
   try { decoded = id ? decodeURIComponent(id) : null; } catch { decoded = null; }
   if (view.page === "index") view.concept = decoded;
   if (view.page === "knowledge") view.selectedTerm = decoded;
+  if (view.page === "terms" && decoded) view.selectedDraftTerm = decoded;
   if (view.page === "library" && decoded) {
     view.selectedPaper = decoded;
     view.graphFilter = "all";
@@ -218,7 +240,7 @@ function renderTop() {
       <details class="topic-overflow" hidden><summary aria-label="${esc(t("allTopics"))}" title="${esc(t("allTopics"))}">${icon("down",16)}</summary>
         <div class="topic-menu">${state.projects.map(p => topic(p,true)).join("")}</div></details>
     </div>
-    <nav class="top-tabs" aria-label="${esc(t("contents"))}">${pages.slice(0,3).map(p => `<a href="#${p}" ${view.page === p || view.page === "knowledge" && p === "index" ? 'aria-current="page"' : ""}>${esc(t(p))}</a>`).join("")}</nav>
+    <nav class="top-tabs" aria-label="${esc(t("contents"))}">${pages.slice(0,4).map(p => `<a href="#${p}" ${view.page === p || view.page === "knowledge" && p === "terms" ? 'aria-current="page"' : ""}>${esc(t(p))}</a>`).join("")}</nav>
     <div class="top-actions"><button class="theme-switch" type="button" role="switch" aria-checked="${view.theme === "dark"}" data-action="theme" aria-label="${esc(t("theme"))}" title="${esc(t("theme"))}">
       <span class="theme-track"><span class="theme-thumb">${icon(view.theme === "dark" ? "moon" : "sun",11)}</span></span></button>
     ${iconButton(t("journal"),"journal","journal")}${iconButton(t("settings"),"gear","settings")}</div></div>`;
@@ -241,7 +263,7 @@ async function switchProject(project) {
   remember("project", String(project));
   const url = new URL(location.href);
   url.searchParams.set("project", String(project));
-  url.hash = pageHash(page, {library:view.selectedPaper,index:view.concept,knowledge:view.selectedTerm}[page]);
+  url.hash = pageHash(page, {library:view.selectedPaper,terms:view.selectedDraftTerm,index:view.concept,knowledge:view.selectedTerm}[page]);
   history.replaceState(null, "", url);
   state = null;
   jobBox.hidden = true;
@@ -252,7 +274,7 @@ function render() {
   if (!state) return;
   document.querySelector("#skip").textContent = t("skip");
   renderTop();
-  const renderers = {board:renderBoard, library:renderPublications, index:renderIndex, knowledge:renderKnowledge};
+  const renderers = {board:renderBoard, library:renderPublications, terms:renderSelectionTerms, index:renderIndex, knowledge:renderKnowledge};
   content.parentElement.dataset.page = view.page;
   renderers[view.page]();
   renderJob(topics.get(view.project)?.active);
@@ -291,7 +313,7 @@ function renderBoard() {
         button(t(b.status),b.icon,"send","small",`data-status="${b.status}"`)).join("")}</div>
       <div class="sort-footer"><span>${esc(t("awaiting"))} <strong class="queue-size"></strong> · ${esc(t("included"))} <strong class="included-size"></strong></span>
       <span class="key-hint">${esc(t("selectHint"))} <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd></span>
-      ${iconButton(t("undo"),"undo","undo")}</div></section>`;
+      ${iconButton(undoLabel(),"undo","undo")}</div></section>`;
     arena = content.querySelector(".arena");
     bindBuckets();
     bindTouchDecisions();
@@ -314,6 +336,7 @@ function renderBoard() {
   boardQueues.set(arena,{ids,signature});
   const controls = button(t("addPaper"),"plus","add") +
     (counts("include") ? button(t("researchCorpus"),"spark","build") : "") +
+    `<a class="btn" href="#terms" aria-label="${esc(t("termGraph"))}" title="${esc(t("termGraph"))}">${icon("graph",16)}<span>${esc(t("termGraph"))}</span></a>` +
     button(t("find"),"search","find","primary");
   const toolbar = arena.querySelector(".board-toolbar .page-actions");
   if (toolbar.dataset.markup !== controls) {
@@ -462,11 +485,11 @@ async function decide(id, status, note) {
   if (!paper || view.loading) return;
   view.loading = true;
   try {
-    await api("decision", {paper:id, status, note:note ?? paper.note ?? ""});
+    const saved = await api("decision", {paper:id, status, note:note ?? paper.note ?? ""});
     if (view.project !== project) return;
     if (modal.open) modal.close();
     await load();
-    announce(t(status));
+    announceSaved(saved, t(status === paper.status ? "done" : status));
   } catch (error) { announce(error.message); }
   finally { if (view.project === project) view.loading = false; }
 }
@@ -499,20 +522,42 @@ function selectPaper(id) {
   if (!p) return;
   view.selectedPaper = id;
   content.querySelector("#paper-inspector").innerHTML = graphSidebarPaper(p);
-  activeNode(id,state.links);
+  if (content.querySelector(`.graph-node[data-node="${CSS.escape(id)}"]`)) activeNode(id,state.links);
+  else renderPublicationDiagram(publicationNodes());
+}
+function renderPublicationDiagram(nodes) {
+  const stage = content.querySelector(".graph-stage");
+  const shown = nodes.slice(0,GRAPH_NODE_LIMIT);
+  if (shown.length < nodes.length && !shown.some(p => p.id === view.selectedPaper)) {
+    const selected = nodes.find(p => p.id === view.selectedPaper);
+    if (selected) shown[shown.length - 1] = selected;
+  }
+  const allowed = new Set(shown.map(n => n.id));
+  const edges = state.links.filter(e => allowed.has(e.source) && allowed.has(e.target));
+  const key = JSON.stringify([shown.map(({id,title,label,status,year}) => [id,title,label,status,year]), edges]);
+  if (graphKeys.get(stage) !== key) {
+    graphKeys.set(stage,key);
+    stage.innerHTML = shown.length ? drawGraph(shown,edges,"papers",translations[view.language]) :
+      `<div class="graph-empty">${esc(t("noPapers"))}</div>`;
+    bindGraph(stage,selectPaper,view.camera.library);
+  }
+  const count = content.querySelector("#paper-graph-count");
+  count.hidden = shown.length === nodes.length;
+  const label = `${t("graphDisplayed")} ${shown.length} / ${nodes.length}`;
+  if (count.textContent !== label) count.textContent = label;
+  activeNode(view.selectedPaper,edges);
 }
 function renderPublicationStage() {
   const nodes = publicationNodes();
-  const allowed = new Set(nodes.map(n => n.id));
-  const edges = state.links.filter(e => allowed.has(e.source) && allowed.has(e.target));
-  if (!allowed.has(view.selectedPaper)) view.selectedPaper = nodes[0]?.id ?? null;
-  const stage = content.querySelector(".graph-stage");
-  stage.innerHTML = nodes.length ? drawGraph(nodes,edges,"papers",translations[view.language]) :
-    `<div class="graph-empty">${esc(t("noPapers"))}</div>`;
+  if (!nodes.some(p => p.id === view.selectedPaper)) view.selectedPaper = nodes[0]?.id ?? null;
+  renderPublicationDiagram(nodes);
   content.querySelector("#paper-inspector").innerHTML = graphSidebarPaper(byId(view.selectedPaper));
-  content.querySelector("#paper-list").innerHTML = nodes.map(p => `<button type="button" data-action="paper-node" data-id="${esc(p.id)}">${esc(p.title)}</button>`).join("");
-  bindGraph(stage,selectPaper,view.camera.library);
-  activeNode(view.selectedPaper,edges);
+  const list = content.querySelector("#paper-list");
+  const markup = nodes.map(p => `<button type="button" data-action="paper-node" data-id="${esc(p.id)}">${esc(p.title)}</button>`).join("");
+  if (paperListMarkup.get(list) !== markup) {
+    paperListMarkup.set(list,markup);
+    list.innerHTML = markup;
+  }
 }
 function renderPublications() {
   const shell = content.querySelector(".graph-shell");
@@ -524,9 +569,16 @@ function renderPublications() {
   <section class="panel graph-shell" data-project="${view.project}" lang="${view.language}"><div class="graph-stage"></div><aside class="graph-side">
     <select id="graph-filter" aria-label="${esc(t("filter"))}"><option value="all" ${view.graphFilter === "all" ? "selected" : ""}>${esc(t("graphAll"))}</option><option value="corpus" ${view.graphFilter === "corpus" ? "selected" : ""}>${esc(t("graphIncluded"))}</option></select>
     <input id="paper-query" type="search" aria-label="${esc(t("publicationSearch"))}" placeholder="${esc(t("publicationSearch"))}" value="${esc(view.paperQuery)}">
+    <p id="paper-graph-count" role="status" hidden></p>
     <section id="paper-inspector" class="paper-detail" aria-live="polite"></section><div id="paper-list" class="graph-list"></div></aside></section>${jump("board","prev")}${jump("index","next")}`;
   content.querySelector("#graph-filter").addEventListener("change", event => { view.graphFilter = event.target.value; renderPublicationStage(); });
-  content.querySelector("#paper-query").addEventListener("input", event => { view.paperQuery = event.target.value; renderPublicationStage(); });
+  const query = content.querySelector("#paper-query");
+  let filterTimer;
+  query.addEventListener("input", () => {
+    view.paperQuery = query.value;
+    clearTimeout(filterTimer);
+    filterTimer = setTimeout(() => { if (query.isConnected) renderPublicationStage(); },140);
+  });
   renderPublicationStage();
 }
 
@@ -618,12 +670,48 @@ function bindSearch() {
     runSearch();
   });
 }
+function renderSelectionTerms() {
+  const {nodes,edges} = selectionTermGraph(papers(),view.language);
+  const shownEdges = edges.map(edge => ({...edge,label:`${t("termCooccurrence")} · ${edge.count}`}));
+  const controls = state.review ? `<a class="btn" href="#knowledge">${icon("graph",16)}${esc(t("showGraph"))}</a>` : "";
+  const heading = sectionHead(t("termGraph"),t("termGraphDesc"),controls,title());
+  if (!nodes.length) {
+    const empty = counts("include") ? "noTermMetadata" : "noIncludedTerms";
+    content.innerHTML = `${heading}<p class="state-note">${esc(t(empty))}</p>`;
+    return;
+  }
+  content.innerHTML = `${heading}<section class="panel graph-shell">
+    <div class="graph-stage">${drawGraph(nodes,shownEdges,"terms",translations[view.language])}</div>
+    <aside class="graph-side"><label class="form-label">${esc(t("termChoice"))}<select id="selection-term-choice">
+    ${nodes.map(term => `<option value="${esc(term.id)}">${esc(term.title)} (${term.sources.length})</option>`).join("")}</select></label>
+    <div id="selection-term-inspector"></div></aside></section>`;
+  const byTerm = new Map(nodes.map(node => [node.id,node]));
+  const choice = content.querySelector("#selection-term-choice");
+  function selectDraftTerm(id) {
+    const term = byTerm.get(id);
+    if (!term) return;
+    view.selectedDraftTerm = id;
+    choice.value = id;
+    const sources = [...term.sources].sort((a,b) => b.priority - a.priority);
+    content.querySelector("#selection-term-inspector").innerHTML = `<h2>${esc(term.title)}</h2>
+      <h3>${esc(t("termSources"))} · ${sources.length}</h3>${sources.map(source => `<div class="source-card">
+      ${button(byId(source.paper).title,"","paper","small term-source",`data-id="${esc(source.paper)}"`)}
+      <small>${esc(t(source.kind === "title" ? "termTitleSource" : "abstract"))}</small>
+      ${source.kind === "abstract" ? `<blockquote>${esc(source.quote)}</blockquote>` : ""}</div>`).join("")}`;
+    activeNode(id,shownEdges);
+  }
+  choice.addEventListener("change",() => selectDraftTerm(choice.value));
+  bindGraph(content.querySelector(".graph-stage"),selectDraftTerm,view.camera.terms);
+  selectDraftTerm(byTerm.has(view.selectedDraftTerm) ? view.selectedDraftTerm : nodes[0].id);
+}
 function renderKnowledge() {
   const concepts = activeConcepts();
   const known = new Set(concepts.map(c => c.id));
   const edges = (state.review?.edges || []).filter(e => known.has(e.source) && known.has(e.target));
   const stage = drawGraph(concepts,edges,"concepts",translations[view.language]);
-  content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),button(t("browseIndex"),"file","open-concept"),title())}
+  const controls = `<a class="btn" href="#terms">${icon("graph",16)}${esc(t("termGraph"))}</a>` +
+    button(t("browseIndex"),"file","open-concept");
+  content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title())}
   ${state.review?.stale ? `<p class="state-note">${esc(t("stale"))}</p>` : ""}
   ${searchPanel()}
   <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${esc(t("noGraph"))}</aside></section>${jump("index","prev")}`;
@@ -704,13 +792,29 @@ function openPaper(id) {
       `data-status="${b.status}" data-id="${esc(p.id)}" ${b.status === p.status ? 'aria-pressed="true"' : ""}`)).join("")}</div>`);
   bindForm("#paper-form", data => decide(p.id,p.status,data.note));
 }
-async function openSavedSource(id, block, version) {
-  const p = byId(id);
+async function openSavedSource(id, block, version, offset=0, trigger=null) {
+  const p = byId(id), project = view.project;
   if (!p) return;
-  const source = await api("source",null,{paper:id,...(block ? {block} : {}),...(version ? {version} : {})});
-  dialog(t("sourceText"), `<p>${esc(p.title)}</p><p>${esc(t(source.kind))} · ${esc(t("sourceCount"))} ${source.total} ${external(source.url)}</p>
+  if (trigger) trigger.disabled = true;
+  let source;
+  try {
+    source = await api("source",null,{paper:id,offset,...(block ? {block} : {}),...(version ? {version} : {})});
+  } finally { if (trigger) trigger.disabled = false; }
+  if (project !== view.project || (trigger && (!trigger.isConnected || !modal.open))) return;
+  const first = source.offset ?? 0, end = first + source.blocks.length;
+  const pageButton = (key, glyph, start) => button(t(key),glyph,"source-page","small",
+    `data-id="${esc(id)}" data-version="${esc(source.version)}" data-offset="${start}"`);
+  const count = block || !source.blocks.length ? source.total : `${first + 1}–${end} / ${source.total}`;
+  dialog(t("sourceText"), `<p>${esc(p.title)}</p><p>${esc(t(source.kind))} · ${esc(t("sourceCount"))} ${count} ${external(source.url)}</p>
     ${source.blocks.length ? source.blocks.map(b => `<div class="source-block"><small>${esc(b.id)}</small><p>${esc(b.text)}</p></div>`).join("") : `<p>${esc(t("emptySource"))}</p>`}
-    <div class="modal-actions">${button(t("prev"),"left","paper","small",`data-id="${esc(id)}"`)}</div>`);
+    <div class="modal-actions">${button(t("prev"),"left","paper","small",`data-id="${esc(id)}"`)}
+    ${!block && first > 0 ? pageButton("previousBlocks","left",Math.max(0,first - 12)) : ""}
+    ${!block && end < source.total ? pageButton("nextBlocks","right",end) : ""}</div>`);
+  if (trigger) {
+    const heading = modal.querySelector("#modal-heading");
+    heading.tabIndex = -1;
+    heading.focus({preventScroll:true});
+  }
 }
 function openExcerpt(id) {
   const p = byId(id);
@@ -720,16 +824,16 @@ function openExcerpt(id) {
     ${labeled("sourceText","text",'required maxlength="260000" rows="8"',"","textarea")}
     ${formFooter(t("save"))}</form>`);
   bindForm("#excerpt-form", async data => {
-    await api("source",{paper:id,...data});
+    const saved = await api("source",{paper:id,...data});
     await load();
     openPaper(id);
-    announce(t("done"));
+    announceSaved(saved, t("done"));
   });
 }
 function openJournal() {
   const records = state.decisions.filter(d => byId(d.paper));
-  dialog(t("journal"),`<div class="dialog-table">${records.length ? records.map(d => `<button type="button" data-action="paper" data-id="${esc(d.paper)}" data-status="${esc(d.new_status)}"><span>${esc(byId(d.paper).title)}</span><small>${esc(t(d.new_status))}</small></button>`).join("") :
-    `<p>${esc(t("noJournal"))}</p>`}</div>${button(t("undo"),"undo","undo","",records.length ? "" : "disabled")}`);
+  dialog(t("journal"),`<div class="dialog-table">${records.length ? records.map(d => `<button type="button" data-action="paper" data-id="${esc(d.paper)}" data-status="${esc(d.new_status)}"><span>${esc(byId(d.paper).title)}</span><small>${esc(t(d.noteOnly ? "noteEdited" : d.new_status))}</small></button>`).join("") :
+    `<p>${esc(t("noJournal"))}</p>`}</div>${button(undoLabel(),"undo","undo","",records.length ? "" : "disabled")}`);
 }
 function openDiscovery(seed) {
   dialog(t("find"), `<form id="discover-form"><p>${esc(t("aboutSearch"))}</p>
@@ -752,11 +856,11 @@ function openManual() {
     ${labeled("abstractOptional","abstract",'maxlength="11000"',"","textarea")}
     ${formFooter(t("addPaper"))}</form>`);
   bindForm("#manual-form", async data => {
-    await api("papers",data);
+    const saved = await api("papers",data);
     modal.close();
     go("board");
     await load();
-    announce(t("done"));
+    announceSaved(saved,t("done"));
   });
 }
 function hostedModelNote() {
@@ -837,17 +941,39 @@ function routePanel(role, route) {
     <datalist id="models-${role}"></datalist>${iconButton(t("refreshModels"),"refresh","models",`data-role="${role}"`)}</div>
     <label class="form-label model-choice" hidden>${esc(t("modelCatalog"))}
       <select class="catalog-models"></select></label>
+    <label class="form-label reasoning-choice" hidden>${esc(t("reasoningEffort"))}
+      <select class="reasoning-effort"></select></label>
+    <small class="field-hint variant-hint" hidden></small>
     <div class="connection-line" aria-live="polite"><small class="catalog-state"></small><span class="cli-tools"></span></div></fieldset>`;
 }
 function getRoute(panel) {
   const provider = panel.querySelector(".provider").value;
   const model = panel.querySelector(".model").value.trim();
   const modelLabel = catalogLabels.get(panel)?.get(model);
+  const reasoningEffort = panel.querySelector(".reasoning-effort").value;
   return {provider, model, ...(modelLabel && modelLabel !== model ? {modelLabel} : {}),
     baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env").value.trim(),
+    ...(provider === "codex" && reasoningEffort ? {reasoningEffort} : {}),
     ...(provider === "opencode" ? {auth:panel.querySelector(".auth-mode").value} : {})};
 }
-function refreshRouteView(panel) {
+function renderModelSelection(panel, effort=panel.querySelector(".reasoning-effort").value) {
+  const {provider,model} = getRoute(panel);
+  const [base,variant] = provider === "opencode" ? model.split("#",2) : [model];
+  const catalog = panel.querySelector(".catalog-models");
+  if ([...catalog.options].some(option => option.value === model)) catalog.value = model;
+  else catalog.value = [...catalog.options].some(option => option.value === base) ? base : "";
+  const hint = panel.querySelector(".variant-hint");
+  hint.hidden = provider !== "opencode";
+  hint.textContent = variant ? t("openCodeVariant") + " · #" + variant : t("openCodeVariantHint");
+  panel.querySelector(".reasoning-choice").hidden = provider !== "codex";
+  const select = panel.querySelector(".reasoning-effort");
+  if (provider !== "codex") return select.replaceChildren();
+  const catalogInfo = catalogEfforts.get(panel);
+  const options = catalogInfo?.efforts[model || catalogInfo.defaultModel] ?? codexEfforts;
+  select.replaceChildren(new Option(t("reasoningDefault"),""), ...options.map(value => new Option(value,value)));
+  select.value = options.includes(effort) ? effort : "";
+}
+function refreshRouteView(panel, effort) {
   const {provider,auth} = getRoute(panel);
   const externalRoute = provider === "api" || localProviders.has(provider);
   panel.querySelector(".provider-logo").innerHTML = providerLogo(provider);
@@ -863,6 +989,8 @@ function refreshRouteView(panel) {
   panel.querySelector(".cli-tools").innerHTML = cliPickerButton(panel,provider);
   delete panel.dataset.auth;
   catalogRequests.delete(panel);
+  catalogEfforts.delete(panel);
+  renderModelSelection(panel,effort);
 }
 const connectionText = {
   account:"accountReady", configured:"configuredReady", local:"localReady", api:"apiReady",
@@ -922,7 +1050,8 @@ async function fetchModels(panel) {
     if (route.model && route.modelLabel && !labels.has(route.model)) labels.set(route.model,route.modelLabel);
     catalogLabels.set(panel,labels);
     if (result.defaultModel && !getRoute(panel).model) panel.querySelector(".model").placeholder = labels.get(result.defaultModel) || t("modelDefault");
-    select.value = result.models.includes(getRoute(panel).model) ? getRoute(panel).model : "";
+    catalogEfforts.set(panel,{efforts:result.reasoningEfforts || {}, defaultModel:result.defaultModel});
+    renderModelSelection(panel);
     panel.querySelector(".model-choice").hidden = result.models.length === 0;
     connectionStatus(panel,route,result);
   } catch (error) {
@@ -932,13 +1061,16 @@ async function fetchModels(panel) {
 function bindRoutePanels(current) {
   const panels = [...modal.querySelectorAll(".route-fields")];
   for (const panel of panels) {
-    refreshRouteView(panel);
     const saved = current[panel.dataset.role];
+    refreshRouteView(panel,saved?.reasoningEffort || "");
     if (saved?.model && saved.modelLabel) catalogLabels.set(panel,new Map([[saved.model,saved.modelLabel]]));
     const select = panel.querySelector(".catalog-models");
     const model = panel.querySelector(".model");
-    select.addEventListener("change", () => { if (select.value) model.value = select.value; });
-    model.addEventListener("input", () => { select.value = model.value; });
+    select.addEventListener("change", () => {
+      if (select.value) model.value = select.value;
+      renderModelSelection(panel);
+    });
+    model.addEventListener("input", () => renderModelSelection(panel));
     panel.querySelector(".provider").addEventListener("change", () => {
       const currentProvider = getRoute(panel).provider;
       const previous = current[panel.dataset.role]?.provider === currentProvider ? current[panel.dataset.role] : {};
@@ -949,7 +1081,7 @@ function bindRoutePanels(current) {
       panel.querySelector(".model").value = previous.model || "";
       panel.querySelector(".auth-mode").value = previous.auth || "account";
       panel.querySelector("datalist").replaceChildren();
-      refreshRouteView(panel);
+      refreshRouteView(panel,previous.reasoningEffort || "");
       fetchModels(panel);
     });
     panel.querySelector(".auth-mode").addEventListener("change", () => {
@@ -992,13 +1124,16 @@ function openSettings() {
     embedder.addEventListener("change",showHint);
     showHint();
   }
-  bindForm("#settings-form", async data => {
-    await api("settings",{...data, ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
+  bindForm("#settings-form", async (data, form) => {
+    const project = view.project;
+    const saved = await api("settings",{...data, ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
+    if (view.project !== project) return;
     view.answer = null;
     view.searchResult = null;
-    modal.close();
     await load();
-    announce(t("done"));
+    if (view.project !== project) return;
+    if (form.isConnected) modal.close();
+    announceSaved(saved,t("done"));
   });
 }
 
@@ -1174,10 +1309,11 @@ async function pollJobs() {
   await Promise.all([view.project,...batch].map(pollTopic));
 }
 async function undo() {
-  await api("undo",{});
+  const label = state.decisions[0]?.noteOnly ? t("noteUndone") : t("undo");
+  const saved = await api("undo",{});
   await load();
   if (modal.open) openJournal();
-  announce(t("undo"));
+  announceSaved(saved,label);
 }
 function applyTheme() {
   document.documentElement.dataset.theme = view.theme;
@@ -1235,6 +1371,7 @@ const actions = {
   },
   related:button => openDiscovery(button.dataset.id),
   "saved-source":button => openSavedSource(button.dataset.id,button.dataset.block,button.dataset.version), paste:button => openExcerpt(button.dataset.id),
+  "source-page":button => openSavedSource(button.dataset.id,null,button.dataset.version,Number(button.dataset.offset),button),
   import:async button => { await startJob("import",{paper:button.dataset.id},true); modal.close(); },
   "open-concept":button => go("index",button.dataset.id),
   "paper-node":button => selectPaper(button.dataset.id),

@@ -2,6 +2,7 @@ import {icon} from "./icons.js";
 
 const WIDTH = 880;
 const HEIGHT = 620;
+export const GRAPH_NODE_LIMIT = 125;
 
 export const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({
   "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;",
@@ -58,7 +59,7 @@ function label(title) {
 
 export function drawGraph(nodes, edges, kind, translations) {
   if (!nodes.length) return `<div class="graph-empty">${esc(translations.noGraph)}</div>`;
-  const display = nodes.slice(0, 125);
+  const display = nodes.slice(0, GRAPH_NODE_LIMIT);
   const coords = layout(display, edges);
   const degree = new Map();
   for (const e of edges) {
@@ -75,13 +76,16 @@ export function drawGraph(nodes, edges, kind, translations) {
   const points = display.map(n => {
     const {x,y} = coords.get(n.id), r = Math.min(12, 6 + (degree.get(n.id) || 0) * .68);
     return `<g class="graph-node" role="button" tabindex="0" aria-label="${esc(n.title)}" aria-pressed="false" data-node="${esc(n.id)}" data-status="${esc(n.status)}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})">
-      <title>${esc(n.title)}${n.year ? " · " + esc(n.year) : ""}</title><circle fill="transparent" r="22"/><circle class="node-dot" r="${r}"/>
+      <title>${esc(n.title)}${n.year ? " · " + esc(n.year) : ""}</title><circle class="node-hit" fill="transparent" r="22" vector-effect="non-scaling-stroke"/><circle class="node-dot" r="${r}"/>
       <text class="node-label" x="0" y="${r + 15}" text-anchor="middle">${esc(label(n.label || n.title))}</text></g>`;
   }).join("");
   const legend = kind === "papers" ? `<div class="graph-legend"><span><b></b>${esc(translations.graphCites)}</span><span><b class="dashed"></b>${esc(translations.graphRelated)}</span></div>` : "";
-  return `<svg id="network" viewBox="0 0 ${WIDTH} ${HEIGHT}" aria-label="${esc(kind === "papers" ? translations.paperGraph : translations.knowledge)}">
+  const heading = {papers:translations.paperGraph,terms:translations.termGraph}[kind] || translations.knowledge;
+  const graphClass = display.length > 38 ? "dense-graph" : kind === "terms" ? "term-graph" : "";
+  return `<svg id="network" class="${graphClass}" viewBox="0 0 ${WIDTH} ${HEIGHT}" aria-label="${esc(heading)}">
     <defs><marker id="arrival" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1l5 3-5 3" fill="none" stroke="var(--positive)" stroke-width="1"/></marker></defs>
     <g>${lines}</g><g>${points}</g></svg>
+    <button type="button" class="icon-btn graph-pan" aria-pressed="false" title="${esc(translations.panGraph)}" aria-label="${esc(translations.panGraph)}">${icon("logo",16)}</button>
     <div class="graph-zoom"><button type="button" class="icon-btn" data-zoom="in" title="${esc(translations.zoomIn)}" aria-label="${esc(translations.zoomIn)}">${icon("plus",16)}</button><button type="button" class="icon-btn" data-zoom="out" title="${esc(translations.zoomOut)}" aria-label="${esc(translations.zoomOut)}">${icon("minus",16)}</button><button type="button" class="icon-btn" data-zoom="reset" title="${esc(translations.resetZoom)}" aria-label="${esc(translations.resetZoom)}">${icon("refresh",16)}</button></div>${legend}`;
 }
 
@@ -105,15 +109,21 @@ export function bindGraph(root, select, camera) {
     show();
   }
   show();
-  root.querySelectorAll("[data-zoom]").forEach(b => b.addEventListener("click", () =>
-    zoom(({in:1.26,out:1/1.26,reset:0})[b.dataset.zoom])));
+  root.querySelectorAll("[data-zoom]").forEach(b => b.addEventListener("click", () => {
+    zoom(({in:1.26,out:1/1.26,reset:0})[b.dataset.zoom]);
+  }));
+  root.querySelector(".graph-pan").addEventListener("click", event => {
+    const active = svg.classList.toggle("touch-pan");
+    event.currentTarget.setAttribute("aria-pressed", String(active));
+  });
   svg.addEventListener("wheel", event => {
     if (!event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
     zoom(event.deltaY < 0 ? 1.15 : 1 / 1.15);
   }, {passive:false});
   svg.addEventListener("pointerdown", event => {
-    if (event.button !== 0 || event.target.closest("[data-node]")) return;
+    if (event.button !== 0 || event.target.closest("[data-node]") ||
+        (event.pointerType === "touch" && !svg.classList.contains("touch-pan"))) return;
     pan = {x:event.clientX,y:event.clientY,id:event.pointerId};
     captured = true;
     svg.setPointerCapture(event.pointerId);

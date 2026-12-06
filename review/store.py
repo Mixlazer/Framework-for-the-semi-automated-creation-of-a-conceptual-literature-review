@@ -127,9 +127,10 @@ class Store:
             )
         ]
         decisions = [
-            dict(row)
+            dict(row, noteOnly=bool(row["noteOnly"]))
             for row in db.execute(
-                "SELECT paper,new_status,created FROM decisions WHERE project=? AND undone=0 ORDER BY id DESC LIMIT 300",
+                "SELECT paper,new_status,created,old_status=new_status AS noteOnly "
+                "FROM decisions WHERE project=? AND undone=0 ORDER BY id DESC LIMIT 300",
                 (project,),
             )
         ]
@@ -156,16 +157,11 @@ class Store:
         aliases = identifiers(paper)
         target_id = paper["id"]
         existing = db.execute("SELECT id,data,status FROM papers WHERE project=?", (project,)).fetchall()
-        title_key = normalize_title(paper["title"])
         old, status = {}, paper.get("status", "inbox")
         for row in existing:
             candidate = json.loads(row["data"])
             previous = identifiers(candidate)
-            if (
-                row["id"] == target_id
-                or aliases & previous
-                or (title_key and normalize_title(candidate["title"]) == title_key)
-            ):
+            if row["id"] == target_id or aliases & previous:
                 target_id, old, status = row["id"], candidate, row["status"]
                 break
         merged = {
@@ -289,10 +285,6 @@ def identifiers(paper):
         for key in ("doi", "arxiv", "openalex", "s2")
         if paper.get(key)
     }
-
-
-def normalize_title(title):
-    return re.sub(r"[\W_]+", "", title.casefold())
 
 
 def source_blocks(text):

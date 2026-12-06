@@ -159,15 +159,23 @@ export async function retrieval(db,state,query) {
     }
   }
   const ranked=[...scores].sort((a,b)=>b[1]-a[1]).slice(0,12);
-  const matches=[],citations=[],seen=new Set();
+  const matches=[],citations=[];
   for (const [key] of ranked) {
     const {search:_, evidence, ...result}=docs.get(key);
     matches.push({...result,via:via.get(key)||null});
     for (const record of evidence) {
-      const ident=[record.paper,record.block,record.claim].join("\u0000");
-      if (seen.has(ident)||citations.length>=14) continue;
-      seen.add(ident);
-      citations.push({...record,n:citations.length+1,title:papers.get(record.paper).title});
+      const duplicate=citations.findIndex(previous=>{
+        if (previous.paper!==record.paper || previous.block!==record.block || previous.sourceVersion!==record.sourceVersion) return false;
+        if (previous.claim===record.claim && (record.claim || previous.quote===record.quote)) return true;
+        if (!record.block || !record.sourceVersion || Boolean(previous.claim)===Boolean(record.claim)) return false;
+        const left=new Set(tokens(record.quote||"")), right=new Set(tokens(previous.quote||""));
+        const shared=[...left].filter(word=>right.has(word)).length;
+        return shared>0 && (shared===left.size && shared===right.size || shared>=Math.max(3,.75*Math.min(left.size,right.size)));
+      });
+      const title=papers.get(record.paper).title;
+      if (duplicate>=0) {
+        if (record.claim && !citations[duplicate].claim) citations[duplicate]={...record,n:citations[duplicate].n,title};
+      } else if (citations.length<14) citations.push({...record,n:citations.length+1,title});
     }
   }
   return {matches,citations,method:"lexical+graph",warning:null};

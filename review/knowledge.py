@@ -524,14 +524,31 @@ def graph_search(query, config, review, papers, links, sources=None):
             if context_score > combined.get(b, 0):
                 combined[b], via[b] = context_score, a
     matches, citations = [], []
-    seen = set()
 
     def cite(evidence):
-        key = (evidence["paper"], evidence.get("block"), evidence.get("claim"))
-        if key not in seen and len(citations) < 14:
-            seen.add(key)
-            p = allowed[evidence["paper"]]
-            citations.append({**evidence, "n": len(citations) + 1, "title": p["title"]})
+        anchor = (evidence["paper"], evidence.get("block"), evidence.get("sourceVersion"))
+        claim = evidence.get("claim")
+        title = allowed[evidence["paper"]]["title"]
+        for i, existing in enumerate(citations):
+            if anchor != (existing["paper"], existing.get("block"), existing.get("sourceVersion")):
+                continue
+            previous = existing.get("claim")
+            if claim == previous and (claim or existing.get("quote") == evidence.get("quote")):
+                return
+            if anchor[1] and anchor[2] and bool(claim) != bool(previous):
+                left = set(terms(evidence.get("quote") or ""))
+                right = set(terms(existing.get("quote") or ""))
+                shared = len(left & right)
+                if (
+                    left
+                    and right
+                    and (left == right or shared >= max(3, 0.75 * min(len(left), len(right))))
+                ):
+                    if claim:
+                        citations[i] = {**evidence, "n": existing["n"], "title": title}
+                    return
+        if len(citations) < 14:
+            citations.append({**evidence, "n": len(citations) + 1, "title": title})
 
     for key in sorted(combined, key=lambda key: (-combined[key], key))[:12]:
         if key.startswith("concept:"):

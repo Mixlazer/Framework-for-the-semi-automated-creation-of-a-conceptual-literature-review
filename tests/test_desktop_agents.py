@@ -55,6 +55,10 @@ if sys.argv[1:] == ["--version"]:
 if sys.argv[1] == "exec":
     assert sys.argv[sys.argv.index("--model") + 1] == "codex-second"
     assert sys.stdin.buffer.read().decode("utf-8") == "Review"
+    effort = os.environ.get("FIXTURE_CODEX_EFFORT")
+    assert [a for a in sys.argv if a.startswith("model_reasoning_effort=")] == (
+        ["model_reasoning_effort=" + json.dumps(effort)] if effort else []
+    )
     print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
     raise SystemExit
 assert sys.argv[1] == "app-server"
@@ -90,7 +94,9 @@ for line in sys.stdin.buffer:
                               {"id":"hidden-model","hidden":True}],"nextCursor":"next-page"}
         else:
             assert request["params"]["cursor"] == "next-page"
-            result = {"data":[None,{"model":"codex-second"},{"id":"placeholder"}],"nextCursor":None}
+            result = {"data":[None,{"model":"codex-second","defaultReasoningEffort":"medium",
+                "supportedReasoningEfforts":[{"reasoningEffort":"medium"},{"reasoningEffort":"high"}]},
+                {"id":"placeholder"}],"nextCursor":None}
     else:
         raise AssertionError(method)
     reply = {"error":error} if error else {"result":result}
@@ -209,9 +215,15 @@ class Agents(unittest.TestCase):
                 self.assertEqual(result["version"], "0.172.0")
                 self.assertEqual(result["modelLabels"]["codex-first"], "First model")
                 self.assertEqual(result["defaultModel"], "codex-first")
+                self.assertEqual(result["reasoningEfforts"]["codex-second"], ["medium", "high"])
                 with patch.dict(os.environ, {"FIXTURE_CODEX_OVERRIDE": "1"}):
                     self.assertEqual(providers.catalog(route)["models"], [])
                 self.assertEqual(providers.run_model({**route, "model": "codex-second"}, "Review"), "ok")
+                with patch.dict(os.environ, {"FIXTURE_CODEX_EFFORT": "high"}):
+                    explicit = {**route, "model": "codex-second", "reasoningEffort": "high"}
+                    self.assertEqual(providers.run_model(explicit, "Review"), "ok")
+                with self.assertRaises(ValueError):
+                    providers.validate_route({**route, "reasoningEffort": "invalid"})
                 for kind, expected in (("apiKey", "other_account"), ("", "login_required")):
                     with patch.dict(os.environ, {"FIXTURE_CODEX_ACCOUNT": kind}):
                         options = providers.catalog(route)

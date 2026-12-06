@@ -79,6 +79,9 @@ def validate_route(raw):
     model = str(raw.get("model", "")).strip()
     if model and not agents.MODEL_ID.fullmatch(model):
         raise ValueError("Invalid model ID")
+    effort = raw.get("reasoningEffort", "") if provider == "codex" else ""
+    if not isinstance(effort, str) or (effort and effort not in agents.REASONING_EFFORTS):
+        raise ValueError("Invalid reasoning effort")
     label = str(raw.get("modelLabel", "")).strip()[:120]
     key_env = str(raw.get("keyEnv", "")).strip()
     if key_env and not ENV_KEY.fullmatch(key_env):
@@ -90,6 +93,7 @@ def validate_route(raw):
     return {
         "provider": provider,
         "model": model,
+        **({"reasoningEffort": effort} if effort else {}),
         **({"modelLabel": label} if model and label else {}),
         **({"auth": auth} if provider == "opencode" else {}),
         "baseUrl": base_url,

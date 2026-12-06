@@ -31,6 +31,7 @@ RESEARCH_PROVIDERS = {"codex", "claude", "antigravity", "opencode", *LOCAL_RUNTI
 LITERATURE_SERVER = "revision_literature"
 LITERATURE_TOOLS = ("search_papers", "trace_citations")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+,=\[\]\-]{0,180}(?:#[A-Za-z0-9_-]{1,28})?")
+REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
 ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 VERSION = re.compile(r"\bv?(\d+\.\d+(?:\.\d+){0,3}(?:[-+][A-Za-z0-9.-]+)?)\b", re.I)
 CODEX_LOCK = Lock()
@@ -564,6 +565,7 @@ def codex_status(agent, cwd, env, *, details):
             cursor = None
             seen = set()
             labels = {}
+            efforts = {}
             while True:
                 result = request("model/list", {"cursor": cursor, "limit": 100, "includeHidden": False})
                 items = result.get("data")
@@ -580,10 +582,21 @@ def codex_status(agent, cwd, env, *, details):
                         )
                         if item.get("isDefault") is True:
                             details["defaultModel"] = model
+                        if isinstance(options := item.get("supportedReasoningEfforts"), list):
+                            efforts[model] = list(
+                                dict.fromkeys(
+                                    option["reasoningEffort"]
+                                    for option in options
+                                    if isinstance(option, dict)
+                                    and isinstance(option.get("reasoningEffort"), str)
+                                    and option["reasoningEffort"] in REASONING_EFFORTS
+                                )
+                            )
                 cursor = result.get("nextCursor")
                 if cursor is None:
                     choices = list(labels)
                     details["modelLabels"] = labels
+                    details["reasoningEfforts"] = efforts
                     return "account", choices, "catalog" if choices else "unavailable"
                 if not isinstance(cursor, str) or not cursor or cursor in seen:
                     raise ProviderError("Codex returned an invalid model cursor", "catalog_unavailable")
@@ -794,7 +807,7 @@ class CliSession:
             "catalog" if choices else "unavailable",
         )
 
-    def submit(self, provider, model, prompt, *, local=None, literature_url=None, ready=None):
+    def submit(self, provider, model, prompt, *, local=None, literature_url=None, ready=None, effort=""):
         if provider in LOCAL_RUNTIMES:
             self.check_version()
         else:
@@ -812,10 +825,10 @@ class CliSession:
             ready()
         model_args = ("--model", model) if model else ()
         if provider == "codex":
-            mcp_args = []
+            config_args = ["-c", "model_reasoning_effort=" + json.dumps(effort)] if effort else []
             if literature_url:
                 prefix = f"mcp_servers.{LITERATURE_SERVER}"
-                mcp_args = [
+                config_args += [
                     "-c",
                     f"{prefix}.url={dumps(literature_url)}",
                     "-c",
@@ -842,7 +855,7 @@ class CliSession:
                     "-c",
                     "sqlite_home=" + json.dumps(sqlite_home),
                     "--json",
-                    *mcp_args,
+                    *config_args,
                     *model_args,
                     "-",
                     input_text=prompt,
@@ -1083,7 +1096,13 @@ def run_agent(route, prompt, *, cwd=None, local=None, timeout=None, literature_u
             timeout=timeout or 180,
         )
         output = session.submit(
-            provider, model, prompt, local=local, literature_url=literature_url, ready=ready
+            provider,
+            model,
+            prompt,
+            local=local,
+            literature_url=literature_url,
+            ready=ready,
+            effort=route.get("reasoningEffort", ""),
         )
         answer = normalized_output(output, provider)
     if not answer.strip():

@@ -93,6 +93,8 @@ async function waitJob(project,job,owner) {
 try {
   await test("serves real assets and protects per-owner records and write routes",async()=>{
     assert.match(await (await request("/",{owner:null})).text(),/app.js/);
+    assert.equal((await request("/icons/revision.svg",{owner:null})).status,200);
+    assert.equal((await request("/selection-terms.js",{owner:null})).status,200);
     const css=await request("/styles.css",{owner:null});
     assert.equal(css.headers.get("X-Content-Type-Options"),"nosniff");
     assert.match(await css.text(),/mobile-decisions/);
@@ -109,6 +111,27 @@ try {
     const routes=a.capabilities;
     assert.equal(routes.nativeAgents,false);
     assert.deepEqual(routes.embeddings,["lexical"]);
+  });
+
+  await test("keeps distinct same-title works and lets editors page a pinned source",async()=>{
+    const {id:project}=await post("projects",{language:"ru",title:"Regression review"});
+    const a=await post("papers",{project,title:"Shared title",identifier:"https://example.test/a"});
+    const b=await post("papers",{project,title:"Shared title",identifier:"https://example.test/b"});
+    assert.notEqual(a.id,b.id);
+    await post("decision",{project,paper:a.id,status:"inbox",note:"Editorial note"});
+    assert.equal((await state(project)).decisions[0].noteOnly,true);
+    const text=Array.from({length:20},(_,i)=>`Passage ${i+1}`).join("\n\n");
+    await post("source",{project,paper:a.id,text,url:"https://example.test/a"});
+    const route=`/api/source?project=${project}&paper=${a.id}`;
+    const first=await data(route);
+    await post("source",{project,paper:a.id,text:"Second revision",url:"https://example.test/a"});
+    const last=await data(`${route}&offset=12&version=${first.version}`);
+    assert.equal(last.offset,12);
+    assert.equal(last.total,20);
+    assert.equal(last.blocks.at(-1).text,"Passage 20");
+    const invalid=await request("/api/papers",{body:{project,identifier:"invalid publication identifier",title:"Invalid"}});
+    assert.equal(invalid.status,400);
+    assert.equal((await invalid.json()).code,"invalid_paper_identifier");
   });
 
   await test("preserves concurrent decisions, undo, source versions and graph retrieval",async()=>{
@@ -161,6 +184,7 @@ try {
     assert.ok(searchResults.citations.length);
     const requested=await post("jobs",{project,kind:"answer",q:"свидетельство"});
     assert.equal((await waitJob(project,requested.id)).data.answer,"Проверяемое свидетельство [1]");
+    assert.equal((await state(project)).lastAnswer.answer,"Проверяемое свидетельство [1]");
     assert.ok(observed.some(x=>x.model==="find"&&x.prompt.includes("bibliographic searches")));
     assert.ok(observed.some(x=>x.model==="audit"&&x.prompt.includes("remove overstatements")));
     const exportText=await (await request("/api/export?project="+project)).text();
@@ -168,6 +192,7 @@ try {
     assert.match(exportText,/2305\.14325v2#methods/);
     await post("settings",{project,language:"en",search,verify,embedding:"lexical"});
     assert.equal((await state(project)).review,null);
+    assert.equal((await state(project)).lastAnswer,null);
     const rebuild=await post("jobs",{project,kind:"build"});
     assert.equal((await waitJob(project,rebuild.id)).state,"done");
     assert.equal((await state(project)).review.title,"Verified evidence");

@@ -4,9 +4,10 @@ export const corpus = new Set(["include", "external"]);
 export const statuses = new Set(["inbox", ...corpus,"exclude","later"]);
 
 export class Problem extends Error {
-  constructor(message, status=400) {
+  constructor(message, status=400, code) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -89,14 +90,9 @@ function ids(item) {
   return [...new Set([item.id,item.doi?.toLowerCase(),item.arxiv?.replace(/v\d+$/i,""),item.openalex,item.s2].filter(Boolean))];
 }
 
-function titleKey(text) {
-  return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,"");
-}
-
 export function putPaper(state, paper) {
   const aliases = ids(paper);
-  const title = titleKey(paper.title);
-  const position = state.papers.findIndex(p => ids(p).some(a => aliases.includes(a)) || (title && titleKey(p.title) === title));
+  const position = state.papers.findIndex(p => ids(p).some(a => aliases.includes(a)));
   if (position === -1) {
     if (state.papers.length >= 400) throw new Problem("The project has reached its 400-publication limit", 413);
     state.papers.push({...paper,status:"inbox",note:""});
