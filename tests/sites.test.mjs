@@ -4,7 +4,7 @@ import {Miniflare} from "miniflare";
 import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
-import {claimsFrom,groundedAnswer} from "../sites/knowledge.mjs";
+import {auditReview,claimsFrom,groundedAnswer} from "../sites/knowledge.mjs";
 import {parseAtom} from "../sites/scholar.mjs";
 
 await import("../scripts/build-sites.mjs");
@@ -48,15 +48,20 @@ const mf = new Miniflare({
       if (prompt.includes("bibliographic searches")) obj={queries:["debate evidence"]};
       else if (prompt.includes("Rank by relevance")) obj={papers:context.papers.map(p=>({id:p.id,summary:output,reason:output}))};
       else if (prompt.includes("Extract at most")) obj={claims:[
-        {block:context.blocks[0].id,quote,claim:output,limits:output},
+        {block:context.blocks[0].id,quote,claim:output,limits:output,
+          triple:{subject:"experiment",subjectType:"study",relation:"measures",object:"evidence",objectType:"result"}},
         {block:context.blocks[0].id,quote:"This made up fragment should be rejected",claim:"fabrication"},
       ]};
       else if (prompt.includes("Independently assess")) obj={verdicts:context.claims.map(c=>({id:c.id,status:"supported",reason:output}))};
       else if (prompt.includes("stable ASCII slug")) obj={title:output,intro:output,concepts:[
-        {id:"verification",title:output,definition:output,claims:[context.claims[0].id]},
+        {id:"verification",title:output,definition:output,classId:"study",claims:[context.claims[0].id]},
+        {id:"measurement",title:"Measurement",definition:"Observed evidence",classId:"result",claims:[context.claims[0].id]},
         {id:"unverified",title:"Unverified",definition:"Invented",claims:["missing"]},
-      ],edges:[]};
-      else if (prompt.includes("remove overstatements")) obj={concepts:["verification"],edges:[],intro:output};
+      ],types:[{id:"research",label:"Research"},{id:"study",label:"Study",parent:"research"},{id:"result",label:"Result"}],
+      edges:[{source:"verification",target:"measurement",predicate:"measures",label:"measures",claims:[context.claims[0].id]}]};
+      else if (prompt.includes("remove overstatements")) obj={concepts:["verification","measurement"],
+        types:["research","study","result"],parents:[{child:"study",parent:"research"}],
+        edges:context.edges.map(({source,target,predicate})=>({source,target,predicate})),intro:output};
       else obj={answer:output+" [1]",citations:[1]};
       return Response.json({choices:[{message:{content:JSON.stringify(obj)}}]});
     }
@@ -174,7 +179,9 @@ try {
     assert.equal(built.state,"done",JSON.stringify(built));
     const review=(await state(project)).review;
     assert.equal(review.title,"Проверяемое свидетельство");
-    assert.equal(review.concepts.length,1);
+    assert.equal(review.concepts.length,2);
+    assert.equal(review.ontology.types.find(type=>type.id==="study").parent,"research");
+    assert.deepEqual(review.ontology.signatures,[{predicate:"measures",label:"measures",domain:"study",range:"result",support:1,confidence:1}]);
     const evidence=review.concepts[0].evidence[0];
     assert.equal(evidence.kind,"fulltext");
     assert.equal(evidence.quote,quote);
@@ -187,9 +194,11 @@ try {
     assert.equal((await state(project)).lastAnswer.answer,"Проверяемое свидетельство [1]");
     assert.ok(observed.some(x=>x.model==="find"&&x.prompt.includes("bibliographic searches")));
     assert.ok(observed.some(x=>x.model==="audit"&&x.prompt.includes("remove overstatements")));
+    assert.ok(observed.some(x=>x.context.argumentProfiles?.study?.["subject: measures"]===1));
     const exportText=await (await request("/api/export?project="+project)).text();
     assert.match(exportText,/## Проверяемое свидетельство/);
     assert.match(exportText,/2305\.14325v2#methods/);
+    assert.match(exportText,/## Онтология/);
     await post("settings",{project,language:"en",search,verify,embedding:"lexical"});
     assert.equal((await state(project)).review,null);
     assert.equal((await state(project)).lastAnswer,null);
@@ -209,6 +218,15 @@ try {
     assert.deepEqual(claimsFrom({claims:[{block:"p1",quote:"fabricated claim that is unsupported",claim:"Invented"}]},item,source),[]);
     assert.throws(()=>groundedAnswer({answer:"Fabricated [2]",citations:[2]},{citations:[{n:1}]}));
     assert.throws(()=>groundedAnswer({answer:"Uncited fabrication",citations:[]},{citations:[{n:1}]}));
+    const concepts=[{id:"s",classId:"type"},{id:"t",classId:"type"}];
+    const endpoints={source:"s",target:"t"};
+    const typed={...endpoints,predicate:"measures",label:"Measures"};
+    const review={concepts,types:[{id:"type",label:"Type"}],edges:[typed]};
+    const audit={concepts:["s","t"],types:["type"],edges:[endpoints]};
+    assert.equal(auditReview(structuredClone(review),audit).edges.length,1);
+    review.edges.push({...typed,predicate:"supports"});
+    assert.deepEqual(auditReview(structuredClone(review),audit).edges,[]);
+    assert.deepEqual(auditReview(review,{...audit,edges:[typed]}).edges,[typed]);
     const rejected=await request("/api/settings",{body:{project:1,language:"en",search:{
       provider:"api",model:"m",baseUrl:"https://untrusted-domain.invalid",keyEnv:"REVIEW_FIXTURE_API_KEY"}}});
     assert.equal(rejected.status,400);

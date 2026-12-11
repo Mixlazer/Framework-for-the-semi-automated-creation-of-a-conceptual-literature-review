@@ -8,6 +8,14 @@ from collections import Counter, defaultdict
 from . import providers
 from .embeddings import MODELS as EMBEDDERS
 from .embeddings import embed
+from .ontology import (
+    argument_profiles,
+    finish_ontology,
+    ontology_markdown,
+    proposed_types,
+    slug,
+    typed_triplet,
+)
 
 SEMANTIC_FLOORS = {"e5": 0.55, "minilm": 0.25, "frida": 0.15}
 
@@ -68,8 +76,8 @@ PROMPTS = {
     "rank": """Rank bibliographic candidates against the project question, starting with the most relevant. Emit {"papers":[{"id":"known ID","summary":"one bounded sentence based on provided metadata","reason":"how it relates and any uncertainty","relevance":0.0}]}. Include only listed IDs, never invent a title, result or reference. If all you see is a title, describe the apparent subject and mark uncertainty.""",
     "extract": """Extract at most three auditable claims relevant to the project question. Emit {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt in its original language, 4 to 25 words","claim":"bounded interpretation in the requested language","limits":"conditions or uncertainty","type":"finding|hypothesis|definition"}]}. Preserve numerical denominators, comparisons and qualifications. If no claim is supported return an empty list.""",
     "verify": """Read each quote in its supplied source block. Independently check whether the statement is supported in context and whether the conditions were kept. Emit {"verdicts":[{"id":"known ID","status":"supported|uncertain|rejected","reason":"brief rationale"}]}. Use uncertain if the source cannot justify the scope; do not infer missing results.""",
-    "synthesize": """Build a conceptual review from the verified claims. Emit {"title":"localized title","intro":"careful synthesis","concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"localized definition within the evidence","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","label":"localized relation","claims":["known claim ID"]}]}. Prefer a small number of concepts that connect at least two works when evidence allows. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope and label semantic relationships carefully. Do not invent IDs, facts or citations.""",
-    "audit": """Review the synthesized concepts and relationship labels against the provided evidence and its limits. Return {"concepts":["supported concept ID"],"edges":[{"source":"supported source ID","target":"supported target ID"}],"intro":"supported synthesis only"}. Omit concepts and relations that go beyond their cited evidence. Do not silently convert conjecture into findings.""",
+    "synthesize": """Build a conceptual review from the verified claims. Emit {"title":"localized title","intro":"careful synthesis","types":[{"id":"class slug","label":"localized type","parent":null}],"concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"localized definition within the evidence","classId":"class slug","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","predicate":"relation slug","label":"localized relation","claims":["known typed claim ID"]}]}. For each relevant verified triple, cite its claim on both endpoint concepts and its edge. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope. Do not invent facts or citations.""",
+    "audit": """Review the synthesized concepts and relationship labels against the provided evidence and its limits. Return {"concepts":["supported concept ID"],"types":["approved class slug"],"parents":[{"child":"class slug","parent":"immediate superclass slug"}],"edges":[{"source":"supported source ID","target":"supported target ID","predicate":"exact predicate slug"}],"intro":"supported synthesis only"}. For each supported edge, copy the identifiers including predicate from the provided edge. Omit unsupported claims or relations. Do not convert conjecture into findings.""",
     "answer": """Answer the question using the retrieved evidence in the requested language. Emit {"answer":"brief answer with citation markers [1], [2] for substantive claims","citations":[1,2],"insufficient":false}. Use only the numbered citations supplied. If evidence is insufficient set insufficient to true and return an empty citations list. Distinguish a supported source quote from an editorial summary.""",
 }
 
@@ -213,6 +221,7 @@ def validated_claims(raw, paper, source):
                 "limits": string(row.get("limits"), 360),
                 "sourceText": block["text"][:2400],
                 "type": string(row.get("type"), 26),
+                **({"triple": triple} if (triple := typed_triplet(row.get("triple"))) else {}),
             }
         )
     return claims[:3]
@@ -220,6 +229,7 @@ def validated_claims(raw, paper, source):
 
 def generated_review(out, claims, config):
     evidence = {c["id"]: c for c in claims}
+    types = proposed_types(out.get("types"))
     concepts, edges, known = [], [], set()
     for row in rows(out, "concepts")[:22]:
         ident, title, definition = (
@@ -252,6 +262,7 @@ def generated_review(out, claims, config):
                 if isinstance(aliases, list)
                 else [],
                 "evidence": confirmed,
+                **({"classId": class_id} if (class_id := slug(row.get("classId"))) in types else {}),
             }
         )
     anchors = {c["id"]: {e["id"] for e in c["evidence"]} for c in concepts}
@@ -259,6 +270,7 @@ def generated_review(out, claims, config):
     for row in rows(out, "edges")[:40]:
         a, b = string(row.get("source"), 80), string(row.get("target"), 80)
         label, refs = string(row.get("label"), 120), row.get("claims", [])
+        predicate = slug(row.get("predicate"))
         valid_ids = (
             [k for k in refs if isinstance(k, str) and k in evidence] if isinstance(refs, list) else []
         )
@@ -267,12 +279,27 @@ def generated_review(out, claims, config):
             and b in known
             and a != b
             and label
-            and (a, b) not in seen_edges
+            and (a, b, predicate) not in seen_edges
             and anchors[a].intersection(valid_ids)
             and anchors[b].intersection(valid_ids)
         ):
-            seen_edges.add((a, b))
-            edges.append({"source": a, "target": b, "label": label, "claims": valid_ids})
+            if predicate:
+                shared = anchors[a] & anchors[b]
+                valid_ids = list(
+                    dict.fromkeys(k for k in valid_ids if k in shared and evidence[k].get("triple"))
+                )
+                if not valid_ids:
+                    continue
+            seen_edges.add((a, b, predicate))
+            edges.append(
+                {
+                    "source": a,
+                    "target": b,
+                    "label": label,
+                    "claims": valid_ids,
+                    **({"predicate": predicate} if predicate else {}),
+                }
+            )
     if not concepts:
         raise providers.ProviderError("The model produced no evidence-linked concepts")
     return {
@@ -280,6 +307,7 @@ def generated_review(out, claims, config):
         "intro": string(out.get("intro"), 2400),
         "concepts": concepts,
         "edges": edges,
+        **({"types": list(types.values())} if types else {}),
     }
 
 
@@ -297,7 +325,8 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
         blocks = selected_blocks(source["blocks"], question)
         out = providers.generate(
             extract_route,
-            PROMPTS["extract"],
+            PROMPTS["extract"] + " For each explicitly stated relation also emit triple with string fields "
+            "subject, subjectType, relation, object, objectType. Omit triple for standalone claims.",
             {"question": question, "title": paper["title"], "sourceKind": source["kind"], "blocks": blocks},
             language,
             cwd=config.get("workspace"),
@@ -313,7 +342,12 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     for start in range(0, len(claims), 9):
         batch = claims[start : start + 9]
         out = providers.generate(
-            verify_route, PROMPTS["verify"], {"claims": batch}, language, cwd=config.get("workspace")
+            verify_route,
+            PROMPTS["verify"] + " A claim with a triple is supported only if its predicate, orientation "
+            "and both typed endpoints are supported by the source.",
+            {"claims": batch},
+            language,
+            cwd=config.get("workspace"),
         )
         allowed = {claim["id"] for claim in batch}
         for row in rows(out, "verdicts"):
@@ -332,8 +366,15 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     progress("synthesize", 88)
     out = providers.generate(
         verify_route,
-        PROMPTS["synthesize"],
-        {"question": question, "claims": accepted},
+        PROMPTS["synthesize"]
+        + " Induce an ontology: add types [{id,label,parent}] with stable ASCII slugs "
+        "and a single immediate superclass or null. Add classId to typed concepts. Merge equivalent "
+        "types and same-meaning entities within compatible classes; keep homonyms of different classes distinct. "
+        "Use canonical predicate slugs on edges, normalize equivalent and inverse formulations to one direction, "
+        "and cite the specific verified typed triplet attached to both endpoint concepts. "
+        "Use relation-argument profiles to prioritize candidate superclass links; similar profiles alone do not prove "
+        "subsumption. Unrelated concepts can remain without edges. Do not equate co-occurrence with a semantic relation.",
+        {"question": question, "claims": accepted, "argumentProfiles": argument_profiles(accepted)},
         language,
         cwd=config.get("workspace"),
     )
@@ -341,25 +382,40 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     progress("audit", 95)
     audit = providers.generate(
         verify_route,
-        PROMPTS["audit"],
-        {"concepts": review["concepts"], "edges": review["edges"], "intro": review["intro"]},
+        PROMPTS["audit"] + " Echo the predicate slug on each accepted typed edge. Verify each relation and "
+        "its direction using the cited triplets. Return approved type IDs in types and approved immediate "
+        "subclass links in parents [{child,parent}]. Reject a typed concept when its class assignment is unsupported.",
+        {
+            "concepts": review["concepts"],
+            "edges": review["edges"],
+            "intro": review["intro"],
+            "types": review.get("types", []),
+        },
         language,
         cwd=config.get("workspace"),
     )
     accepted_ids = audit.get("concepts", [])
     kept = {i for i in accepted_ids if isinstance(i, str)} if isinstance(accepted_ids, list) else set()
     edges = {
-        (string(edge.get("source"), 80), string(edge.get("target"), 80)) for edge in rows(audit, "edges")
+        (string(edge.get("source"), 80), string(edge.get("target"), 80), slug(edge.get("predicate")))
+        for edge in rows(audit, "edges")
     }
+    pair_counts = Counter((edge["source"], edge["target"]) for edge in review["edges"])
     review["concepts"] = [c for c in review["concepts"] if c["id"] in kept]
     review["edges"] = [
         e
         for e in review["edges"]
-        if e["source"] in kept and e["target"] in kept and (e["source"], e["target"]) in edges
+        if e["source"] in kept
+        and e["target"] in kept
+        and (
+            (e["source"], e["target"], e.get("predicate", "")) in edges
+            or ((e["source"], e["target"], "") in edges and pair_counts[e["source"], e["target"]] == 1)
+        )
     ]
     review["intro"] = string(audit.get("intro"), 2400)
     if not review["concepts"]:
         raise providers.ProviderError("The audit could not confirm any synthesized concept")
+    finish_ontology(review, audit)
     review.update(
         origin="model",
         notes=unresolved,
@@ -419,6 +475,8 @@ def export_index(config, review, papers):
                     if evidence.get("limits"):
                         text.append(f"  - {evidence['limits']}")
             text.append("")
+    if review:
+        text.extend(ontology_markdown(review, ru))
     text.extend(["## " + heading, ""])
     for p in allowed.values():
         text.append(
@@ -451,7 +509,19 @@ def graph_search(query, config, review, papers, links, sources=None):
                 adjacent[e["paper"]].add(key)
     for edge in (review or {}).get("edges", []):
         a, b = "concept:" + edge["source"], "concept:" + edge["target"]
-        if a in docs and b in docs:
+        cited = set(edge.get("claims", ()))
+        if (
+            a in docs
+            and b in docs
+            and (
+                not cited
+                or any(
+                    item.get("id") in cited and item["paper"] in allowed
+                    for node in (concepts[edge["source"]], concepts[edge["target"]])
+                    for item in node["evidence"]
+                )
+            )
+        ):
             adjacent[a].add(b)
             adjacent[b].add(a)
     for link in links:

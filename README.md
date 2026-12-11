@@ -4,7 +4,7 @@
 
 ## Windows
 
-Скачайте **Revision-Setup-0.3.5-win-x64.exe** в [GitHub Releases](https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases). Установщик для Windows 10/11 x64 добавляет **Revision** на рабочий стол и в меню «Пуск». Он устанавливается для текущего пользователя, включает Python и при необходимости запускает официальный установщик WebView2. Клиенты моделей устанавливаются отдельно с сайтов их разработчиков.
+Скачайте **Revision-Setup-0.3.6-win-x64.exe** в [GitHub Releases](https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases). Установщик для Windows 10/11 x64 добавляет **Revision** на рабочий стол и в меню «Пуск». Он устанавливается для текущего пользователя, включает Python и при необходимости запускает официальный установщик WebView2. Клиенты моделей устанавливаются отдельно с сайтов их разработчиков.
 
 После запуска откройте **Настройки**, выберите CLI и обновите список моделей. Если вход ещё не подтверждён, нажмите **Войти в CLI** или выполните команду из таблицы ниже. Авторизация происходит в терминале и браузере провайдера. После неё обновите список и выставьте отдельно **Модель поиска** и **Модель проверки**.
 
@@ -18,12 +18,12 @@
 
 ```powershell
 python -m pip install -r requirements-windows.txt
-pwsh -File desktop/build.ps1 -Version 0.3.5
+pwsh -File desktop/build.ps1 -Version 0.3.6
 ```
 
 ## Linux
 
-Скачайте **Revision-0.3.5-linux-x64.tar.gz** на той же странице релиза. Распакуйте архив и запустите `./Revision/Revision` из каталога распаковки. Сборка рассчитана на Ubuntu 24.04 x64 с графическим сеансом. Она включает Qt WebEngine, Python и ONNX Runtime. Проекты по умолчанию сохраняются в `~/Revision Projects`, данные приложения — в `$XDG_DATA_HOME/revision` или `~/.local/share/revision`.
+Скачайте **Revision-0.3.6-linux-x64.tar.gz** на той же странице релиза. Распакуйте архив и запустите `./Revision/Revision` из каталога распаковки. Сборка рассчитана на Ubuntu 24.04 x64 с графическим сеансом. Она включает Qt WebEngine, Python и ONNX Runtime. Проекты по умолчанию сохраняются в `~/Revision Projects`, данные приложения — в `$XDG_DATA_HOME/revision` или `~/.local/share/revision`.
 
 Если CLI ещё не настроен, войдите в провайдера через терминал. Для Codex выполните `codex login`, затем обновите каталог в настройках «Ревизии». Для нестандартной установки укажите исполняемый файл CLI в настройках.
 
@@ -33,7 +33,7 @@ pwsh -File desktop/build.ps1 -Version 0.3.5
 sudo apt-get install libegl1 libgl1 libnss3 libasound2t64 libpulse0 libva-drm2 \
   libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0
 python -m pip install -r requirements-linux.txt
-bash desktop/build.sh 0.3.5
+bash desktop/build.sh 0.3.6
 ```
 
 GitHub Actions собирает Windows и Linux из одного коммита на `main` и в ветках `release/vX.Y.Z`. Релизная ветка публикует обе сборки вместе после прохождения проверок на обеих системах.
@@ -142,6 +142,10 @@ npm run test:sites
 GitHub Actions проверяет Ruff и Python-тесты на Python 3.11–3.13, браузерный сценарий в Chromium и Worker с D1. Проверки охватывают отбор и отмену, смену языка, навигацию и поиск, экспорт, разделение моделей поиска и проверки, соответствие цитат источникам и отклонение неподтверждённых ссылок. Браузерный сценарий включает узкий экран 320 px и сенсорное управление.
 
 ## Основа и источники
+
+При сборке обзора граф знаний использует адаптацию метода [AutoOntic](https://arxiv.org/html/2611.15467#S2). Из выдержек извлекаются типизированные тройки. Модель проверки сверяет смысл, типы и направление отношений с источником. При синтезе унифицируются названия сущностей, классов и предикатов, предлагается иерархия, а аудит подтверждает классы и непосредственные связи подклассов. Приложение отбрасывает циклы и выводит пары типов для предикатов по ближайшим общим предкам наблюдённых типов. В панели «Онтология» указаны число рёбер и доля каждого сочетания среди проверенных рёбер предиката.
+
+Адаптация использует существующие модели поиска и проверки, профили аргументов отношений и один проход синтеза с аудитом. Для неё не нужны Contriever или HDBSCAN из экспериментального [репозитория AutoOntic](https://github.com/screemix/AutoOntic). Понятия и связи, построенные прежними версиями, читаются без миграции. Чтобы получить онтологию для такого проекта, пересоберите обзор.
 
 - [Grokking Conceptual Review](https://github.com/kraidiky/grokking-conceptual-review) — структура индекса, карточек и ссылок.
 - [OpenResearch](https://github.com/alphaXiv/OpenResearch) — пример нативных интеграций и иконки провайдеров. Уведомление о лицензии в `THIRD_PARTY_NOTICES`.

@@ -1,5 +1,7 @@
 export const translations = {
   ru: {
+    ontology:"Онтология", ontologyClass:"Класс", ontologyTypes:"Иерархия классов",
+    ontologySignatures:"Типы начала и конца отношений", ontologySupport:"Связей",
     terms:"Термины", termGraph:"Граф терминов", termChoice:"Выбрать термин",
     termGraphDesc:"Термины из названий и аннотаций включённых статей. Связь обозначает совместное упоминание в работе.",
     noIncludedTerms:"Включите статьи на этапе отбора, чтобы увидеть их термины.",
@@ -95,6 +97,8 @@ export const translations = {
     dismiss:"Скрыть", themeDark:"Тёмная тема", themeLight:"Светлая тема", pendingJob:"Операция уже выполняется", viewJournal:"Открыть журнал решений",
   },
   en: {
+    ontology:"Ontology", ontologyClass:"Class", ontologyTypes:"Class hierarchy",
+    ontologySignatures:"Relation domain and range", ontologySupport:"Edges",
     terms:"Terms", termGraph:"Term graph", termChoice:"Choose a term",
     termGraphDesc:"Terms from the titles and abstracts of included publications. An edge means the terms appear in the same paper.",
     noIncludedTerms:"Include publications during triage to see their terms here.",

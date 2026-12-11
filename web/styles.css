@@ -348,6 +348,10 @@ details summary { cursor: pointer; color: var(--muted); }
 #paper-form textarea { min-height: 55px; }
 [data-form-error] { margin-top: 9px; color: var(--negative) !important; }
 .concept-relations .btn { max-width: 100%; text-align: left; white-space: normal; }
+.concept-relations details { flex-basis: 100%; }
+.ontology-panel { padding: 12px 16px; margin-bottom: 12px; }
+.ontology-panel h3 { margin-top: 12px; }
+.ontology-panel ul { padding-inline-start: 22px; }
 .source-card button { margin-top: 6px; }
 .source-card .term-source { max-width: 100%; margin: 0 0 6px; white-space: normal; text-align: left; }
 #selection-term-inspector { display: grid; gap: 8px; }

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from review import agents, knowledge, providers, sources
+from review.ontology import finish_ontology
 from review.server import App, Server
 from review.store import Store, source_blocks
 
@@ -104,6 +105,69 @@ class MockModel(BaseHTTPRequestHandler):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_typed_graph_keeps_distinct_predicates_and_generalizes_audited_types(self):
+        types = [
+            {"id": "method", "label": "Method", "parent": "filter"},
+            {"id": "filter", "label": "Filter", "parent": "method"},
+            {"id": "sketch", "label": "Sketch", "parent": "method"},
+            {"id": "metric", "label": "Metric"},
+        ]
+        claims = [
+            {"id": "a", "triple": {"relation": "measures"}},
+            {"id": "b", "triple": {"relation": "estimates"}},
+        ]
+        concepts = [
+            {"id": name, "title": name, "definition": name, "classId": kind, "claims": refs}
+            for name, kind, refs in (
+                ("bloom", "filter", ["a"]),
+                ("count-min", "sketch", ["b"]),
+                ("error", "metric", ["a", "b"]),
+            )
+        ]
+        edges = [
+            {
+                "source": source,
+                "target": "error",
+                "label": predicate,
+                "predicate": predicate,
+                "claims": [ref],
+            }
+            for source, predicate, ref in (
+                ("bloom", "estimates", "a"),
+                ("count-min", "estimates", "b"),
+                ("bloom", "measures", "a"),
+                ("bloom", "unsupported", "b"),
+            )
+        ]
+        review = knowledge.generated_review(
+            {"types": types, "concepts": concepts, "edges": edges}, claims, {"title": "QA"}
+        )
+        self.assertEqual(len(review["edges"]), 3)
+        finish_ontology(
+            review,
+            {
+                "types": [t["id"] for t in types],
+                "parents": [
+                    {"child": "filter", "parent": "method"},
+                    {"child": "method", "parent": "filter"},
+                    {"child": "sketch", "parent": "method"},
+                ],
+            },
+        )
+        graph = review["ontology"]
+        self.assertIsNone(next(row for row in graph["types"] if row["id"] == "method")["parent"])
+        self.assertEqual(
+            graph["signatures"][0],
+            {
+                "predicate": "estimates",
+                "label": "estimates",
+                "domain": "method",
+                "range": "metric",
+                "support": 2,
+                "confidence": 1.0,
+            },
+        )
+
     def setUp(self):
         self.dir = TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)

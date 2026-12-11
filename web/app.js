@@ -593,8 +593,24 @@ function evidenceCard(e) {
     ${e.limits ? `<small>${esc(t("limitations"))} · ${esc(e.limits)}</small>` : ""}
     ${e.reason && ["uncertain","rejected"].includes(e.status) ? `<small>${esc(e.reason)}</small>` : ""}</div>`;
 }
+function typePath(id, types) {
+  const path = [];
+  while (id && path.length < types.size) {
+    const type = types.get(id);
+    if (!type) break;
+    path.unshift(type.label);
+    id = type.parent;
+  }
+  return path.join(" › ");
+}
+function conceptType(concept) {
+  const types = new Map((state.review?.ontology?.types || []).map(type => [type.id,type]));
+  const path = typePath(concept.classId,types);
+  return path ? `<p><small>${esc(t("ontologyClass"))} · ${esc(path)}</small></p>` : "";
+}
 function conceptBody(c) {
   return `<h2>${esc(c.title)}</h2><p>${esc(c.definition)}</p>
+    ${conceptType(c)}
     ${c.aliases?.length ? `<h3>${esc(t("aliases"))}</h3><p>${esc(c.aliases.join(" · "))}</p>` : ""}
     <h3>${esc(t("evidence"))}</h3>${c.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
 }
@@ -622,21 +638,33 @@ function renderIndex() {
   bindSearch();
 }
 
+function knowledgeEdges(concepts) {
+  const known = new Set(concepts.map(concept => concept.id));
+  const claims = new Set(concepts.flatMap(concept => concept.evidence.filter(e => kept(byId(e.paper))).map(e => e.id)));
+  return (state.review?.edges || []).filter(edge => known.has(edge.source) && known.has(edge.target)
+    && (!edge.claims?.length || edge.claims.some(id => claims.has(id))));
+}
 function selectConcept(id) {
   const term = conceptById(id);
   if (!term) return;
   view.selectedTerm = id;
-  const relations = state.review.edges.filter(e => e.source === id || e.target === id).flatMap(e => {
+  const edges = knowledgeEdges(activeConcepts());
+  const relations = edges.filter(e => e.source === id || e.target === id).flatMap(e => {
     const other = conceptById(e.source === id ? e.target : e.source);
     if (!other) return [];
-    return [button((e.source === id ? "→ " : "← ") + other.title + " · " + e.label,"","term-node","small",`data-id="${esc(other.id)}"`)];
+    const control = button((e.source === id ? "→ " : "← ") + other.title + " · " + e.label,"","term-node","small",`data-id="${esc(other.id)}"`);
+    const sources = [...new Map([...term.evidence,...other.evidence].filter(source =>
+      e.claims?.includes(source.id) && kept(byId(source.paper))).map(source => [source.id,source])).values()];
+    return [sources.length ? `<details><summary>${esc(e.label)} · ${esc(other.title)}</summary>
+      ${control}${sources.map(evidenceCard).join("")}</details>` : control];
   });
   content.querySelector("#concept-inspector").innerHTML = `<h3>${esc(term.title)}</h3><p>${esc(term.definition)}</p>
+    ${conceptType(term)}
     ${button(t("browseIndex"),"file","open-concept","small",`data-id="${esc(id)}"`)}
     ${relations.length ? `<div class="graph-side-actions concept-relations">${relations.join("")}</div>` : ""}
     <h3>${esc(t("evidence"))}</h3>
     ${term.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
-  activeNode(id,state.review.edges);
+  activeNode(id,edges);
 }
 function renderSearchResults() {
   const output = content.querySelector("#search-results");
@@ -707,17 +735,32 @@ function renderSelectionTerms() {
 function renderKnowledge() {
   const concepts = activeConcepts();
   const known = new Set(concepts.map(c => c.id));
-  const edges = (state.review?.edges || []).filter(e => known.has(e.source) && known.has(e.target));
-  const stage = drawGraph(concepts,edges,"concepts",translations[view.language]);
+  const edges = knowledgeEdges(concepts);
+  const visual = new Map();
+  for (const edge of edges) {
+    const key = JSON.stringify([edge.source,edge.target]), previous = visual.get(key);
+    visual.set(key,previous ? {...previous,label:previous.label + " · " + edge.label} : edge);
+  }
+  const stage = drawGraph(concepts,[...visual.values()],"concepts",translations[view.language]);
   const controls = `<a class="btn" href="#terms">${icon("graph",16)}${esc(t("termGraph"))}</a>` +
     button(t("browseIndex"),"file","open-concept");
   content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title())}
   ${state.review?.stale ? `<p class="state-note">${esc(t("stale"))}</p>` : ""}
-  ${searchPanel()}
+  ${searchPanel()}${ontologyPanel()}
   <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${esc(t("noGraph"))}</aside></section>${jump("index","prev")}`;
   bindGraph(content.querySelector(".graph-stage"),selectConcept,view.camera.knowledge);
   if (concepts.length) selectConcept(known.has(view.selectedTerm) ? view.selectedTerm : concepts[0].id);
   bindSearch();
+}
+function ontologyPanel() {
+  const ontology = state.review?.ontology;
+  if (!ontology || state.review.stale) return "";
+  const types = new Map(ontology.types.map(type => [type.id,type]));
+  return `<details class="panel ontology-panel"><summary>${esc(t("ontology"))}</summary>
+    <h3>${esc(t("ontologyTypes"))}</h3><ul>${ontology.types.map(type => `<li>${esc(typePath(type.id,types))}</li>`).join("")}</ul>
+    ${ontology.signatures.length ? `<h3>${esc(t("ontologySignatures"))}</h3><ul>${ontology.signatures.map(signature =>
+      `<li>${esc(signature.label)} · ${esc(types.get(signature.domain)?.label)} → ${esc(types.get(signature.range)?.label)}
+      · ${esc(t("ontologySupport"))} ${signature.support} · ${new Intl.NumberFormat(view.language,{style:"percent"}).format(signature.confidence)}</li>`).join("")}</ul>` : ""}</details>`;
 }
 async function runSearch(withAnswer=false) {
   const input = content.querySelector("#knowledge-query");

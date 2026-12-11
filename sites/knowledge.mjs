@@ -1,4 +1,5 @@
 import {Problem,activeReview,corpus,localized,sourceOf,string} from "./data.mjs";
+import {finishOntology,proposedTypes,slug,typedTriplet} from "./ontology.mjs";
 
 export const items = (value,key) => Array.isArray(value[key]) ? value[key].filter(x=>x && typeof x==="object"&&!Array.isArray(x)) : [];
 const space = value => String(value ?? "").normalize("NFKC").replace(/\s+/gu," ").trim();
@@ -48,9 +49,10 @@ export function claimsFrom(raw,paper,source) {
     const words=quote.split(" ").length;
     if (!block || !claim || words<4 || words>25 || !space(block.text).includes(quote) || unique.has(quote)) continue;
     unique.add(quote);
+    const triple=typedTriplet(row.triple);
     claims.push({id:paper.id+":"+(claims.length+1),paper:paper.id,block:block.id,
       kind:source.kind,url:block.url||source.url,quote,claim,sourceVersion:source.version,
-      limits:string(row.limits,360),sourceText:block.text});
+      limits:string(row.limits,360),sourceText:block.text,...(triple?{triple}:{})});
     if (claims.length===3) break;
   }
   return claims;
@@ -58,33 +60,43 @@ export function claimsFrom(raw,paper,source) {
 
 export function reviewFrom(raw,claims,project) {
   const evidence=new Map(claims.map(c=>[c.id,c])), known=new Map(), edges=[], pairs=new Set();
+  const types=proposedTypes(raw.types);
   const references = values => Array.isArray(values)?[...new Set(values.filter(id=>typeof id==="string"&&evidence.has(id)))]:[];
   for (const row of items(raw,"concepts").slice(0,22)) {
     const id=string(row.id,64), title=string(row.title,140), definition=string(row.definition,1800);
     const claims=references(row.claims);
     if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(id)||known.has(id)||!title||!definition||!claims.length) continue;
     const aliases=(Array.isArray(row.aliases)?row.aliases:[]).slice(0,10).map(a=>string(a,100)).filter(Boolean);
-    known.set(id,{id,title,definition,aliases,evidence:claims.map(k=>evidence.get(k))});
+    const classId=slug(row.classId);
+    known.set(id,{id,title,definition,aliases,evidence:claims.map(k=>evidence.get(k)),...(types.has(classId)?{classId}:{})});
   }
   for (const row of items(raw,"edges").slice(0,35)) {
-    const a=known.get(row.source), b=known.get(row.target), label=string(row.label,120), refs=references(row.claims);
-    const key=[row.source,row.target].join("\u0000");
+    const a=known.get(row.source), b=known.get(row.target), label=string(row.label,120), predicate=slug(row.predicate);
+    let refs=references(row.claims);
+    const key=JSON.stringify([row.source,row.target,predicate]);
     if (!a||!b||a===b||!label||pairs.has(key)||!a.evidence.some(c=>refs.includes(c.id))||!b.evidence.some(c=>refs.includes(c.id))) continue;
+    if (predicate) refs=refs.filter(id=>evidence.get(id).triple&&a.evidence.some(c=>c.id===id)&&b.evidence.some(c=>c.id===id));
+    if (!refs.length) continue;
     pairs.add(key);
-    edges.push({source:a.id,target:b.id,label,claims:refs});
+    edges.push({source:a.id,target:b.id,label,claims:refs,...(predicate?{predicate}:{})});
   }
   if (!known.size) throw new Problem("No evidence-linked concepts were returned",502);
   return {title:string(raw.title,180)||localized(project,"title"), intro:string(raw.intro,2400),
-    concepts:[...known.values()],edges};
+    concepts:[...known.values()],edges,types:[...types.values()]};
 }
 
 export function auditReview(review, raw) {
   const accepted=new Set(Array.isArray(raw.concepts)?raw.concepts.filter(x=>typeof x==="string"):[]);
-  const edges=new Set(items(raw,"edges").map(e=>[e.source,e.target].join("\u0000")));
+  const edgeKey=e=>JSON.stringify([e.source,e.target,slug(e.predicate)]);
+  const edges=new Set(items(raw,"edges").map(edgeKey));
+  const pairKey=e=>JSON.stringify([e.source,e.target]);
+  const pairCounts=new Map();
+  for (const edge of review.edges) pairCounts.set(pairKey(edge),(pairCounts.get(pairKey(edge))||0)+1);
   const concepts=review.concepts.filter(c=>accepted.has(c.id));
   if (!concepts.length) throw new Problem("The audit could not confirm any synthesized concept",502);
-  return {...review,concepts,intro:string(raw.intro,2400),
-    edges:review.edges.filter(e=>accepted.has(e.source)&&accepted.has(e.target)&&edges.has([e.source,e.target].join("\u0000")))};
+  return finishOntology({...review,concepts,intro:string(raw.intro,2400),
+    edges:review.edges.filter(e=>accepted.has(e.source)&&accepted.has(e.target)&&
+      (edges.has(edgeKey(e))||pairCounts.get(pairKey(e))===1&&edges.has(edgeKey({...e,predicate:""}))))},raw);
 }
 
 export async function retrieval(db,state,query) {
@@ -111,7 +123,8 @@ export async function retrieval(db,state,query) {
   for (const e of state.links) if (docs.has(e.source)&&docs.has(e.target)) link(e.source,e.target);
   for (const e of review?.edges||[]) {
     const a="concept:"+e.source, b="concept:"+e.target;
-    if (docs.has(a)&&docs.has(b)) link(a,b);
+    if (docs.has(a)&&docs.has(b)&&(!e.claims?.length||
+      [...docs.get(a).evidence,...docs.get(b).evidence].some(item=>e.claims.includes(item.id)))) link(a,b);
   }
   const sources=await db.prepare(`SELECT s.data,s.paper,s.digest FROM workspace_source s JOIN
       (SELECT paper,MAX(saved_at) AS latest FROM workspace_source WHERE project=? GROUP BY paper) latest
@@ -207,6 +220,11 @@ export function markdown(state) {
       if (e.quote) result.push("  > "+e.quote);
     }
     result.push("");
+  }
+  if (review?.ontology&&!review.stale) {
+    const entities=review.concepts.filter(c=>c.classId).map(({id,title,classId})=>({id,title,classId}));
+    const relations=review.edges.filter(e=>e.predicate);
+    result.push("## "+(ru?"Онтология":"Ontology"),"","```json",JSON.stringify({...review.ontology,entities,relations}),"```","");
   }
   result.push("## "+(ru?"Публикации":"Publications"),"");
   for (const p of valid.values()) result.push(`- [${label(p.title)}](<${p.url}>) · ${p.year||"—"}`);

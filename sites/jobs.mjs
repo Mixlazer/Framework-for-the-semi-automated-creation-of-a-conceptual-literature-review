@@ -1,5 +1,6 @@
 import {Problem,corpus,locate,localized,putLinks,putPaper,readProject,saveSource,sourceOf,string,updateProject} from "./data.mjs";
 import {auditReview,claimsFrom,groundedAnswer,items,modelRank,rank,retrieval,reviewFrom,selectBlocks} from "./knowledge.mjs";
+import {argumentProfiles} from "./ontology.mjs";
 import {generate} from "./model.mjs";
 import {importHtml,lookup,neighbors} from "./scholar.mjs";
 
@@ -177,12 +178,13 @@ async function analysisBuild(env,owner,id,work) {
     return show("verify","verify",61+Math.round(work.cursor/work.claims.length*19));
   }
   if (stage==="synthesize") {
-    const raw=await generate(verify,env,lang,"synthesize",{question,claims:work.accepted});
+    const raw=await generate(verify,env,lang,"synthesize",{question,claims:work.accepted,argumentProfiles:argumentProfiles(work.accepted)});
     work.review=reviewFrom(raw,work.accepted,config);
     delete work.accepted;
     return show("audit","audit",93);
   }
-  const raw=await generate(verify,env,lang,"audit",{concepts:work.review.concepts,edges:work.review.edges,intro:work.review.intro});
+  const raw=await generate(verify,env,lang,"audit",{concepts:work.review.concepts,edges:work.review.edges,
+    types:work.review.types||[],intro:work.review.intro});
   const result=auditReview(work.review,raw);
   await updateProject(env.DB,owner,id,state=>{
     if (state.project.revision!==work.revision) throw new Problem("The corpus changed during generation. Build it again.",409);
