@@ -13,7 +13,7 @@ for version in 1.19.6 2.4.4; do
         archive="$work/opencode.zip"
         binary="$work/$version/opencode.exe"
         curl -fsSL --retry 2 --max-time 120 "$url/opencode-windows-x64.zip" -o "$archive"
-        unzip -q "$archive" -d "$work/$version"
+        python -m zipfile -e "$archive" "$work/$version"
     else
         archive="$work/opencode.tar.gz"
         binary="$work/$version/opencode"

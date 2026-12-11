@@ -17,8 +17,11 @@ concurrency:
 jobs:
   version:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       value: ${{ steps.version.outputs.value }}
+      release_id: ${{ steps.draft.outputs.release_id }}
     steps:
       - uses: actions/checkout@v4
       - id: version
@@ -35,12 +38,31 @@ jobs:
             exit 1
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Prepare the draft release
+        id: draft
+        if: startsWith(github.ref, 'refs/heads/release/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          tag="v$VERSION"
+          if ! release=$(gh release view "$tag" --json databaseId,isDraft,targetCommitish); then
+            gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease \
+              --title "Revision $tag · Windows and Linux x64" --notes-file "desktop/RELEASE-$VERSION.md"
+            release=$(gh release view "$tag" --json databaseId,isDraft,targetCommitish)
+          fi
+          id=$(jq -er --arg sha "$GITHUB_SHA" 'select(.isDraft and .targetCommitish == $sha) | .databaseId' <<< "$release")
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
   windows:
     name: Build and verify Windows x64 installer
     needs: version
     runs-on: windows-2025
     timeout-minutes: 18
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
     env:
       VERSION: ${{ needs.version.outputs.value }}
     steps:
@@ -73,17 +95,30 @@ jobs:
       - name: Install, check desktop shortcut and Unicode folder, uninstall
         shell: pwsh
         run: ./desktop/test-installer.ps1 -Version $env:VERSION
-      - uses: actions/upload-artifact@v4
-        with:
-          name: revision-windows-x64
-          path: dist/windows/release/*
-          if-no-files-found: error
+      - name: Upload the tested Windows installer to the draft
+        id: upload
+        if: needs.version.outputs.release_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $name = "Revision-Setup-$env:VERSION-win-x64.exe"
+          $path = "dist/windows/release/$name"
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content dist/windows/release/SHA256SUMS.txt) -cne "$hash  $name") { throw 'Windows checksum mismatch' }
+          gh release upload "v$env:VERSION" $path --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
 
   linux:
     name: Build and verify Linux x64 archive
     needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 18
+    permissions:
+      contents: write
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
     env:
       VERSION: ${{ needs.version.outputs.value }}
     steps:
@@ -117,11 +152,16 @@ jobs:
             || { tail -100 "$test_dir/smoke.log"; cat "$test_dir/smoke.json" 2>/dev/null; exit 1; }
           cat "$test_dir/smoke.json"
           jq -e --arg version "$VERSION" '.ok and .version == $version' "$test_dir/smoke.json"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: revision-linux-x64
-          path: dist/linux/release/*
-          if-no-files-found: error
+      - name: Upload the tested Linux archive to the draft
+        id: upload
+        if: needs.version.outputs.release_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist/linux/release
+          gh release upload "v$VERSION" "Revision-$VERSION-linux-x64.tar.gz" --clobber
+          read -r hash _ < SHA256SUMS.txt
+          echo "sha256=$hash" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish both verified desktop builds
@@ -133,25 +173,23 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: revision-windows-x64
-          path: release/windows
-      - uses: actions/download-artifact@v4
-        with:
-          name: revision-linux-x64
-          path: release/linux
       - name: Verify the checksums and publish together
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.value }}
+          RELEASE_ID: ${{ needs.version.outputs.release_id }}
+          WINDOWS_SHA256: ${{ needs.windows.outputs.sha256 }}
+          LINUX_SHA256: ${{ needs.linux.outputs.sha256 }}
         run: |
           tag="v$VERSION"
           windows="Revision-Setup-$VERSION-win-x64.exe"
           linux="Revision-$VERSION-linux-x64.tar.gz"
-          (cd release/windows && sha256sum --check SHA256SUMS.txt)
-          (cd release/linux && sha256sum --check SHA256SUMS.txt)
-          cat release/windows/SHA256SUMS.txt release/linux/SHA256SUMS.txt > release/SHA256SUMS.txt
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease \
-            --title "Revision $tag · Windows and Linux x64" --notes-file "desktop/RELEASE-$VERSION.md" \
-            "release/windows/$windows" "release/linux/$linux" release/SHA256SUMS.txt
+          [[ "$WINDOWS_SHA256" =~ ^[0-9a-f]{64}$ && "$LINUX_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets")
+          jq -e --arg windows "$windows" --arg linux "$linux" --arg win_hash "sha256:$WINDOWS_SHA256" --arg linux_hash "sha256:$LINUX_SHA256" '
+            any(.[]; .name == $windows and .state == "uploaded" and .digest == $win_hash) and
+            any(.[]; .name == $linux and .state == "uploaded" and .digest == $linux_hash)
+          ' <<< "$assets"
+          printf '%s  %s\n' "$WINDOWS_SHA256" "$windows" "$LINUX_SHA256" "$linux" > SHA256SUMS.txt
+          gh release upload "$tag" SHA256SUMS.txt --clobber
+          gh release edit "$tag" --draft=false
