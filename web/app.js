@@ -618,8 +618,9 @@ function renderIndex() {
   const review = state.review;
   const concepts = activeConcepts();
   const concept = conceptById(view.concept);
-  const controls = `<a class="btn" href="/api/export?project=${view.project}" download="index.md">${icon("download",16)}${esc(t("export"))}</a>` +
-    button(t("build"),"spark","build","primary");
+  const exportControl = state.capabilities?.exportPicker ? button(t("saveExport"),"download","save-export") :
+    `<a class="btn" href="/api/export?project=${view.project}" download="index.md">${icon("download",16)}${esc(t("export"))}</a>`;
+  const controls = exportControl + button(t("build"),"spark","build","primary");
   let body = `<h2>${esc(t("emptyReview"))}</h2><p>${esc(t("emptyReviewHelp"))}</p>`;
   if (review && !concept) {
     body = `<span class="eyebrow">${esc(t(review.origin === "curated" ? "curated" : "modelReview"))}</span><h2>${esc(review.title)}</h2>
@@ -629,13 +630,19 @@ function renderIndex() {
   }
   if (concept) body = conceptBody(concept);
   content.innerHTML = `${sectionHead(t("reviewTitle"),t("reviewDescription"),controls,title())}
-  ${review?.stale ? `<p class="state-note">${esc(t("stale"))}</p>` : ""}
+  ${reviewNotice(review)}
   ${searchPanel()}
   <section class="panel index-layout"><aside class="index-nav"><h2>${esc(t("contents"))}</h2>
     <button type="button" data-action="open-concept" aria-current="${!concept}">${esc(t("overview"))}</button>${concepts.map(c =>
     `<button type="button" data-action="open-concept" data-id="${esc(c.id)}" aria-current="${c.id === concept?.id}">${esc(c.title)}</button>`).join("")}</aside>
   <article class="index-main">${body}</article></section>${jump("library","prev")}${jump("knowledge","down-jump",t("showGraph"))}`;
   bindSearch();
+}
+
+function reviewNotice(review) {
+  const notice = review?.stale ? "stale" :
+    review?.origin === "model" && !review.edges?.some(edge => edge.predicate) ? "noTypedRelations" : "";
+  return notice ? `<p class="state-note" role="status">${esc(t(notice))}</p>` : "";
 }
 
 function knowledgeEdges(concepts) {
@@ -745,7 +752,7 @@ function renderKnowledge() {
   const controls = `<a class="btn" href="#terms">${icon("graph",16)}${esc(t("termGraph"))}</a>` +
     button(t("browseIndex"),"file","open-concept");
   content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title())}
-  ${state.review?.stale ? `<p class="state-note">${esc(t("stale"))}</p>` : ""}
+  ${reviewNotice(state.review)}
   ${searchPanel()}${ontologyPanel()}
   <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${esc(t("noGraph"))}</aside></section>${jump("index","prev")}`;
   bindGraph(content.querySelector(".graph-stage"),selectConcept,view.camera.knowledge);
@@ -1293,7 +1300,12 @@ function jobMessage(job) {
       others.length && t("catalogWarnings") + " · " + others.join(", "),
     ].filter(Boolean).join(" · ");
   }
-  if (job.kind === "build") return `${t("addedConcepts")} ${data.concepts}${data.omitted ? " · " + t("omitted") + " " + data.omitted : ""}${data.sourceWarnings?.length ? " · " + t("partialText") + " " + data.sourceWarnings.length : ""}`;
+  if (job.kind === "build") return [
+    `${t("addedConcepts")} ${data.concepts}`,
+    data.omitted && `${t("omitted")} ${data.omitted}`,
+    data.sourceWarnings?.length && `${t("partialText")} ${data.sourceWarnings.length}`,
+    data.typedRelations === 0 && t("noTypedRelations"),
+  ].filter(Boolean).join(" · ");
   if (job.kind === "import") return `${t("imported")} ${data.blocks}`;
   return t("completed");
 }
@@ -1389,6 +1401,12 @@ const actions = {
     } finally { button.disabled = false; }
   },
   "open-folder":() => api("open-folder",{}),
+  "save-export":async trigger => {
+    trigger.disabled = true;
+    try {
+      if ((await api("save-export",{})).saved) announce(t("exportSaved"));
+    } finally { trigger.disabled = false; }
+  },
   "choose-cli":async trigger => {
     const panel = trigger.closest(".route-fields");
     const {provider} = getRoute(panel);

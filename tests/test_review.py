@@ -105,6 +105,36 @@ class MockModel(BaseHTTPRequestHandler):
 
 
 class ReviewTests(unittest.TestCase):
+    def test_undo_restores_current_legacy_review_only_for_unchanged_sources(self):
+        store = Store(self.path)
+        with store.db() as db:
+            paper = next(p for p in store.papers(db, 1) if p["status"] == "include")
+            self.assertFalse(store.review(db, 1, "ru")["stale"])
+            store.decide(db, 1, paper["id"], "exclude", "")
+            self.assertTrue(store.review(db, 1, "ru")["stale"])
+            store.undo(db, 1)
+            self.assertFalse(store.review(db, 1, "ru")["stale"])
+            store.decide(db, 1, paper["id"], "exclude", "")
+            excluded = store.paper(db, 1, paper["id"])
+            store.save_source(
+                db, 1, excluded, {"kind": "excerpt", "url": paper["url"], "blocks": source_blocks(QUOTE)}
+            )
+            store.undo(db, 1)
+            self.assertTrue(store.review(db, 1, "ru")["stale"])
+
+    def test_native_export_saves_only_to_chosen_path(self):
+        target = self.path.parent / "Проверка экспорта.md"
+        choices = iter([None, target])
+        app = App(self.path, export_picker=lambda: next(choices))
+        self.addCleanup(app.pool.shutdown)
+        self.assertTrue(app.capabilities()["exportPicker"])
+        self.assertEqual(
+            app.post("/api/save-export", {"project": 1, "path": str(target)}), {"saved": False}
+        )
+        self.assertFalse(target.exists())
+        self.assertEqual(app.post("/api/save-export", {"project": 1}), {"saved": True})
+        self.assertEqual(target.read_bytes(), app.get("/api/export", {}).content.encode())
+
     def test_typed_graph_keeps_distinct_predicates_and_generalizes_audited_types(self):
         types = [
             {"id": "method", "label": "Method", "parent": "filter"},
@@ -221,7 +251,7 @@ class ReviewTests(unittest.TestCase):
             self.assertTrue(store.review(db, 1, "ru")["stale"])
             store.undo(db, 1)
             self.assertEqual(store.paper(db, 1, pid)["status"], "exclude")
-            self.assertTrue(store.review(db, 1, "ru")["stale"])
+            self.assertFalse(store.review(db, 1, "ru")["stale"])
             paper = store.paper(db, 1, "arxiv:2509.05396")
             ident = store.put_paper(db, 1, {**paper, "id": "oa:temp", "arxiv": "2509.05396v2"})
             self.assertEqual(ident, paper["id"])
@@ -425,7 +455,9 @@ class ReviewTests(unittest.TestCase):
         ident = scoped("papers", identifier=PAPER, title="A registered article", abstract=QUOTE)["id"]
         scoped("decision", paper=ident, status="include", note="Included")
         scoped("source", paper=ident, text=QUOTE + " after independent evaluation.", url=PAPER)
-        self.assertEqual(job("build")["concepts"], 1)
+        build = job("build")
+        self.assertEqual(build["concepts"], 1)
+        self.assertEqual(build["typedRelations"], 0)
         review = get(f"state?project={project}")["review"]
         self.assertEqual(review["title"], "Evidence verification")
         self.assertEqual(len(review["concepts"][0]["evidence"]), 1)

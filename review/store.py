@@ -8,6 +8,7 @@ from pathlib import Path
 CORPUS = {"include", "external"}
 STATUSES = ("inbox", "include", "external", "exclude", "later")
 LANGUAGES = ("ru", "en")
+CORPUS_FIELDS = ("title", "url", "abstract", "abstractIsExcerpt")
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -116,6 +117,19 @@ class Store:
     def touch(self, db, project):
         db.execute("UPDATE projects SET revision=revision+1 WHERE id=?", (project,))
 
+    def corpus_digest(self, db, project):
+        rows = db.execute(
+            """SELECT p.id,p.status,p.data,
+               (SELECT version FROM sources WHERE project=p.project AND paper=p.id ORDER BY sequence DESC LIMIT 1)
+               FROM papers p WHERE p.project=? AND p.status IN ('include','external') ORDER BY p.rowid""",
+            (project,),
+        )
+        entries = []
+        for ident, status, raw, version in rows:
+            paper = json.loads(raw)
+            entries.append([ident, status, version, *(paper.get(key) for key in CORPUS_FIELDS)])
+        return sha256(dumps(entries).encode()).hexdigest()
+
     def snapshot(self, db, project):
         config = self.project(db, project)
         papers = self.papers(db, project)
@@ -181,7 +195,7 @@ class Store:
         """,
             (project, target_id, dumps(merged), paper.get("status", "inbox")),
         )
-        if status in CORPUS and (not old or old.get("abstract") != merged.get("abstract")):
+        if status in CORPUS and (not old or any(old.get(key) != merged.get(key) for key in CORPUS_FIELDS)):
             self.touch(db, project)
         return target_id
 
@@ -200,6 +214,23 @@ class Store:
             raise ValueError("Invalid status")
         paper = self.paper(db, project, paper_id)
         if (paper["status"], paper["note"]) != (status, note):
+            corpus_changed = status != paper["status"] and ({status, paper["status"]} & CORPUS)
+            if corpus_changed:
+                # Preserve the baseline of a current review created before corpus digests were stored.
+                prior = db.execute(
+                    """SELECT language,data FROM reviews WHERE project=?
+                       AND json_extract(data,'$.revision')=? AND json_type(data,'$.corpusDigest') IS NULL""",
+                    (project, self.revision(db, project)),
+                ).fetchall()
+                if prior:
+                    digest = self.corpus_digest(db, project)
+                    for lang, raw in prior:
+                        review = json.loads(raw)
+                        review["corpusDigest"] = digest
+                        db.execute(
+                            "UPDATE reviews SET data=? WHERE project=? AND language=?",
+                            (dumps(review), project, lang),
+                        )
             db.execute(
                 "UPDATE papers SET status=?,note=? WHERE project=? AND id=?",
                 (status, note, project, paper_id),
@@ -208,7 +239,7 @@ class Store:
                 "INSERT INTO decisions(project,paper,old_status,old_note,new_status) VALUES(?,?,?,?,?)",
                 (project, paper_id, paper["status"], paper["note"], status),
             )
-            if status != paper["status"] and ({status, paper["status"]} & CORPUS):
+            if corpus_changed:
                 self.touch(db, project)
 
     def undo(self, db, project):
@@ -271,7 +302,10 @@ class Store:
         if not row:
             return None
         review = json.loads(row[0])
-        review["stale"] = review["revision"] != self.revision(db, project)
+        digest = review.get("corpusDigest")
+        review["stale"] = review["revision"] != self.revision(db, project) and (
+            not digest or digest != self.corpus_digest(db, project)
+        )
         return review
 
 

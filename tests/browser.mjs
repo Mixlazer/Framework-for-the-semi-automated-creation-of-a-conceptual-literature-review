@@ -121,30 +121,42 @@ try {
   await page.getByRole("link",{name:"Show the knowledge graph"}).click();
   await page.getByRole("heading",{name:"Knowledge graph",exact:true}).waitFor();
   await page.locator(".graph-node").first().waitFor();
-  const typedState = async route => {
+  const typedState = (withRelation) => async route => {
     const response = await route.fetch();
     const data = await response.json();
     const [a,b] = data.review.concepts;
     a.classId = "method";
     b.classId = "metric";
     a.evidence[0].id = "test-claim";
-    data.review.edges = [{source:a.id,target:b.id,predicate:"measures",label:"measures",claims:["test-claim"]}];
+    data.review.edges = withRelation ? [{source:a.id,target:b.id,predicate:"measures",label:"measures",claims:["test-claim"]}] : [];
+    data.review.origin = "model";
     data.review.stale = false;
     data.review.ontology = {
       types:[{id:"method",label:"Method"},{id:"metric",label:"Metric"}],
-      signatures:[{predicate:"measures",label:"measures",domain:"method",range:"metric",support:1,confidence:1}],
+      signatures:withRelation ? [{predicate:"measures",label:"measures",domain:"method",range:"metric",support:1,confidence:1}] : [],
     };
     return route.fulfill({response,json:data});
   };
-  await page.route("**/api/state?*",typedState);
+  const relatedState = typedState(true), unrelatedState = typedState(false);
+  const warning = page.getByText("The graph has no verified typed relationships.",{exact:false});
+  await page.route("**/api/state?*",relatedState);
   await page.reload();
   await page.locator(".ontology-panel summary").click();
   await page.getByText(/measures · Method → Metric/).waitFor();
+  assert.equal(await warning.count(),0);
   await page.locator("#concept-inspector").getByText("Class · Method",{exact:true}).waitFor();
   await page.locator("#concept-inspector details summary").first().click();
   await page.locator("#concept-inspector details .source-card").first().waitFor();
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"autoontic.png"),fullPage:true});
-  await page.unroute("**/api/state?*",typedState);
+  await page.unroute("**/api/state?*",relatedState);
+  await page.route("**/api/state?*",unrelatedState);
+  await page.reload();
+  await warning.waitFor();
+  await page.locator(".top-tabs a[href='#index']").click();
+  await warning.waitFor();
+  if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"no-typed-relationships.png")});
+  await page.unroute("**/api/state?*",unrelatedState);
+  await page.goto(local + "/#knowledge");
   await page.reload();
   await switchTheme.click();
   assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");

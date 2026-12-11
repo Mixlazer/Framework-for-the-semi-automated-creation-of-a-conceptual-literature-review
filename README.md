@@ -4,7 +4,7 @@
 
 ## Windows
 
-Скачайте **Revision-Setup-0.3.6-win-x64.exe** в [GitHub Releases](https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases). Установщик для Windows 10/11 x64 добавляет **Revision** на рабочий стол и в меню «Пуск». Он устанавливается для текущего пользователя, включает Python и при необходимости запускает официальный установщик WebView2. Клиенты моделей устанавливаются отдельно с сайтов их разработчиков.
+Скачайте **Revision-Setup-0.3.7-win-x64.exe** в [GitHub Releases](https://github.com/Mixlazer/Framework-for-the-semi-automated-creation-of-a-conceptual-literature-review/releases). Установщик для Windows 10/11 x64 добавляет **Revision** на рабочий стол и в меню «Пуск». Он устанавливается для текущего пользователя, включает Python и при необходимости запускает официальный установщик WebView2. Клиенты моделей устанавливаются отдельно с сайтов их разработчиков.
 
 После запуска откройте **Настройки**, выберите CLI и обновите список моделей. Если вход ещё не подтверждён, нажмите **Войти в CLI** или выполните команду из таблицы ниже. Авторизация происходит в терминале и браузере провайдера. После неё обновите список и выставьте отдельно **Модель поиска** и **Модель проверки**.
 
@@ -18,12 +18,12 @@
 
 ```powershell
 python -m pip install -r requirements-windows.txt
-pwsh -File desktop/build.ps1 -Version 0.3.6
+pwsh -File desktop/build.ps1 -Version 0.3.7
 ```
 
 ## Linux
 
-Скачайте **Revision-0.3.6-linux-x64.tar.gz** на той же странице релиза. Распакуйте архив и запустите `./Revision/Revision` из каталога распаковки. Сборка рассчитана на Ubuntu 24.04 x64 с графическим сеансом. Она включает Qt WebEngine, Python и ONNX Runtime. Проекты по умолчанию сохраняются в `~/Revision Projects`, данные приложения — в `$XDG_DATA_HOME/revision` или `~/.local/share/revision`.
+Скачайте **Revision-0.3.7-linux-x64.tar.gz** на той же странице релиза. Распакуйте архив и запустите `./Revision/Revision` из каталога распаковки. Сборка рассчитана на Ubuntu 24.04 x64 с графическим сеансом. Она включает Qt WebEngine, Python и ONNX Runtime. Проекты по умолчанию сохраняются в `~/Revision Projects`, данные приложения — в `$XDG_DATA_HOME/revision` или `~/.local/share/revision`.
 
 Если CLI ещё не настроен, войдите в провайдера через терминал. Для Codex выполните `codex login`, затем обновите каталог в настройках «Ревизии». Для нестандартной установки укажите исполняемый файл CLI в настройках.
 
@@ -33,7 +33,7 @@ pwsh -File desktop/build.ps1 -Version 0.3.6
 sudo apt-get install libegl1 libgl1 libnss3 libasound2t64 libpulse0 libva-drm2 \
   libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0
 python -m pip install -r requirements-linux.txt
-bash desktop/build.sh 0.3.6
+bash desktop/build.sh 0.3.7
 ```
 
 GitHub Actions собирает Windows и Linux из одного коммита на `main` и в ветках `release/vX.Y.Z`. Релизная ветка публикует обе сборки вместе после прохождения проверок на обеих системах.

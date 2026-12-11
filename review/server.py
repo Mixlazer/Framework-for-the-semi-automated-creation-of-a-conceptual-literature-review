@@ -116,7 +116,9 @@ def paper_input(body):
 
 
 class App:
-    def __init__(self, path, *, workspace_root=None, folder_picker=None, cli_picker=None):
+    def __init__(
+        self, path, *, workspace_root=None, folder_picker=None, cli_picker=None, export_picker=None
+    ):
         self.store = Store(path)
         self.workspace_root = (
             Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
@@ -124,6 +126,7 @@ class App:
         self.workspace_lock = Lock()
         self.folder_picker = folder_picker
         self.cli_picker = cli_picker
+        self.export_picker = export_picker
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="review-work")
 
     def capabilities(self):
@@ -134,6 +137,7 @@ class App:
             "defaultWorkspace": str(self.workspace_root),
             "embeddings": embeddings.available(),
             "cliPicker": self.cli_picker is not None,
+            "exportPicker": self.export_picker is not None,
         }
 
     def sync_workspace(self, project):
@@ -222,6 +226,7 @@ class App:
                     (project,),
                 )
                 return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+            db.execute("BEGIN")
             config = self.store.project(db, project)
             review = self.store.review(db, project, config["language"])
             if route == "/api/export":
@@ -267,6 +272,19 @@ class App:
         project = body.get("project")
         if type(project) is not int:
             raise ValueError("Project ID required")
+        if route == "/api/save-export" and self.export_picker is not None:
+            document = self.get("/api/export", {"project": [str(project)]})
+            selected = self.export_picker()
+            if not selected:
+                return {"saved": False}
+            target = Path(selected)
+            if not target.is_absolute():
+                raise ValueError("Choose an absolute export path")
+            try:
+                workspaces.atomic_text(target, document.content)
+            except OSError as exc:
+                raise ValueError("Could not save the Markdown export") from exc
+            return {"saved": True}
         if route == "/api/open-folder":
             with self.store.db() as db:
                 folder = workspaces.available_workspace(self.store.project(db, project)["workspace"])
@@ -355,6 +373,7 @@ class App:
             elif kind == "build":
                 progress(kind, 3)
                 with self.store.db() as db:
+                    db.execute("BEGIN")
                     pairs, revision = knowledge.evidence_payload(self.store, db, project)
                 if not any(p["status"] == "include" for p, _ in pairs):
                     raise ValueError("Include at least one paper before building a review")
@@ -382,12 +401,14 @@ class App:
                     if self.store.revision(db, project) != revision:
                         raise ValueError("The corpus changed during generation. Run the build again.")
                     review["revision"] = revision
+                    review["corpusDigest"] = self.store.corpus_digest(db, project)
                     db.execute(
                         "INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
                         (project, config["language"], dumps(review)),
                     )
                 data = {
                     "concepts": len(review["concepts"]),
+                    "typedRelations": sum(bool(edge.get("predicate")) for edge in review["edges"]),
                     "omitted": len(review["omitted"]),
                     "language": config["language"],
                     "sourceWarnings": warnings,

@@ -119,6 +119,14 @@ def desktop():
     def pick_folder(start):
         return choose(webview.FileDialog.FOLDER, start)
 
+    def pick_export():
+        return choose(
+            webview.FileDialog.SAVE,
+            Path.home(),
+            save_filename="index.md",
+            file_types=("Markdown (*.md)",),
+        )
+
     def pick_cli(provider):
         filters = {"file_types": ("CLI (*.exe;*.cmd)",)} if os.name == "nt" else {}
         filename = choose(webview.FileDialog.OPEN, Path.home(), **filters)
@@ -138,6 +146,7 @@ def desktop():
         workspace_root=Path.home() / "Revision Projects",
         folder_picker=pick_folder,
         cli_picker=pick_cli,
+        export_picker=pick_export,
     )
     with serving(app, APP_PORT) as address:
         window = webview.create_window(APP_NAME, address, width=1280, height=850, min_size=(420, 540))

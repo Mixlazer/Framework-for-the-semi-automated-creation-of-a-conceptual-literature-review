@@ -190,7 +190,8 @@ async function analysisBuild(env,owner,id,work) {
     if (state.project.revision!==work.revision) throw new Problem("The corpus changed during generation. Build it again.",409);
     state.reviews[lang]={...result,notes:work.notes,origin:"model",revision:work.revision,omitted:work.omitted,inspected:work.inspected};
   });
-  return {done:true,public:{concepts:result.concepts.length,omitted:work.omitted.length,language:lang,sourceWarnings:work.warnings,progress:100}};
+  return {done:true,public:{concepts:result.concepts.length,typedRelations:result.edges.filter(edge=>edge.predicate).length,
+    omitted:work.omitted.length,language:lang,sourceWarnings:work.warnings,progress:100}};
 }
 
 async function other(env,owner,id,kind,work) {
