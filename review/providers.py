@@ -53,6 +53,32 @@ def read_http_bytes(request, timeout, max_bytes):
     return raw
 
 
+def card_photos(prompt, title, slides):
+    key = os.getenv("REVIEW_CARD_API_KEY")
+    if (
+        not key
+        or not isinstance(slides, list)
+        or len(slides) != 11
+        or not all(isinstance(s, str) and 0 < len(s) <= 180 for s in slides)
+    ):
+        raise ValueError("Photo generation requires a configured key and 11 captions")
+    try:
+        result = request_json(
+            "https://api.openai.com/v1/images/generations",
+            {
+                "model": "gpt-image-2",
+                "size": "1536x1024",
+                "output_format": "webp",
+                "prompt": prompt + dumps({"title": title, "slides": slides}),
+            },
+            {"Authorization": "Bearer " + key},
+            timeout=240,
+        )
+        return {"image": result["data"][0]["b64_json"]}
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise ValueError("Could not generate the photos") from exc
+
+
 def endpoint(provider, value):
     url = (value or ENDPOINTS.get(provider, "")).rstrip("/")
     parts = urlsplit(url)

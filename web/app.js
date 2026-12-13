@@ -1,3 +1,4 @@
+import {bindGallery,gallery} from "./gallery.js";
 import {translations} from "./i18n.js";
 import {icon} from "./icons.js";
 import {bindGraph, drawGraph, esc, GRAPH_NODE_LIMIT} from "./graph.js";
@@ -283,10 +284,11 @@ function render() {
 }
 
 function card(p, style) {
-  return `<article class="study-card ${style}" ${style === "top-card" ? `data-card="${esc(p.id)}"` : 'aria-hidden="true" inert'}>
-    <div class="card-top"><small>${esc(t("queue"))}</small>${iconButton(t("expand"),"external","paper",`data-id="${esc(p.id)}"`)}</div>
-    <div class="card-main"><p class="byline">${esc((p.authors || []).slice(0,2).join(", "))}${p.year ? " · " + esc(p.year) : ""}</p><h2>${esc(p.title)}</h2><p>${esc(description(p))}</p></div>
-    <div class="card-foot"><span>${esc(p.origin === "Curated pilot" ? tr("Стартовый корпус", "Curated corpus") : p.origin || "")}</span>${external(p.url)}</div></article>`;
+  if (style !== "top-card") return `<article class="study-card ${style}" aria-hidden="true" inert><h2 class="visually-hidden">${esc(p.title)}</h2></article>`;
+  const expand=iconButton(t("expand"),"external","paper",`data-id="${esc(p.id)}"`);
+  const agent=state.capabilities?.agentCards && ["codex","opencode"].includes(config().search?.provider);
+  return `<article class="study-card top-card" data-card="${esc(p.id)}">
+    ${gallery(p,view.language,expand,external(p.url),canVerify(),state.capabilities?.cardPhotos,agent)}</article>`;
 }
 const boardQueues = new WeakMap();
 function renderBoard() {
@@ -322,7 +324,7 @@ function renderBoard() {
   const known = boardQueues.get(arena);
   const priorIds = known?.ids;
   const ids = new Set(queue.map(p => p.id));
-  const signature = JSON.stringify(queue.slice(0,3));
+  const signature = JSON.stringify([canVerify(),config().search?.provider,state.capabilities?.cardPhotos,queue[0]]);
   const deck = arena.querySelector(".deck");
   if (signature !== known?.signature) {
     deck.innerHTML = queue.length ?
@@ -331,6 +333,7 @@ function renderBoard() {
         return priorIds && !priorIds.has(p.id) ? html.replace("study-card ","study-card arriving ") : html;
       }).join("") :
       `<div class="study-card empty">${icon("check",25)}<h2>${esc(t("emptyTitle"))}</h2><p>${esc(t("emptyText"))}</p>${button(t("find"),"search","find","small")}</div>`;
+    if (queue.length) bindGallery(deck.querySelector(".top-card"),queue[0],view.language,view.project,api,announce);
     bindDrag();
   }
   boardQueues.set(arena,{ids,signature});
@@ -442,7 +445,8 @@ function bindDrag() {
     return targets.get(direction);
   };
   card.addEventListener("pointerdown", event => {
-    if (drag || view.loading || event.button !== 0 || event.target.closest("button,a")) return;
+    if (drag || view.loading || event.button !== 0 || event.target.closest("button,a,.story-body") ||
+        (event.pointerType!=="mouse" && event.target.closest(".photo"))) return;
     dismissHistory();
     drag = {x:event.clientX, y:event.clientY, id:event.pointerId, target:null, frame:0};
     card.setPointerCapture(event.pointerId);
@@ -834,12 +838,22 @@ function openPaper(id) {
     ${button(t("viewSource"),"file","saved-source","small",`data-id="${esc(p.id)}"`)}
     ${button(t("importText"),"plus","paste","small",`data-id="${esc(p.id)}"`)}
     ${p.arxiv ? button(t(hosted() ? "importHtml" : "importPdf"),"download","import","small",`data-id="${esc(p.id)}"`) : ""}</div>
+    ${p.guide?`<details class="saved-guide"><summary>${tr("Слайды статьи","Paper slides")}</summary></details>`:""}
     <form id="paper-form" class="modal-actions" data-paper="${esc(p.id)}">
     ${labeled("notes","note",'maxlength="2500"',p.note,"textarea")}
     <button class="btn" type="submit">${esc(t("save"))}</button></form>
     <h3>${esc(t("decision"))}</h3><div class="choice-list">${[...buckets,{status:"inbox",icon:"layers"}].map(b =>
       button(t(b.status),b.icon,"move", b.status === p.status ? "small current" : "small",
       `data-status="${b.status}" data-id="${esc(p.id)}" ${b.status === p.status ? 'aria-pressed="true"' : ""}`)).join("")}</div>`);
+  const guide=modal.querySelector(".saved-guide");
+  if (guide) guide.ontoggle=()=>{
+    if(!guide.open || guide.querySelector("article")) return;
+    const article=document.createElement("article");
+    article.className="saved-card";
+    article.innerHTML=gallery(p,view.language,"",external(p.url),false,false,false,"saved-details");
+    guide.append(article);
+    bindGallery(article,p,view.language,view.project,api,announce);
+  };
   bindForm("#paper-form", data => decide(p.id,p.status,data.note));
 }
 async function openSavedSource(id, block, version, offset=0, trigger=null) {
@@ -871,6 +885,8 @@ function openExcerpt(id) {
   if (!p) return;
   dialog(t("importText"), `<form id="excerpt-form"><p>${esc(p.title)}</p>
     ${labeled("sourceUrl","url",'type="url" maxlength="900"',p.url)}
+    ${p.guide && p.status==="inbox" && ["codex","opencode"].includes(config().search?.provider)?
+      `<small>${tr("При изменении текста агент поиска получит до 12 000 знаков для новой серии.","If you change the text, the search agent will receive up to 12,000 characters for a new guide.")}</small>`:""}
     ${labeled("sourceText","text",'required maxlength="260000" rows="8"',"","textarea")}
     ${formFooter(t("save"))}</form>`);
   bindForm("#excerpt-form", async data => {
@@ -931,6 +947,12 @@ function workspaceDetails() {
   return `<div class="workspace-info"><span><strong>${esc(t("workspaceFolder"))}</strong><code>${esc(location)}</code></span>
     ${desktop() ? button(t("openFolder"),"folder","open-folder","small") : ""}</div>`;
 }
+function photoConsent(enabled=false) {
+  if (!state.capabilities?.agentCards || !state.capabilities?.cardPhotos) return "";
+  return `<label class="inline-choice"><input type="checkbox" name="autoPhotos" ${enabled?"checked":""}>
+    ${tr("Автоматически отправлять название и подписи в OpenAI Images. Один платный запрос на каждую новую серию. Без этой опции агент строит схемы.",
+    "Automatically send titles and captions to OpenAI Images. One paid request per new series. Otherwise the agent draws diagrams.")}</label>`;
+}
 function openNewProject() {
   const project = view.project;
   const prior = config();
@@ -941,7 +963,7 @@ function openNewProject() {
     ${labeled("projectName","title",'required maxlength="150"')}
     ${labeled("newQuestion","question",'maxlength="900"',"","textarea")}
     <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select></label>
-    ${projectFolderInput()}${routePanel("search",search)}
+    ${projectFolderInput()}${routePanel("search",search)}${photoConsent()}
     <label class="inline-choice"><input type="checkbox" name="reuse-search" ${canVerify() ? "" : "checked"}>${esc(t("reuseModel"))}</label>
     ${formFooter(t("createResearch"),withoutRun)}</form>`);
   const panels = bindRoutePanels({search});
@@ -958,7 +980,7 @@ function openNewProject() {
     if (!data["without-run"]) requireLaunchable(newSearch,panels[0]);
     const verify = data["reuse-search"] ? newSearch : (prior.verify || {provider:"builtin"});
     const next = await api("projects", {title:data.title,question:data.question,language:data.language,
-      parentFolder:data.parentFolder,search:newSearch,verify});
+      parentFolder:data.parentFolder,autoPhotos:data.autoPhotos==="on",search:newSearch,verify});
     if (data.parentFolder?.trim()) remember("workspace-parent",data.parentFolder.trim());
     if (view.project === project && form.isConnected) {
       modal.close();
@@ -1158,7 +1180,7 @@ function openSettings() {
     <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select>
     <span class="field-hint">${esc(t("langHint"))}</span></label>
     ${hostedModelNote()}${workspaceDetails()}
-    ${routePanel("search",current.search)}${routePanel("verify",current.verify)}
+    ${routePanel("search",current.search)}${photoConsent(current.autoPhotos)}${routePanel("verify",current.verify)}
     <label class="form-label">${esc(t("embedding"))}<select name="embedding">${embedders.map(key =>
       `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select>
       ${embedders.length > 1 ? `<small class="field-hint" id="embedding-hint"></small>` : ""}</label>
@@ -1176,7 +1198,7 @@ function openSettings() {
   }
   bindForm("#settings-form", async (data, form) => {
     const project = view.project;
-    const saved = await api("settings",{...data, ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
+    const saved = await api("settings",{...data,autoPhotos:data.autoPhotos==="on", ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
     if (view.project !== project) return;
     view.answer = null;
     view.searchResult = null;

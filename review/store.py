@@ -34,6 +34,11 @@ CREATE TABLE IF NOT EXISTS sources (
     version TEXT NOT NULL, kind TEXT NOT NULL, url TEXT NOT NULL, blocks TEXT NOT NULL,
     UNIQUE(project,paper,version)
 );
+CREATE TABLE IF NOT EXISTS reading_guides (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project INTEGER NOT NULL, paper TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued', route TEXT NOT NULL, photos INTEGER NOT NULL, data TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(project,paper), FOREIGN KEY(project,paper) REFERENCES papers(project,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS reviews (
     project INTEGER NOT NULL, language TEXT NOT NULL, data TEXT NOT NULL,
     PRIMARY KEY(project,language)
@@ -195,6 +200,8 @@ class Store:
         """,
             (project, target_id, dumps(merged), paper.get("status", "inbox")),
         )
+        if old and any(old.get(k) != merged.get(k) for k in ("title", "abstract", "url")):
+            db.execute("DELETE FROM reading_guides WHERE project=? AND paper=?", (project, target_id))
         if status in CORPUS and (not old or any(old.get(key) != merged.get(key) for key in CORPUS_FIELDS)):
             self.touch(db, project)
         return target_id
@@ -292,8 +299,12 @@ class Store:
                       VALUES(?,?,?,?,?,?)""",
             (project, paper["id"], digest, source["kind"], source["url"], dumps(source["blocks"])),
         )
+        invalidated = db.execute(
+            "DELETE FROM reading_guides WHERE project=? AND paper=?", (project, paper["id"])
+        ).rowcount
         if paper["status"] in CORPUS:
             self.touch(db, project)
+        return invalidated
 
     def review(self, db, project, language):
         row = db.execute(

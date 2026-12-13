@@ -78,6 +78,7 @@ def serving(app, port=0):
             server.shutdown()
             thread.join()
             app.pool.shutdown(wait=True, cancel_futures=False)
+            app.cards.pool.shutdown(wait=True, cancel_futures=True)
 
 
 def desktop():

@@ -45,7 +45,8 @@ const mf = new Miniflare({
       observed.push({model,prompt,context});
       const output=prompt.includes("Russian")?"Проверяемое свидетельство":"Verified evidence";
       let obj;
-      if (prompt.includes("bibliographic searches")) obj={queries:["debate evidence"]};
+      if (prompt.includes("11 distinct")) obj={slides:Array.from({length:11},(_,i)=>output+" "+i)};
+      else if (prompt.includes("bibliographic searches")) obj={queries:["debate evidence"]};
       else if (prompt.includes("Rank by relevance")) obj={papers:context.papers.map(p=>({id:p.id,summary:output,reason:output}))};
       else if (prompt.includes("Extract at most")) obj={claims:[
         {block:context.blocks[0].id,quote,claim:output,limits:output,
@@ -100,6 +101,8 @@ try {
     assert.match(await (await request("/",{owner:null})).text(),/app.js/);
     assert.equal((await request("/icons/revision.svg",{owner:null})).status,200);
     assert.equal((await request("/selection-terms.js",{owner:null})).status,200);
+    assert.equal((await request("/gallery.js",{owner:null})).status,200);
+    assert.equal((await request("/pilot-slides.js",{owner:null})).status,404);
     const css=await request("/styles.css",{owner:null});
     assert.equal(css.headers.get("X-Content-Type-Options"),"nosniff");
     assert.match(await css.text(),/mobile-decisions/);
@@ -134,6 +137,13 @@ try {
     assert.equal(last.offset,12);
     assert.equal(last.total,20);
     assert.equal(last.blocks.at(-1).text,"Passage 20");
+    const verify={provider:"api",model:"audit",baseUrl:"https://models.fixture.test/v1",keyEnv:"REVIEW_FIXTURE_API_KEY"};
+    await post("settings",{project,language:"ru",verify});
+    const {slides}=await post("slides",{project,paper:a.id});
+    assert.equal(slides.length,11);
+    assert.match(slides[0],/Проверяемое/);
+    assert.equal(observed.at(-1).context.text,"Second revision");
+    assert.equal((await request("/api/photos",{body:{project,paper:a.id,slides}})).status,400);
     const invalid=await request("/api/papers",{body:{project,identifier:"invalid publication identifier",title:"Invalid"}});
     assert.equal(invalid.status,400);
     assert.equal((await invalid.json()).code,"invalid_paper_identifier");

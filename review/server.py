@@ -15,6 +15,7 @@ from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import agents, embeddings, knowledge, literature, providers, sources, workspaces
+from .cards import CardQueue
 from .store import LANGUAGES, Store, dumps, source_blocks
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -123,6 +124,7 @@ class App:
         self.workspace_root = (
             Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
         )
+        self.cards = CardQueue(self.store)
         self.workspace_lock = Lock()
         self.folder_picker = folder_picker
         self.cli_picker = cli_picker
@@ -131,6 +133,8 @@ class App:
 
     def capabilities(self):
         return {
+            "agentCards": True,
+            "cardPhotos": bool(os.getenv("REVIEW_CARD_API_KEY")),
             "localProjects": True,
             "folderPicker": self.folder_picker is not None,
             "nativeDesktop": os.name == "nt",
@@ -160,6 +164,7 @@ class App:
         settings = {
             role: providers.validate_route(object_field(body, role)) for role in ("search", "verify")
         }
+        settings["autoPhotos"] = bool(os.getenv("REVIEW_CARD_API_KEY")) and body.get("autoPhotos") is True
         try:
             parent = workspaces.project_parent(line(body, "parentFolder", 4096), self.workspace_root)
             with workspaces.create_folder(parent, name) as folder, self.store.db() as db:
@@ -175,10 +180,21 @@ class App:
     def get(self, route, query):
         project = int(query.get("project", ["1"])[0])
         with self.store.db() as db:
+            if route == "/api/card":
+                return self.cards.get(project, query.get("paper", [""])[0])
             if route == "/api/state":
                 db.execute("BEGIN")
                 active = db.execute("SELECT DISTINCT project FROM jobs WHERE state IN ('queued','running')")
                 snapshot = self.store.snapshot(db, project)
+                statuses = {
+                    r["paper"]: (r["id"], r["state"])
+                    for r in db.execute(
+                        "SELECT id,paper,state FROM reading_guides WHERE project=?", (project,)
+                    )
+                }
+                for paper in snapshot["papers"]:
+                    if paper["id"] in statuses:
+                        paper["guide"] = statuses[paper["id"]]
                 answer = db.execute(
                     "SELECT data FROM jobs WHERE project=? AND kind='answer' AND state='done' "
                     "AND json_extract(data, '$.language')=? ORDER BY id DESC LIMIT 1",
@@ -285,6 +301,36 @@ class App:
             except OSError as exc:
                 raise ValueError("Could not save the Markdown export") from exc
             return {"saved": True}
+        if route == "/api/card":
+            paper_id = line(body, "paper", 300)
+            with self.store.db() as db:
+                settings = self.store.project(db, project)["settings"]
+                self.store.paper(db, project, paper_id)
+            self.cards.enqueue(project, [paper_id], settings, retry=True)
+            return self.cards.get(project, paper_id)
+        if route in {"/api/slides", "/api/photos"}:
+            with self.store.db() as db:
+                config = self.store.project(db, project)
+                paper = self.store.paper(db, project, line(body, "paper", 300))
+                source = self.store.source(db, project, paper)
+            language = config["language"]
+            prompts = json.loads((WEB.parent / "examples/cards.json").read_text(encoding="utf-8"))
+            if route == "/api/photos":
+                return providers.card_photos(prompts["photos"], paper["title"], body.get("slides"))
+            try:
+                return providers.generate(
+                    config["settings"].get("verify", {}),
+                    prompts["slides"],
+                    {
+                        "title": paper["title"],
+                        "summary": knowledge.paper_summary(paper, language),
+                        "text": " ".join(block["text"] for block in source["blocks"])[:12000],
+                    },
+                    language,
+                    cwd=config.get("workspace"),
+                )
+            except agents.ProviderError as exc:
+                raise ValueError("Could not generate the reading guide") from exc
         if route == "/api/open-folder":
             with self.store.db() as db:
                 folder = workspaces.available_workspace(self.store.project(db, project)["workspace"])
@@ -310,6 +356,9 @@ class App:
                 if embedding not in ("lexical", *knowledge.EMBEDDERS):
                     raise ValueError("Unknown embedding setting")
                 settings["embedding"] = embedding
+                settings["autoPhotos"] = (
+                    bool(os.getenv("REVIEW_CARD_API_KEY")) and body.get("autoPhotos") is True
+                )
                 db.execute(
                     "UPDATE projects SET language=?,settings=? WHERE id=?",
                     (language, dumps(settings), project),
@@ -331,7 +380,7 @@ class App:
                 parts = urlsplit(ref)
                 if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
                     raise ValueError("The source citation must be a public HTTPS URL")
-                self.store.save_source(
+                refresh_guide = self.store.save_source(
                     db, project, paper, {"kind": "excerpt", "url": ref, "blocks": source_blocks(value)}
                 )
             elif route == "/api/jobs":
@@ -346,6 +395,8 @@ class App:
                 job = db.execute("INSERT INTO jobs(project,kind) VALUES(?,?)", (project, kind)).lastrowid
             else:
                 raise LookupError("Unknown route")
+        if route == "/api/source" and refresh_guide:
+            self.cards.enqueue(project, [paper["id"]], config["settings"])
         if route == "/api/jobs":
             self.pool.submit(self.job, job, project, kind, body, config)
             return {"id": job}
@@ -435,7 +486,9 @@ class App:
                 source = sources.import_arxiv_text(paper)
                 with self.store.db() as db:
                     db.execute("BEGIN IMMEDIATE")
-                    self.store.save_source(db, project, paper, source)
+                    refresh_guide = self.store.save_source(db, project, paper, source)
+                if refresh_guide:
+                    self.cards.enqueue(project, [paper["id"]], config["settings"])
                 data = {"blocks": len(source["blocks"]), "paper": paper["id"]}
             if kind != "answer" and not self.sync_workspace(project):
                 data["workspaceWarning"] = True
@@ -603,6 +656,9 @@ class App:
                 )
                 progress("saveResults", 96, added=len(added))
                 registered = publish(ranked, 30, include_links=True)
+                self.cards.enqueue(
+                    project, [aliases[p["id"]] for p in ranked if p["id"] in aliases], config["settings"]
+                )
                 return {
                     "added": len(added),
                     "links": registered,
@@ -776,3 +832,4 @@ def main():
             pass
         finally:
             app.pool.shutdown(wait=False, cancel_futures=True)
+            app.cards.pool.shutdown(wait=False, cancel_futures=True)

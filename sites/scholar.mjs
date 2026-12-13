@@ -17,9 +17,9 @@ function arxivId(href) {
   return match && ARXIV.test(match[1]) ? match[1] : null;
 }
 
-export async function fetchText(url,options={},limit=1_000_000) {
+export async function fetchText(url,options={},limit=1_000_000,timeout=19_000) {
   const controller = new AbortController();
-  const timer = setTimeout(()=>controller.abort(),19_000);
+  const timer = setTimeout(()=>controller.abort(),timeout);
   let reader;
   try {
     const response = await fetch(url,{...options,redirect:"manual",signal:controller.signal});

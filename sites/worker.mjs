@@ -3,7 +3,9 @@ import {Problem,activeReview,blocksFrom,createProject,decide,idOf,locate,project
   saveSource,sourceOf,string,undo,updateProject,urlOf} from "./data.mjs";
 import {enqueue,listJobs,tick} from "./jobs.mjs";
 import {markdown,retrieval} from "./knowledge.mjs";
-import {catalog,route} from "./model.mjs";
+import prompts from "../examples/cards.json" with {type:"json"};
+import {fetchText} from "./scholar.mjs";
+import {catalog,generate,route} from "./model.mjs";
 import {knownPaper} from "./scholar.mjs";
 
 const CSP="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -59,7 +61,7 @@ async function getApi(env,ctx,owner,path,query) {
         JOIN workspace_project p ON p.id=j.project WHERE p.owner=? AND j.status IN ('queued','running')`).bind(owner).all();
       const answer=await env.DB.prepare(`SELECT data FROM workspace_job WHERE project=? AND kind='answer' AND status='done'
         AND json_extract(data,'$.language')=? ORDER BY id DESC LIMIT 1`).bind(id,state.project.language).first();
-      return json({...publicState(state),lastAnswer:answer?JSON.parse(answer.data):null,projects:await projects(env.DB,owner),capabilities,
+      return json({...publicState(state),lastAnswer:answer?JSON.parse(answer.data):null,projects:await projects(env.DB,owner),capabilities:{...capabilities,cardPhotos:Boolean(env.REVIEW_CARD_API_KEY)},
         activeJobProjects:active.results.map(row=>row.project)});
     }
     case "/api/jobs": {
@@ -101,6 +103,25 @@ async function postApi(env,ctx,owner,path,body) {
   const {state}=await readProject(env.DB,owner,requested);
   const id=state.project.id;
   switch (path) {
+    case "/api/slides": {
+      const p=locate(state,string(body.paper,300)), source=await sourceOf(env.DB,id,p,"");
+      const lang=state.project.language;
+      return json(await generate(state.project.settings.verify,env,lang,"slides",{
+        title:p.title,summary:p.summaries?.[lang]||p.abstract||p.summaries?.en||"",
+        text:source.blocks.map(b=>b.text).join(" ").slice(0,12000)
+      }));
+    }
+    case "/api/photos": {
+      const p=locate(state,string(body.paper,300)), slides=body.slides;
+      if (!env.REVIEW_CARD_API_KEY || !Array.isArray(slides) || slides.length!==11 ||
+          !slides.every(s=>typeof s==="string" && s.length && s.length<=180)) throw new Problem("Invalid photo request");
+      const result=await fetchText("https://api.openai.com/v1/images/generations",{
+        method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+env.REVIEW_CARD_API_KEY},
+        body:JSON.stringify({model:"gpt-image-2",size:"1536x1024",output_format:"webp",
+          prompt:prompts.photos+JSON.stringify({title:p.title,slides})})
+      },8_000_000,240_000);
+      return json({image:JSON.parse(result).data[0].b64_json});
+    }
     case "/api/settings": {
       const language=projectLanguage(body.language);
       if (body.embedding&&body.embedding!=="lexical") throw new Problem("The online edition uses lexical graph retrieval");

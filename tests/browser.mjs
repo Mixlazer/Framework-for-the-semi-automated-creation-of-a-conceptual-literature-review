@@ -36,6 +36,46 @@ try {
   assert.notEqual(await page.locator(".behind h2").textContent(),"");
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"board.png")});
 
+  const story = page.locator(".top-card");
+  await story.locator(".more").waitFor();
+  assert.ok(await story.locator(".photo").isHidden());
+  assert.equal(await story.locator(".slide-count").textContent(),"");
+  async function simulateGuide(target) {
+    await target.route("**/api/state?*",async route=>{
+      const response=await route.fetch(), data=await response.json();
+      const p=data.papers.find(p=>p.status==="inbox");
+      if (p && data.project.id===1) p.guide=[1,"ready"];
+      await route.fulfill({response,json:data});
+    });
+    await target.route("**/api/card?*",route=>route.fulfill({json:{state:"ready",
+      slides:Array.from({length:11},(_,i)=>({ru:"Подпись исследования "+i,en:"Study caption "+i,
+        quote:"Source "+i,diagram:"flow",labels:{ru:["Начало","Шаг "+i],en:["Start","Step "+i]}}))}}));
+  }
+  await simulateGuide(page);
+  await page.reload();
+  await story.locator(".diagram").getByText("Шаг 0",{exact:true}).waitFor();
+  await story.locator("[data-action=paper]").click();
+  await page.locator(".saved-guide summary").click();
+  await page.locator(".saved-guide .diagram").getByText("Шаг 0",{exact:true}).waitFor();
+  await page.keyboard.press("Escape");
+  const frames=new Set(), captions=new Set();
+  const controls=await story.locator(".card-foot").boundingBox();
+  for(let n=1;n<=11;n++) {
+    assert.equal(await story.locator(".slide-count").textContent(),n+" / 11");
+    assert.ok(Math.abs((await story.locator(".card-foot").boundingBox()).y-controls.y)<1);
+    frames.add(await story.locator(".diagram").textContent());
+    captions.add(await story.locator('.headline [aria-hidden=false]').textContent());
+    await story.locator('[data-step="1"]').click();
+  }
+  assert.equal(frames.size,11);
+  assert.equal(captions.size,11);
+  assert.equal(await story.locator(".slide-count").textContent(),"1 / 11");
+  await story.getByRole("button",{name:"Подробнее",exact:true}).click();
+  assert.ok(await story.locator("#story-details").isVisible());
+  if (process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"card-more.png")});
+  await story.getByRole("button",{name:"Свернуть",exact:true}).click();
+  assert.ok(await story.locator("#story-details").isHidden());
+
   const zone = page.locator('.bucket[data-status="include"]');
   await zone.hover();
   await page.locator("#bucket-history.right:not([hidden])").waitFor();
@@ -67,6 +107,11 @@ try {
   await page.getByRole("heading",{name:"Publication queue"}).waitFor();
   assert.equal(await page.locator("html").getAttribute("lang"),"en");
 
+  await story.locator(".diagram").getByText("Step 0",{exact:true}).waitFor();
+  assert.match(await story.locator('.headline [aria-hidden=false]').textContent(),/Study caption/);
+  await story.getByRole("button",{name:"More",exact:true}).click();
+  await story.getByRole("button",{name:"Less",exact:true}).click();
+  if (process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"card-en.png")});
   const switchTheme = page.getByRole("switch",{name:"Switch theme"});
   const assertOutlines = async (target, selectors) => {
     for (const selector of selectors) {
@@ -267,7 +312,9 @@ try {
   const phone = await mobile.newPage();
   const mobileErrors = [];
   phone.on("pageerror",error=>mobileErrors.push(error.message));
+  await simulateGuide(phone);
   await phone.goto(local);
+  await phone.locator('.diagram').getByText('Step 0',{exact:true}).waitFor();
   await phone.getByRole("heading",{name:"Publication queue"}).waitFor();
   const fits = () => phone.evaluate(() => ({
     outer:document.documentElement.scrollWidth,
@@ -284,6 +331,15 @@ try {
   const oldMobile=await phone.locator(".top-card h2").textContent();
   const touchBox=await phone.locator(".top-card h2").boundingBox();
   const touch = await mobile.newCDPSession(phone);
+  const imageBox=await phone.locator(".top-card .photo").boundingBox();
+  const swipeX=Math.round(imageBox.x+imageBox.width*.7), swipeY=Math.round(imageBox.y+imageBox.height*.5);
+  await touch.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:swipeX,y:swipeY}]});
+  await touch.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:swipeX-80,y:swipeY}]});
+  await touch.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+  await phone.locator(".slide-count").getByText("2 / 11").waitFor();
+  assert.equal(await phone.locator(".top-card h2").textContent(),oldMobile);
+  if (process.env.REVIEW_SCREEN_OUT) await phone.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"cards-mobile.png"),fullPage:true});
+  await phone.locator('[data-step="-1"]').tap();
   const x = Math.round(touchBox.x+touchBox.width*.5), y = Math.round(touchBox.y+touchBox.height*.5);
   await touch.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x,y}]});
   for (const dx of [13,34,69]) {
@@ -344,7 +400,35 @@ try {
   await post("decision",{paper:arrivingId,status:"inbox",note:""});
   await post("source",{paper:arrivingId,url:"https://example.test/arrival",
     text:Array.from({length:20},(_,i)=>`Test passage ${i+1}`).join("\n\n")});
+  await editor.route("**/api/state?*",async route=>{
+    const response=await route.fetch(), data=await response.json();
+    data.capabilities.cardPhotos=true;
+    data.capabilities.agentCards=false;
+    await route.fulfill({response,json:data});
+  });
+  const slides=Array.from({length:11},(_,i)=>`Verified caption ${i+1}.`);
+  await editor.route("**/api/slides?*",route=>route.fulfill({json:{slides}}));
+  const image=await editor.evaluate(()=>{
+    const canvas=document.createElement("canvas");
+    canvas.width=1536; canvas.height=1024;
+    return canvas.toDataURL("image/webp").split(",")[1];
+  });
+  await editor.route("**/api/photos?*",route=>{
+    assert.deepEqual(route.request().postDataJSON().slides,slides);
+    return route.fulfill({json:{image}});
+  });
   await editor.goto(`${local}/?project=2#board`);
+  await editor.locator(".more").click();
+  await editor.locator('[data-generate="slides"]').click();
+  await editor.locator('.headline [aria-hidden=false]').getByText(slides[0],{exact:true}).waitFor();
+  editor.once("dialog",dialog=>dialog.accept());
+  await editor.locator('[data-generate="photos"]').click();
+  await editor.locator('.photo img[src^="data:"]').waitFor();
+  await editor.locator('[data-generate="photos"]:enabled').waitFor();
+  await editor.reload();
+  await editor.locator('.headline [aria-hidden=false]').getByText(slides[0],{exact:true}).waitFor();
+  await editor.locator('.photo img[src^="data:"]').waitFor();
+  await editor.unroute("**/api/state?*");
   await editor.locator(".top-card [data-action=paper]").click();
   await editor.getByRole("button",{name:"Open saved source"}).click();
   await editor.getByRole("button",{name:"Next blocks"}).click();

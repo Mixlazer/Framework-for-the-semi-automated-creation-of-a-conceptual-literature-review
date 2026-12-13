@@ -308,7 +308,23 @@ class NativeResearch(unittest.TestCase):
                 self.assertEqual(seeds[0]["id"], seed["id"])
                 return [candidate], [edge], []
 
-            def run_agent(route, prompt, *, literature_url, timeout, ready):
+            def run_agent(route, prompt, *, literature_url=None, timeout, ready=None):
+                if not literature_url:
+                    self.assertIn(candidate["abstract"], prompt)
+                    return json.dumps(
+                        {
+                            "slides": [
+                                {
+                                    "en": f"Question {i}?",
+                                    "ru": f"Вопрос {i}?",
+                                    "quote": "tool reliability",
+                                    "diagram": "compare",
+                                    "labels": {"ru": ["Опыт", "Тест"], "en": ["A", "B"]},
+                                }
+                                for i in range(11)
+                            ]
+                        }
+                    )
                 self.assertEqual(route["provider"], "opencode")
                 self.assertIn("Tool reliability", prompt)
                 self.assertGreater(timeout, 60)
@@ -347,6 +363,13 @@ class NativeResearch(unittest.TestCase):
                 patch.object(sources, "discover", side_effect=catalog) as lookup,
             ):
                 result = app.discover(project, config, {"seed": seed["id"]}, stages, expand=True)
+                app.cards.pool.shutdown()
+                guide = app.get("/api/card", {"project": [project], "paper": [candidate["id"]]})
+                self.assertEqual(guide["state"], "ready")
+                self.assertEqual(len(guide["slides"]), 11)
+                self.assertEqual(guide["slides"][0]["ru"], "Вопрос 0?")
+                self.assertEqual(app.cards.get(1, candidate["id"])["state"], "absent")
+                app.cards.enqueue(project, [candidate["id"]], config["settings"])
             self.assertEqual(lookup.call_count, 2)
             self.assertEqual(result["added"], 1)
             self.assertEqual(result["links"], 1)

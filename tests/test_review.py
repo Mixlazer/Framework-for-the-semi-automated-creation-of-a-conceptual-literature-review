@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from review import agents, knowledge, providers, sources
+from review import agents, cards, knowledge, providers, sources
 from review.ontology import finish_ontology
 from review.server import App, Server
 from review.store import Store, source_blocks
@@ -121,6 +121,120 @@ class ReviewTests(unittest.TestCase):
             )
             store.undo(db, 1)
             self.assertTrue(store.review(db, 1, "ru")["stale"])
+
+    def test_reading_guide_uses_saved_source_and_project_language(self):
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        body = {"project": 1, "paper": "arxiv:2610.22138"}
+        with app.store.db() as db:
+            paper = app.store.paper(db, 1, body["paper"])
+            app.store.save_source(
+                db, 1, paper, {"kind": "excerpt", "url": paper["url"], "blocks": source_blocks(QUOTE)}
+            )
+        slides = [f"Вопрос {i}?" for i in range(11)]
+        with patch.object(providers, "generate", return_value={"slides": slides}) as model:
+            self.assertEqual(app.post("/api/slides", body)["slides"], slides)
+            self.assertEqual(model.call_args.args[2]["text"], QUOTE)
+            self.assertEqual(model.call_args.args[3], "ru")
+        with (
+            patch.dict("os.environ", REVIEW_CARD_API_KEY="fixture"),
+            patch.object(
+                providers, "request_json", return_value={"data": [{"b64_json": "test"}]}
+            ) as images,
+        ):
+            with self.assertRaises(ValueError):
+                app.post("/api/photos", {**body, "slides": slides[1:]})
+            images.assert_not_called()
+            self.assertEqual(app.post("/api/photos", {**body, "slides": slides}), {"image": "test"})
+            self.assertIn(paper["title"], images.call_args.args[1]["prompt"])
+
+    def test_agent_card_rejects_bad_quotes_and_uses_updated_source(self):
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        self.addCleanup(app.cards.pool.shutdown)
+        app.post(
+            "/api/settings",
+            {"project": 1, "language": "en", "search": {"provider": "codex", "model": "test"}},
+        )
+        paper = "arxiv:2610.22138"
+        body = {"project": 1, "paper": paper}
+        rows = [
+            {
+                "en": f"Finding {i}",
+                "ru": f"Результат {i}",
+                "quote": "absent phrase",
+                "diagram": "flow",
+                "labels": {"en": ["early", "later"], "ru": ["до", "после"]},
+            }
+            for i in range(11)
+        ]
+
+        def drain():
+            app.cards.pool.submit(lambda: None).result(timeout=4)
+            return app.cards.get(1, paper)
+
+        with (
+            patch.object(
+                providers, "run_model", side_effect=lambda *_args, **_kwargs: json.dumps({"slides": rows})
+            ) as model,
+            patch.object(providers, "card_photos") as images,
+        ):
+            app.post("/api/card", body)
+            self.assertEqual(drain()["state"], "missing")
+            model.assert_not_called()
+            app.post("/api/source", {**body, "text": QUOTE})
+            self.assertEqual(drain()["state"], "failed")
+            for row in rows:
+                row["quote"] = "Controlled evidence"
+            app.post("/api/card", body)
+            app.post("/api/card", body)
+            self.assertEqual(drain()["state"], "ready")
+            self.assertEqual(model.call_count, 2)
+            app.post("/api/source", {**body, "text": QUOTE + " added"})
+            self.assertEqual(drain()["state"], "ready")
+            self.assertEqual(model.call_count, 3)
+            images.assert_not_called()
+            app.post(
+                "/api/settings",
+                {"project": 1, "language": "ru", "search": {"provider": "codex", "model": "test"}},
+            )
+            self.assertEqual(drain()["slides"][0]["ru"], "Результат 0")
+            self.assertEqual(model.call_count, 3)
+            with patch.dict("os.environ", REVIEW_CARD_API_KEY="fixture"):
+                app.post(
+                    "/api/settings",
+                    {
+                        "project": 1,
+                        "language": "ru",
+                        "search": {"provider": "codex", "model": "test"},
+                        "autoPhotos": True,
+                    },
+                )
+                images.return_value = {"image": "example"}
+                app.post("/api/source", {**body, "text": QUOTE + " more"})
+                self.assertEqual(drain()["image"], "example")
+                images.assert_called_once()
+                self.assertEqual(images.call_args.args[2], [row["en"] for row in rows])
+
+    def test_russian_guide_edits_keep_numbers_and_source(self):
+        slides = [
+            {
+                "ru": "Качество parsing 28%",
+                "quote": "28%",
+                "labels": {"ru": ["parsing", "рост"], "en": ["parsing", "gain"]},
+            }
+        ]
+        with patch.object(providers, "run_model") as model:
+            for n in (82, 28):
+                model.return_value = json.dumps(
+                    {"edits": [{"index": 0, "ru": f"Качество разбора {n}%", "labels": ["разбор", "рост"]}]}
+                )
+                cards.edit_russian({}, slides)
+                self.assertIn("28%", slides[0]["ru"])
+            self.assertEqual(slides[0]["labels"]["ru"][0], "разбор")
+            self.assertEqual(slides[0]["quote"], "28%")
+            cards.edit_russian({}, slides)
+            self.assertEqual(model.call_count, 2)
 
     def test_native_export_saves_only_to_chosen_path(self):
         target = self.path.parent / "Проверка экспорта.md"
