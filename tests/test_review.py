@@ -178,6 +178,86 @@ class ReviewTests(unittest.TestCase):
                     self.assertEqual(len(guide["slides"]), count)
                     self.assertEqual(guide["tag"], "Evidence quality")
 
+    def test_workspace_recovery_backup_and_owner(self):
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        self.addCleanup(app.cards.pool.shutdown)
+        created = app.new_project({"title": "Fresh", "language": "ru"})
+        project = created["id"]
+        folder = Path(created["workspace"])
+        index = folder / "index.md"
+        index.write_text("reader note", encoding="utf-8")
+        item = {"project": project, "identifier": PAPER, "title": "First", "abstract": QUOTE}
+        ident = app.post("/api/papers", item)["id"]
+        self.assertEqual(next(folder.glob("index-backup-*.md")).read_text(encoding="utf-8"), "reader note")
+        self.assertTrue(
+            app.post("/api/papers", {**item, "title": "Changed", "confirmUpdate": False})["confirmUpdate"]
+        )
+        away = folder.with_name("away")
+        folder.rename(away)
+        status = app.post("/api/decision", {"project": project, "paper": ident, "status": "include"})
+        self.assertTrue(status["workspaceWarning"])
+        away.rename(folder)
+        query = {"project": [str(project)]}
+        self.assertFalse(app.get("/api/state", query)["workspaceWarning"])
+        self.assertEqual(
+            json.loads((folder / "publications.json").read_text(encoding="utf-8"))["papers"][0]["status"],
+            "include",
+        )
+        manifest = folder / "project.json"
+        owner = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.write_text(json.dumps({**owner, "workspaceId": "foreign"}), encoding="utf-8")
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        self.assertTrue(app.post("/api/undo", {"project": project})["workspaceWarning"])
+        self.assertTrue(app.get("/api/state", query)["workspaceWarning"])
+        self.assertEqual(before, {p.name: p.read_bytes() for p in folder.iterdir()})
+
+    def test_retry_reuses_completed_calls_only_for_same_corpus(self):
+        app = App(self.path)
+        self.addCleanup(app.pool.shutdown)
+        self.addCleanup(app.cards.pool.shutdown)
+        query = {"project": ["1"]}
+        app.post(
+            "/api/settings",
+            {"project": 1, "language": "en", "verify": {"provider": "codex", "model": "test"}},
+        )
+
+        def interrupt(*_args, generate):
+            generate({"provider": "codex"}, "test", {}, "en")
+            raise providers.ProviderError("Timed out", "timeout")
+
+        with (
+            patch.object(knowledge, "review_with_models", side_effect=interrupt),
+            patch.object(providers, "generate", return_value={}) as model,
+        ):
+            for index in range(3):
+                if index == 2:
+                    app.post(
+                        "/api/decision", {"project": 1, "paper": "arxiv:2610.22138", "status": "include"}
+                    )
+                key = app.post("/api/jobs", {"project": 1, "kind": "build", "importSources": False})["id"]
+                for _ in range(200):
+                    latest = app.get("/api/jobs", query)[0]
+                    if latest["id"] == key and latest["state"] == "failed":
+                        break
+                    sleep(0.02)
+                self.assertEqual(latest["data"].get("code"), "timeout")
+                self.assertEqual(model.call_count, 1 if index < 2 else 2)
+
+    def test_manual_catalog_input(self):
+        from review.server import paper_input
+
+        with patch.object(sources, "arxiv_query", return_value=[{"title": "Test"}]) as call:
+            paper_input({"identifier": "https://arxiv.org/pdf/1706.03762v2.pdf?ref=x#section"})
+            self.assertEqual(call.call_args.args[0]["id_list"], "1706.03762v2")
+        with (
+            patch.object(sources, "crossref_request", return_value={"message": {}}),
+            patch.object(sources, "crossref_paper", return_value={"title": "Test"}),
+        ):
+            result = paper_input({"identifier": "10.1038/171737a0", "abstract": QUOTE})
+            self.assertEqual(result["abstract"], QUOTE)
+            self.assertTrue(result["abstractIsExcerpt"])
+
     def test_agent_card_rejects_bad_quotes_and_uses_updated_source(self):
         app = App(self.path)
         self.addCleanup(app.pool.shutdown)
@@ -224,12 +304,19 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(drain()["state"], "ready")
             self.assertEqual(model.call_count, 3)
             images.assert_not_called()
+            app.post("/api/decision", {**body, "status": "include"})
+            app.post("/api/source", {**body, "text": QUOTE + " after inclusion"})
+            self.assertEqual(drain()["state"], "absent")
+            app.post("/api/card", body)
+            self.assertEqual(drain()["state"], "ready")
+            app.post("/api/undo", {"project": 1})
+            model.reset_mock()
             app.post(
                 "/api/settings",
                 {"project": 1, "language": "ru", "search": {"provider": "codex", "model": "test"}},
             )
             self.assertEqual(drain()["slides"][0]["ru"], "Результат 0")
-            self.assertEqual(model.call_count, 3)
+            self.assertEqual(model.call_count, 0)
             with patch.dict("os.environ", REVIEW_CARD_API_KEY="fixture"):
                 app.post(
                     "/api/settings",

@@ -161,10 +161,11 @@ class CardQueue:
             # Process the visible inbox first, even if the agent ranked it differently.
             wanted = set(ids)
             for row in db.execute(
-                "SELECT id FROM papers WHERE project=? AND status='inbox' ORDER BY rowid", (project,)
+                "SELECT id,status FROM papers WHERE project=? AND status!='exclude' ORDER BY rowid",
+                (project,),
             ):
                 paper_id = row["id"]
-                if paper_id not in wanted:
+                if paper_id not in wanted or (not retry and row["status"] != "inbox"):
                     continue
                 if retry:
                     db.execute(

@@ -277,6 +277,8 @@ def agent_env(provider, agent, *, configured=False):
 
 def classify(message, fallback="Agent returned an error"):
     text = ANSI.sub("", message).casefold()
+    if "variant unavailable for " in text:
+        return ProviderError("OpenCode rejected the selected reasoning variant", "variant_unavailable")
     if re.search(
         r"\b(model_not_found|model_not_available|unsupported_model)\b"
         r"|\bmodel\b[^\n]{0,135}\b(?:does not exist|not supported|is not available|not found)\b",

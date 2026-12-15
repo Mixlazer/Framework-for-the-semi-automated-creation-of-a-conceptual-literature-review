@@ -5,9 +5,13 @@ import json
 import logging
 import os
 import re
+import socket
 import subprocess
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from copy import deepcopy
+from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -62,7 +66,8 @@ def paper_input(body):
         identifier = identifier.split("doi.org/", 1)[1]
     if identifier.startswith(("https://arxiv.org/", "http://arxiv.org/")):
         identifier = (
-            identifier.split("arxiv.org/", 1)[1]
+            urlsplit(identifier)
+            .path.lstrip("/")
             .removeprefix("abs/")
             .removeprefix("pdf/")
             .removesuffix(".pdf")
@@ -87,7 +92,10 @@ def paper_input(body):
 
         try:
             result = sources.crossref_request("/" + quote(doi, safe="/"))
-            return sources.crossref_paper(result["message"])
+            found = sources.crossref_paper(result["message"])
+            if abstract and not found.get("abstract"):
+                found.update(abstract=abstract, abstractIsExcerpt=True)
+            return found
         except (OSError, ValueError, KeyError, TypeError):
             if title:
                 return {
@@ -99,8 +107,6 @@ def paper_input(body):
                     "origin": "Manual",
                 }
     if title:
-        from hashlib import sha256
-
         url = urlsplit(identifier)
         if url.scheme == "https" and url.hostname and not url.username and not url.password:
             return {
@@ -120,6 +126,7 @@ class App:
         self, path, *, workspace_root=None, folder_picker=None, cli_picker=None, export_picker=None
     ):
         self.store = Store(path)
+        self.resume = {}
         self.workspace_root = (
             Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
         )
@@ -151,8 +158,10 @@ class App:
                 if location:
                     workspaces.materialize(location, self.store.snapshot(db, project))
             except (OSError, ValueError):
+                db.execute("INSERT OR IGNORE INTO pending_sync VALUES(?)", (project,))
                 LOG.warning("Could not update workspace files for project %s", project)
                 return False
+            db.execute("DELETE FROM pending_sync WHERE project=?", (project,))
         return True
 
     def new_project(self, body):
@@ -163,6 +172,7 @@ class App:
         settings = {
             role: providers.validate_route(object_field(body, role)) for role in ("search", "verify")
         }
+        settings["workspaceId"] = uuid.uuid4().hex
         settings["autoPhotos"] = bool(os.getenv("REVIEW_CARD_API_KEY")) and body.get("autoPhotos") is True
         try:
             parent = workspaces.project_parent(line(body, "parentFolder", 4096), self.workspace_root)
@@ -171,7 +181,7 @@ class App:
                     "INSERT INTO projects(title,question,language,settings,workspace) VALUES(?,?,?,?,?)",
                     (name, question or name, language, dumps(settings), str(folder)),
                 ).lastrowid
-                workspaces.materialize(folder, self.store.snapshot(db, project))
+                workspaces.materialize(folder, self.store.snapshot(db, project), creating=True)
         except OSError as exc:
             raise ValueError("Could not create the review files in the chosen folder") from exc
         return {"id": project, "workspace": str(folder)}
@@ -182,6 +192,8 @@ class App:
             if route == "/api/card":
                 return self.cards.get(project, query.get("paper", [""])[0])
             if route == "/api/state":
+                pending = db.execute("SELECT 1 FROM pending_sync WHERE project=?", (project,)).fetchone()
+                warning = bool(pending and not self.sync_workspace(project))
                 db.execute("BEGIN")
                 active = db.execute("SELECT DISTINCT project FROM jobs WHERE state IN ('queued','running')")
                 snapshot = self.store.snapshot(db, project)
@@ -199,9 +211,13 @@ class App:
                     "AND json_extract(data, '$.language')=? ORDER BY id DESC LIMIT 1",
                     (project, snapshot["project"]["language"]),
                 ).fetchone()
+                last_answer = json.loads(answer["data"]) if answer else None
+                if last_answer and last_answer.get("corpusDigest") != self.store.corpus_digest(db, project):
+                    last_answer = None
                 return {
                     **snapshot,
-                    "lastAnswer": json.loads(answer["data"]) if answer else None,
+                    "workspaceWarning": warning,
+                    "lastAnswer": last_answer,
                     "capabilities": self.capabilities(),
                     "activeJobProjects": [row["project"] for row in active],
                 }
@@ -375,7 +391,19 @@ class App:
             elif route == "/api/undo":
                 self.store.undo(db, project)
             elif route == "/api/papers":
-                reply = {"id": self.store.put_paper(db, project, paper)}
+                ident = self.store.put_paper(db, project, paper, confirm=body.get("confirmUpdate", False))
+                if not ident:
+                    return {"confirmUpdate": True}
+                reply = {"id": ident}
+                excerpt = line(body, "abstract", 11000)
+                if excerpt and excerpt != paper.get("abstract"):
+                    saved = self.store.paper(db, project, ident)
+                    self.store.save_source(
+                        db,
+                        project,
+                        saved,
+                        {"kind": "excerpt", "url": saved["url"], "blocks": source_blocks(excerpt)},
+                    )
             elif route == "/api/source":
                 paper = self.store.paper(db, project, line(body, "paper", 300))
                 value = line(body, "text", 260000)
@@ -400,7 +428,7 @@ class App:
                 job = db.execute("INSERT INTO jobs(project,kind) VALUES(?,?)", (project, kind)).lastrowid
             else:
                 raise LookupError("Unknown route")
-        if route == "/api/source" and refresh_guide:
+        if route == "/api/source" and refresh_guide and paper["status"] == "inbox":
             self.cards.enqueue(project, [paper["id"]], config["settings"])
         if route == "/api/jobs":
             self.pool.submit(self.job, job, project, kind, body, config)
@@ -423,7 +451,9 @@ class App:
             self.update_job(job, "running", snapshot)
 
         try:
-            workspaces.available_workspace(config["workspace"])
+            location = workspaces.available_workspace(config["workspace"])
+            if location:
+                workspaces.check_owner(location, config)
             if kind in ("discover", "research"):
                 data = self.discover(project, config, body, progress, expand=kind == "research")
             elif kind == "build":
@@ -449,9 +479,35 @@ class App:
                         warnings = []
                 else:
                     warnings = []
-                review = knowledge.review_with_models(
-                    config, pairs, settings.get("search", {}), settings.get("verify", {}), progress
-                )
+                # Reuse completed calls only on a retry of the same timed-out build.
+                fingerprint = sha256(dumps([config, pairs]).encode()).digest()
+                with self.workspace_lock:
+                    previous, completed = self.resume.pop(project, (None, {}))
+                if previous != fingerprint:
+                    completed = {}
+
+                def generate(*args, **kwargs):
+                    key = sha256(dumps([args, kwargs]).encode()).digest()
+                    if key not in completed:
+                        completed[key] = providers.generate(*args, **kwargs)
+                    return deepcopy(completed[key])
+
+                try:
+                    review = knowledge.review_with_models(
+                        config,
+                        pairs,
+                        settings.get("search", {}),
+                        settings.get("verify", {}),
+                        progress,
+                        generate=generate,
+                    )
+                except providers.ProviderError as error:
+                    if error.code == "timeout":
+                        with self.workspace_lock:
+                            if len(self.resume) >= 4:
+                                self.resume.pop(next(iter(self.resume)), None)
+                            self.resume[project] = (fingerprint, completed)
+                    raise
                 with self.store.db() as db:
                     db.execute("BEGIN IMMEDIATE")
                     if self.store.revision(db, project) != revision:
@@ -479,9 +535,14 @@ class App:
                     raise ValueError("Enter a question and select a verification model")
                 with self.store.db() as db:
                     retrieved = self.search(db, project, config, query)
+                    digest = self.store.corpus_digest(db, project)
+                answer = knowledge.answer_query(config, query, retrieved)
                 data = {
-                    **knowledge.answer_query(config, query, retrieved),
+                    **answer,
+                    "outcome": "answered" if answer.get("answer") else "insufficient",
                     "q": query,
+                    "corpusDigest": digest,
+                    "retrieved": len(retrieved["citations"]),
                     "language": config["language"],
                 }
             else:
@@ -655,6 +716,7 @@ class App:
                     for row in knowledge.rows(screening, "papers")
                     if (ident := knowledge.string(row.get("id"), 240)) in candidates
                 ]
+                progress("agentScreen", 92, skipped=max(0, len({p["id"] for p in selected}) - 15))
                 ranked = knowledge.screened_papers(
                     screening, selected or ordered(candidates.values()), config["language"]
                 )[:15]
@@ -740,6 +802,12 @@ class TextDocument:
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, address, app):
         super().__init__(address, Handler)

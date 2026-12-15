@@ -16,7 +16,6 @@ from .store import dumps
 
 APP_NAME = "Ревизия · Revision"
 APP_MUTEX = r"Local\RevisionDesktop"
-APP_PORT = 48765
 LOG = logging.getLogger(__name__)
 
 
@@ -149,7 +148,16 @@ def desktop():
         cli_picker=pick_cli,
         export_picker=pick_export,
     )
-    with serving(app, APP_PORT) as address:
+    # Keep browser storage stable across launches without sharing a fixed WSL/Windows port.
+    port_file = data / "desktop-port"
+    port = 0
+    with suppress(OSError, ValueError):
+        saved = int(port_file.read_text(encoding="ascii"))
+        if 1024 <= saved <= 65535:
+            port = saved
+    with serving(app, port) as address:
+        with suppress(OSError):
+            workspaces.atomic_text(port_file, address.rsplit(":", 1)[1])
         window = webview.create_window(APP_NAME, address, width=1280, height=850, min_size=(420, 540))
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         webview.start(

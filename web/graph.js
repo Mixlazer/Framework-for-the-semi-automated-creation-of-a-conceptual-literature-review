@@ -28,6 +28,10 @@ function layout(nodes, edges) {
       const a = points[i];
       for (let j = i + 1; j < size; j++) {
         const b = points[j], dx = a.x - b.x, dy = a.y - b.y;
+        if (size <= 22 && Math.abs(dx)<212 && Math.abs(dy)<40) {
+          const push = (dy<0 ? -1 : 1)*(41-Math.abs(dy))*.38;
+          a.dy+=push; b.dy-=push;
+        }
         const distSquared = Math.max(144, dx * dx + dy * dy);
         const strength = repulsion / (distSquared * Math.sqrt(distSquared));
         a.dx += dx * strength; a.dy += dy * strength;
@@ -77,7 +81,7 @@ export function drawGraph(nodes, edges, kind, translations) {
     const {x,y} = coords.get(n.id), r = Math.min(12, 6 + (degree.get(n.id) || 0) * .68);
     return `<g class="graph-node" role="button" tabindex="0" aria-label="${esc(n.title)}" aria-pressed="false" data-node="${esc(n.id)}" data-status="${esc(n.status)}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})">
       <title>${esc(n.title)}${n.year ? " · " + esc(n.year) : ""}</title><circle class="node-hit" fill="transparent" r="22" vector-effect="non-scaling-stroke"/><circle class="node-dot" r="${r}"/>
-      <text class="node-label" x="0" y="${r + 15}" text-anchor="middle">${esc(label(n.label || n.title))}</text></g>`;
+      <title>${esc(n.title)}</title><text class="node-label" x="0" y="${r + 15}" text-anchor="middle">${esc(label(n.label || n.title))}</text></g>`;
   }).join("");
   const legend = kind === "papers" ? `<div class="graph-legend"><span><b></b>${esc(translations.graphCites)}</span><span><b class="dashed"></b>${esc(translations.graphRelated)}</span></div>` : "";
   const heading = {papers:translations.paperGraph,terms:translations.termGraph}[kind] || translations.knowledge;

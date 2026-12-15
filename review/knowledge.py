@@ -218,6 +218,7 @@ def validated_claims(raw, paper, source):
                 "quote": quote,
                 "claim": claim,
                 "sourceVersion": source.get("version"),
+                "sourceTitle": paper.get("title"),
                 "limits": string(row.get("limits"), 360),
                 "sourceText": block["text"][:2400],
                 "type": string(row.get("type"), 26),
@@ -311,7 +312,8 @@ def generated_review(out, claims, config):
     }
 
 
-def review_with_models(config, pairs, search_route, verify_route, progress):
+def review_with_models(config, pairs, search_route, verify_route, progress, *, generate=None):
+    generate = generate or providers.generate
     if verify_route.get("provider", "builtin") == "builtin":
         raise ValueError("Select a verification model to generate analytic cards")
     extract_route = search_route if search_route.get("provider", "builtin") != "builtin" else verify_route
@@ -323,7 +325,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
             omitted.append(paper["id"])
             continue
         blocks = selected_blocks(source["blocks"], question)
-        out = providers.generate(
+        out = generate(
             extract_route,
             PROMPTS["extract"] + " For each explicitly stated relation also emit triple with string fields "
             "subject, subjectType, relation, object, objectType. Omit triple for standalone claims.",
@@ -341,7 +343,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     verified = {}
     for start in range(0, len(claims), 9):
         batch = claims[start : start + 9]
-        out = providers.generate(
+        out = generate(
             verify_route,
             PROMPTS["verify"] + " A claim with a triple is supported only if its predicate, orientation "
             "and both typed endpoints are supported by the source.",
@@ -364,7 +366,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     if not accepted:
         raise providers.ProviderError("No extracted evidence was supported by the verification route")
     progress("synthesize", 88)
-    out = providers.generate(
+    out = generate(
         verify_route,
         PROMPTS["synthesize"]
         + " Induce an ontology: add types [{id,label,parent}] with stable ASCII slugs "
@@ -380,7 +382,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress):
     )
     review = generated_review(out, accepted, config)
     progress("audit", 95)
-    audit = providers.generate(
+    audit = generate(
         verify_route,
         PROMPTS["audit"] + " Echo the predicate slug on each accepted typed edge. Verify each relation and "
         "its direction using the cited triplets. Return approved type IDs in types and approved immediate "

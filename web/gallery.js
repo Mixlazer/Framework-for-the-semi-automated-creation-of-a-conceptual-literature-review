@@ -87,7 +87,7 @@ export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-
         <p class="story-copy"></p>
         <blockquote class="guide-quote" hidden></blockquote>
         <small class="credit"></small>
-        ${detailsId==="saved-details" || p.guide && !agent?"":agent?`<button class="btn small" data-generate="card">${tr("Создать серию агентом","Generate with search agent")}</button>`:verify?`<button class="btn small" data-generate="slides">${tr("Создать подписи","Generate captions")}</button>`:
+        ${(detailsId==="saved-details" || p.guide) && !agent?"":agent?`<button class="btn small" data-generate="card">${tr("Создать серию агентом","Generate with search agent")}</button>`:verify?`<button class="btn small" data-generate="slides">${tr("Создать подписи","Generate captions")}</button>`:
           `<button class="btn small" data-action="settings">${tr("Выбрать модель для подписей","Choose a caption model")}</button>`}
         ${photos?`<button class="btn small" data-generate="photos">${tr("Создать фото · платно","Generate photos · paid")}</button>`:""}
       </section>
@@ -182,14 +182,14 @@ export function bindGallery(card,p,lang,project,api,announce) {
   photo.onpointerdown=e=>{
     if (!e.isPrimary || e.button!==0) return;
     start={x:e.clientX,y:e.clientY,id:e.pointerId};
-    if(e.pointerType!=="mouse") photo.setPointerCapture(e.pointerId);
+    photo.setPointerCapture(e.pointerId);
   };
   card.onpointercancel=()=>{start=null;};
   card.onpointerup=e=>{
     if (start?.id!==e.pointerId) return;
     const dx=e.clientX-start.x,dy=e.clientY-start.y;
     start=null;
-    if (e.pointerType!=="mouse" && Math.abs(dx)>Math.max(25,Math.abs(dy))) show(index+(dx<0?1:-1));
+    if (Math.abs(dx)>Math.max(25,Math.abs(dy))) show(index+(dx<0?1:-1));
     else if (Math.hypot(dx,dy)<6) show(index+(e.clientX<photo.getBoundingClientRect().left+photo.clientWidth/2?-1:1));
   };
 
@@ -243,6 +243,8 @@ export function bindGallery(card,p,lang,project,api,announce) {
         status.textContent=missing?tr("Добавьте текст статьи для создания серии.","Add source text to generate slides."):
           tr("Серия не создана. Можно повторить попытку.","Guide unavailable. You can try again.");
         if (data.error==="timeout") status.textContent=tr("Агент не успел создать серию. Повторите попытку.","Guide generation timed out. Try again.");
+        if (data.error==="variant_unavailable") status.textContent=tr("Выберите другой уровень рассуждения в настройках поиска.","Choose another reasoning level in search settings.");
+        if (data.error==="quota") status.textContent=tr("Достигнут лимит модели. Подождите или смените модель поиска.","Model limit reached. Wait or change the search model.");
         if(automatic) {
           automatic.hidden=missing;
           if(!missing) automatic.textContent=tr("Повторить генерацию","Retry generation");

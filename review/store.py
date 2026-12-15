@@ -11,6 +11,7 @@ LANGUAGES = ("ru", "en")
 CORPUS_FIELDS = ("title", "url", "abstract", "abstractIsExcerpt")
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS pending_sync (project INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, question TEXT NOT NULL,
     language TEXT NOT NULL CHECK(language IN ('ru','en')), settings TEXT NOT NULL DEFAULT '{}', revision INTEGER NOT NULL DEFAULT 0
@@ -172,7 +173,7 @@ class Store:
             raise LookupError("Publication not found")
         return {**json.loads(row["data"]), "status": row["status"], "note": row["note"]}
 
-    def put_paper(self, db, project, paper):
+    def put_paper(self, db, project, paper, *, confirm=None):
         aliases = identifiers(paper)
         target_id = paper["id"]
         existing = db.execute("SELECT id,data,status FROM papers WHERE project=?", (project,)).fetchall()
@@ -188,6 +189,8 @@ class Store:
             **{k: v for k, v in paper.items() if v and k not in ("status", "note")},
             "id": target_id,
         }
+        if confirm is False and old and any(old.get(k) != merged.get(k) for k in CORPUS_FIELDS):
+            return None
         for field in ("summaries", "triage"):
             if field in old and field in paper:
                 merged[field] = {**old[field], **paper[field]}
@@ -317,6 +320,27 @@ class Store:
         review["stale"] = review["revision"] != self.revision(db, project) and (
             not digest or digest != self.corpus_digest(db, project)
         )
+        if review["stale"]:
+            papers = {p["id"]: p for p in self.papers(db, project)}
+            versions = {}
+            for concept in review["concepts"]:
+                valid = []
+                for item in concept["evidence"]:
+                    ident = item["paper"]
+                    paper = papers.get(ident)
+                    if not paper or paper["status"] not in CORPUS:
+                        continue
+                    if ident not in versions:
+                        versions[ident] = self.source(db, project, paper)["version"]
+                    if item.get("sourceVersion", versions[ident]) != versions[ident]:
+                        continue
+                    if item.get("sourceTitle", paper["title"]) != paper["title"]:
+                        continue
+                    valid.append(item)
+                concept["evidence"] = valid
+            review["concepts"] = [c for c in review["concepts"] if c["evidence"]]
+            review["intro"] = ""
+            review["edges"] = []
         return review
 
 

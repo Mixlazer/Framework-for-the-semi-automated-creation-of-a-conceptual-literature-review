@@ -33,6 +33,16 @@ const catalogRequests = new WeakMap();
 const catalogLabels = new WeakMap();
 const catalogEfforts = new WeakMap();
 const codexEfforts = ["none","minimal","low","medium","high","xhigh","max","ultra"];
+// OpenCode 2.5.1 lists IDs only. Prefer catalog metadata when available.
+// These routes rejected one or more of the three presets. Custom #variants remain editable.
+const openCodePresets = new Map([
+  ["opencode-go/deepseek-v4.1-flash",["low","high"]],
+  ["opencode-go/glm-5.3-flash",["low","high"]],
+  ["opencode-go/hy4-flash",["high"]],
+  ["opencode-go/mimo-v2.6-flash",[]],
+  ["opencode-go/qwen3.8-flash",["low","medium"]],
+  ["opencode-go/subq-savant-1.4-free",["low","high"]],
+]);
 const topics = new Map();
 const jobTopics = new Set();
 const pollingTopics = new Set();
@@ -157,6 +167,8 @@ async function load({incoming=false,restoreAnswer=false}={}) {
     remember("project", String(view.project));
   }
   view.language = data.project.language;
+  if (view.answer?.corpusDigest !== data.lastAnswer?.corpusDigest) view.answer=null;
+  if (data.workspaceWarning) announce(t("workspaceWarning"),8000);
   if (restoreAnswer && data.lastAnswer?.q && !view.searchResult &&
       (data.lastAnswer.citations || []).every(e => kept(byId(e.paper))) &&
       (!view.searchQuery || view.searchQuery === data.lastAnswer.q)) {
@@ -229,7 +241,8 @@ function refreshTopicActivity() {
 function renderTop() {
   const topic = (project, menu=false) => {
     const selected = project.id === view.project;
-    const label = selected ? title() : project.title;
+    const duplicate = state.projects.some(p=>p.id!==project.id && p.title===project.title);
+    const label = (duplicate ? "#" + project.id + " · " : "") + (selected ? title() : project.title);
     return `<button type="button" class="${menu ? "topic-menu-item" : "topic-tab"}" data-action="switch-project" data-project="${project.id}"
       ${menu ? `aria-current="${selected}"` : `role="tab" aria-selected="${selected}" aria-controls="content" tabindex="${selected ? 0 : -1}"`}
       title="${esc(label)}"><i class="topic-activity" role="img"></i><span>${esc(label)}</span></button>`;
@@ -314,7 +327,7 @@ function renderBoard() {
       <div class="mobile-decisions" aria-label="${esc(t("decision"))}">${buckets.map(b =>
         button(t(b.status),b.icon,"send","small",`data-status="${b.status}"`)).join("")}</div>
       <div class="sort-footer"><span>${esc(t("awaiting"))} <strong class="queue-size"></strong> · ${esc(t("included"))} <strong class="included-size"></strong></span>
-      <span class="key-hint">${esc(t("selectHint"))} <kbd>←</kbd><kbd>↑</kbd><kbd>↓</kbd><kbd>→</kbd></span>
+      <span class="key-hint">${esc(t("selectHint"))} <kbd>Shift</kbd> + ← ↑ ↓ →</span>
       ${iconButton(undoLabel(),"undo","undo")}</div></section>`;
     arena = content.querySelector(".arena");
     bindBuckets();
@@ -423,7 +436,7 @@ function bindBuckets() {
   };
   content.querySelectorAll(".bucket").forEach(bucket => {
     bucket.addEventListener("pointerenter", event => {
-      if (!drag && !historyPinned && event.pointerType !== "touch") showHistory(bucket);
+      if (!drag && !historyPinned && counts(bucket.dataset.status) && event.pointerType !== "touch") showHistory(bucket);
     });
     bucket.addEventListener("pointerleave", delayClose);
     bucket.addEventListener("click", () => { if (!drag) showHistory(bucket, true); });
@@ -451,7 +464,7 @@ function bindDrag() {
   };
   card.addEventListener("pointerdown", event => {
     if (drag || view.loading || event.button !== 0 || event.target.closest("button,a,.story-body") ||
-        (event.pointerType!=="mouse" && event.target.closest(".photo"))) return;
+        event.target.closest(".photo")) return;
     dismissHistory();
     drag = {x:event.clientX, y:event.clientY, id:event.pointerId, target:null, frame:0};
     card.setPointerCapture(event.pointerId);
@@ -596,7 +609,7 @@ function evidenceCard(e) {
   const label = e.n ? "[" + e.n + "] " : "";
   const status = e.status === "curated" ? "curatedStatus" : e.status;
   return `<div class="source-card">${external(e.url,label + (p?.title || e.title || t("source")))}
-    <small>${esc(t(e.kind))} · ${esc(e.block)}${status ? " · " + esc(t(status)) : ""}</small>
+    <small>${esc(t(e.kind))}${e.kind===e.block?"":" · "+esc(e.block)}${status ? " · " + esc(t(status)) : ""}</small>
     ${e.quote ? `<blockquote>${esc(e.quote)}</blockquote>` : ""}<p>${esc(e.claim)}</p>
     ${e.quote && e.kind !== "annotated" ? button(t("viewSource"),"file","saved-source","small",`data-id="${esc(e.paper)}" data-block="${esc(e.block)}" data-version="${esc(e.sourceVersion || "")}"`) : ""}
     ${e.limits ? `<small>${esc(t("limitations"))} · ${esc(e.limits)}</small>` : ""}
@@ -693,7 +706,7 @@ function renderSearchResults() {
   }
   const matches = result?.matches || [];
   const heading = result?.method === "lexical+graph" ? t("graphLexical") : result?.method;
-  output.innerHTML = `${answer ? `<h3>${esc(t("answer"))}</h3><p>${esc(answer.answer || t("noAnswer"))}</p>
+  output.innerHTML = `${answer ? `<h3>${esc(t("answer"))}</h3><p>${esc(answer.answer || (t("noAnswer") + " · " + tr("Фрагментов найдено","Passages retrieved") + " " + (answer.retrieved ?? 0)))}</p>
     ${answer.citations?.length ? `<h3>${esc(t("graphSources"))}</h3>${answer.citations.map(evidenceCard).join("")}` : ""}` : ""}
     ${result ? `<p><small>${esc(heading)}${result.warning ? " · " + esc(t("embedderWarning")) : ""}</small></p>
     ${matches.length ? `<div class="result-list">${matches.map(m => `<button type="button" data-action="${({concept:"term-node",paper:"paper",source:"saved-source"})[m.type]}" data-id="${esc(m.id)}"
@@ -763,7 +776,7 @@ function renderKnowledge() {
   content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title())}
   ${reviewNotice(state.review)}
   ${searchPanel()}${ontologyPanel()}
-  <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${esc(t("noGraph"))}</aside></section>${jump("index","prev")}`;
+  <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${concepts.length ? "" : counts("include") ? button(t("build"),"spark","build") : '<a href="#board">'+esc(tr("Вернуться к отбору","Return to triage"))+'</a>'}</aside></section>${jump("index","prev")}`;
   bindGraph(content.querySelector(".graph-stage"),selectConcept,view.camera.knowledge);
   if (concepts.length) selectConcept(known.has(view.selectedTerm) ? view.selectedTerm : concepts[0].id);
   bindSearch();
@@ -827,14 +840,27 @@ function bindForm(selector, handler) {
     try {
       await handler(data, form);
     } catch (exc) {
-      if (error) { error.hidden = false; error.textContent = exc.message; }
+      if (error) {
+        const messages = new Map([
+          ["Invalid model ID",tr("Проверьте ID модели. Пробелы недопустимы.","Check the model ID. Spaces are not allowed.")],
+          ["Key variable must be OPENAI_API_KEY or REVIEW_<NAME>_API_KEY",tr("Введите OPENAI_API_KEY или REVIEW_<ИМЯ>_API_KEY.","Enter OPENAI_API_KEY or REVIEW_<NAME>_API_KEY.")],
+        ]);
+        error.hidden=false;
+        error.textContent=messages.get(exc.message) || exc.message;
+        error.tabIndex=-1;
+        error.focus();
+        error.scrollIntoView({block:"nearest"});
+      }
       else announce(exc.message);
     } finally { submits.forEach(button => { button.disabled = false; }); }
   });
 }
-function openPaper(id) {
+let sourceDraft;
+function openPaper(id, back=false) {
   const p = byId(id);
   if (!p) return;
+  const draft = back && sourceDraft?.project===view.project && sourceDraft.id===id ? sourceDraft.text : p.note;
+  sourceDraft=null;
   dialog(p.title, `<p>${esc((p.authors ?? []).join(", "))}${p.year ? " · " + esc(p.year) : ""}</p>
     <p>${esc(description(p))}</p>
     ${p.triage?.[view.language] ? `<p class="state-note">${esc(p.triage[view.language])}</p>` : ""}
@@ -845,7 +871,7 @@ function openPaper(id) {
     ${p.arxiv ? button(t(hosted() ? "importHtml" : "importPdf"),"download","import","small",`data-id="${esc(p.id)}"`) : ""}</div>
     <details class="saved-guide"><summary>${tr("Слайды статьи","Paper slides")}</summary></details>
     <form id="paper-form" class="modal-actions" data-paper="${esc(p.id)}">
-    ${labeled("notes","note",'maxlength="2500"',p.note,"textarea")}
+    ${labeled("notes","note",'maxlength="2500"',draft,"textarea")}
     <button class="btn" type="submit">${esc(t("save"))}</button></form>
     <h3>${esc(t("decision"))}</h3><div class="choice-list">${[...buckets,{status:"inbox",icon:"layers"}].map(b =>
       button(t(b.status),b.icon,"move", b.status === p.status ? "small current" : "small",
@@ -855,7 +881,7 @@ function openPaper(id) {
     if(!guide.open || guide.querySelector("article")) return;
     const article=document.createElement("article");
     article.className="saved-card";
-    article.innerHTML=gallery(p,view.language,"",external(p.url),false,false,false,"saved-details");
+    article.innerHTML=gallery(p,view.language,"",external(p.url),false,false,p.status!=="exclude" && ["codex","opencode"].includes(config().search?.provider),"saved-details");
     guide.append(article);
     bindGallery(article,p,view.language,view.project,api,announce);
   };
@@ -870,13 +896,17 @@ async function openSavedSource(id, block, version, offset=0, trigger=null) {
     source = await api("source",null,{paper:id,offset,...(block ? {block} : {}),...(version ? {version} : {})});
   } finally { if (trigger) trigger.disabled = false; }
   if (project !== view.project || (trigger && (!trigger.isConnected || !modal.open))) return;
+  if (!trigger) {
+    const form=modal.querySelector("#paper-form");
+    sourceDraft=modal.open && form?.dataset.paper===id ? {project,id,text:form.elements.note.value} : null;
+  }
   const first = source.offset ?? 0, end = first + source.blocks.length;
   const pageButton = (key, glyph, start) => button(t(key),glyph,"source-page","small",
     `data-id="${esc(id)}" data-version="${esc(source.version)}" data-offset="${start}"`);
   const count = block || !source.blocks.length ? source.total : `${first + 1}–${end} / ${source.total}`;
   dialog(t("sourceText"), `<p>${esc(p.title)}</p><p>${esc(t(source.kind))} · ${esc(t("sourceCount"))} ${count} ${external(source.url)}</p>
     ${source.blocks.length ? source.blocks.map(b => `<div class="source-block"><small>${esc(b.id)}</small><p>${esc(b.text)}</p></div>`).join("") : `<p>${esc(t("emptySource"))}</p>`}
-    <div class="modal-actions">${button(t("prev"),"left","paper","small",`data-id="${esc(id)}"`)}
+    <div class="modal-actions">${button(t("prev"),"left","back-paper","small",`data-id="${esc(id)}"`)}
     ${!block && first > 0 ? pageButton("previousBlocks","left",Math.max(0,first - 12)) : ""}
     ${!block && end < source.total ? pageButton("nextBlocks","right",end) : ""}</div>`);
   if (trigger) {
@@ -903,7 +933,9 @@ function openExcerpt(id) {
 }
 function openJournal() {
   const records = state.decisions.filter(d => byId(d.paper));
-  dialog(t("journal"),`<div class="dialog-table">${records.length ? records.map(d => `<button type="button" data-action="paper" data-id="${esc(d.paper)}" data-status="${esc(d.new_status)}"><span>${esc(byId(d.paper).title)}</span><small>${esc(t(d.noteOnly ? "noteEdited" : d.new_status))}</small></button>`).join("") :
+  const result = state.lastAnswer;
+  const last = result ? '<p class="state-note">'+esc(result.answer ? t("answer")+" · "+result.citations.length : t("noAnswer")+" · "+tr("Фрагментов найдено","Passages retrieved")+" "+(result.retrieved ?? 0))+'</p>' : "";
+  dialog(t("journal"),last+`<div class="dialog-table">${records.length ? records.map(d => `<button type="button" data-action="paper" data-id="${esc(d.paper)}" data-status="${esc(d.new_status)}"><span>${esc(byId(d.paper).title)}</span><small>${esc(t(d.noteOnly ? "noteEdited" : d.new_status))}</small></button>`).join("") :
     `<p>${esc(t("noJournal"))}</p>`}</div>${button(undoLabel(),"undo","undo","",records.length ? "" : "disabled")}`);
 }
 function openDiscovery(seed) {
@@ -927,7 +959,12 @@ function openManual() {
     ${labeled("abstractOptional","abstract",'maxlength="11000"',"","textarea")}
     ${formFooter(t("addPaper"))}</form>`);
   bindForm("#manual-form", async data => {
-    const saved = await api("papers",data);
+    let saved = await api("papers",{...data,confirmUpdate:false});
+    if (saved.confirmUpdate) {
+      if (!confirm(tr("Публикация уже есть. Заменить её данные и сбросить слайды? Решение и заметка сохранятся.",
+        "Replace this publication’s details and reset its slides? Its decision and note will be kept."))) return;
+      saved = await api("papers",{...data,confirmUpdate:true});
+    }
     modal.close();
     go("board");
     await load();
@@ -1035,19 +1072,33 @@ function getRoute(panel) {
 }
 function renderModelSelection(panel, effort=panel.querySelector(".reasoning-effort").value) {
   const {provider,model} = getRoute(panel);
-  const [base,variant] = provider === "opencode" ? model.split("#",2) : [model];
+  const openCode = provider === "opencode";
+  const [base,variant=""] = openCode ? model.split("#",2) : [model];
   const catalog = panel.querySelector(".catalog-models");
   if ([...catalog.options].some(option => option.value === model)) catalog.value = model;
   else catalog.value = [...catalog.options].some(option => option.value === base) ? base : "";
   const hint = panel.querySelector(".variant-hint");
-  hint.hidden = provider !== "opencode";
+  hint.hidden = !openCode;
   hint.textContent = variant ? t("openCodeVariant") + " · #" + variant : t("openCodeVariantHint");
-  panel.querySelector(".reasoning-choice").hidden = provider !== "codex";
-  const select = panel.querySelector(".reasoning-effort");
-  if (provider !== "codex") return select.replaceChildren();
   const catalogInfo = catalogEfforts.get(panel);
-  const options = catalogInfo?.efforts[model || catalogInfo.defaultModel] ?? codexEfforts;
+  const showEffort = provider === "codex" || (openCode && !catalogInfo?.legacyOpenCode);
+  panel.querySelector(".reasoning-choice").hidden = !showEffort;
+  const select = panel.querySelector(".reasoning-effort");
+  select.disabled = openCode && !base;
+  if (!showEffort) return select.replaceChildren();
+  const advertised = catalogInfo?.efforts[base || catalogInfo.defaultModel];
+  const presets = openCode ? (openCodePresets.get(base) ?? ["low","medium","high"]) : codexEfforts;
+  const options = Array.isArray(advertised) ? advertised : presets;
   select.replaceChildren(new Option(t("reasoningDefault"),""), ...options.map(value => new Option(value,value)));
+  if (openCode) {
+    if (base && !variant && !options.length) {
+      select.disabled = true;
+      hint.textContent = t("openCodeNoPresets");
+    }
+    if (variant && !options.includes(variant)) select.add(new Option(variant,variant));
+    select.value = variant;
+    return;
+  }
   select.value = options.includes(effort) ? effort : "";
 }
 function refreshRouteView(panel, effort) {
@@ -1074,6 +1125,7 @@ const connectionText = {
   login_required:"loginRequired", other_account:"differentBilling", not_installed:"cliMissing",
   endpoint_unavailable:"endpointUnavailable", incompatible:"cliUpdate", timeout:"connectionTimeout",
   quota:"quotaReached", catalog_unavailable:"catalogError", model_unavailable:"modelUnavailable",
+  variant_unavailable:"variantUnavailable",
 };
 const cliIssues = new Set(["login_required","other_account","not_installed","endpoint_unavailable","incompatible"]);
 function requireLaunchable(route,panel) {
@@ -1127,7 +1179,8 @@ async function fetchModels(panel) {
     if (route.model && route.modelLabel && !labels.has(route.model)) labels.set(route.model,route.modelLabel);
     catalogLabels.set(panel,labels);
     if (result.defaultModel && !getRoute(panel).model) panel.querySelector(".model").placeholder = labels.get(result.defaultModel) || t("modelDefault");
-    catalogEfforts.set(panel,{efforts:result.reasoningEfforts || {}, defaultModel:result.defaultModel});
+    catalogEfforts.set(panel,{efforts:result.reasoningEfforts || {}, defaultModel:result.defaultModel,
+      legacyOpenCode:route.provider === "opencode" && /^v?[01]\./.test(result.version)});
     renderModelSelection(panel);
     panel.querySelector(".model-choice").hidden = result.models.length === 0;
     connectionStatus(panel,route,result);
@@ -1148,6 +1201,13 @@ function bindRoutePanels(current) {
       renderModelSelection(panel);
     });
     model.addEventListener("input", () => renderModelSelection(panel));
+    panel.querySelector(".reasoning-effort").addEventListener("change", event => {
+      if (panel.querySelector(".provider").value !== "opencode") return;
+      const base = model.value.trim().split("#",1)[0];
+      const variant = event.target.value;
+      model.value = variant && base ? base + "#" + variant : base;
+      renderModelSelection(panel);
+    });
     panel.querySelector(".provider").addEventListener("change", () => {
       const currentProvider = getRoute(panel).provider;
       const previous = current[panel.dataset.role]?.provider === currentProvider ? current[panel.dataset.role] : {};
@@ -1323,6 +1383,7 @@ function jobMessage(job) {
     }
     return [
       t("added") + " " + (data.added ?? 0),modelIssueText(data.modelIssue),
+      data.skipped && tr("Сверх лимита 15 работ","Beyond the 15-paper limit")+" · "+data.skipped,
       limited.length && t("catalogLimited") + " · " + limited.join(", "),
       others.length && t("catalogWarnings") + " · " + others.join(", "),
     ].filter(Boolean).join(" · ");
@@ -1333,6 +1394,7 @@ function jobMessage(job) {
     data.sourceWarnings?.length && `${t("partialText")} ${data.sourceWarnings.length}`,
     data.typedRelations === 0 && t("noTypedRelations"),
   ].filter(Boolean).join(" · ");
+  if (job.kind === "answer" && !data.answer) return t("noAnswer")+" · "+tr("Фрагментов найдено","Passages retrieved")+" "+(data.retrieved ?? 0);
   if (job.kind === "import") return `${t("imported")} ${data.blocks}`;
   return t("completed");
 }
@@ -1354,7 +1416,7 @@ async function pollTopic(project) {
     else jobTopics.delete(project);
     if (latest && !active && latest.id > (topic.seen ?? latest.id - (wanted ? 1 : 0))) {
       topic.completion = latest;
-      topic.reload ||= latest.kind !== "answer";
+      topic.reload = true;
     }
     if (latest && !active) topic.seen = latest.id;
     if (!active && !latest) topic.seen = 0;
@@ -1373,7 +1435,7 @@ async function pollTopic(project) {
     const job = topic.completion;
     topic.completion = null;
     if (job.state === "done" && job.kind === "answer" && job.data.language === view.language && job.data.q === view.searchQuery) {
-      view.answer = job.data;
+      view.answer = state.lastAnswer?.corpusDigest===job.data.corpusDigest ? job.data : null;
       if (view.page === "knowledge") renderSearchResults();
     }
     if (job.state === "done" && job.kind === "build" && !modal.open) go("index");
@@ -1452,6 +1514,7 @@ const actions = {
   },
   close:() => modal.close(), "history-close":dismissHistory, "history-prev":() => moveHistory(-1), "history-next":() => moveHistory(1),
   paper:button => openPaper(button.dataset.id),
+  "back-paper":button => openPaper(button.dataset.id,true),
   move:button => decide(button.dataset.id,button.dataset.status,modal.querySelector("[name=note]")?.value),
   send:button => {
     const p = papers().find(p => p.status === "inbox");
@@ -1505,6 +1568,12 @@ document.addEventListener("keydown", event => {
   const paper = papers().find(p => p.status === "inbox");
   if (direction && paper) {
     event.preventDefault();
+    if (event.repeat || view.loading) return;
+    if (!event.shiftKey && ["left","right"].includes(direction)) {
+      content.querySelector('.top-card [data-step="'+(direction==="left"?"-1":"1")+'"]')?.click();
+      return;
+    }
+    if (!event.shiftKey) return;
     decide(paper.id,buckets.find(b => b.direction === direction).status);
   }
 });

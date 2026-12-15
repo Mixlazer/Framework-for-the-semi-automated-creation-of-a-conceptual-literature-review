@@ -254,6 +254,9 @@ class Agents(unittest.TestCase):
         )
         self.assertEqual(agents.normalized_output(stream, "codex"), "ok")
         self.assertEqual(agents.classify("Redirected to a quota status page").code, "agent_error")
+        self.assertEqual(
+            agents.classify("Variant unavailable for example/model: medium").code, "variant_unavailable"
+        )
         with self.assertRaisesRegex(providers.ProviderError, "quota"):
             agents.normalized_output('{"type":"error","error":{"message":"rate limit"}}', "opencode")
 
@@ -447,6 +450,26 @@ class NativeResearch(unittest.TestCase):
 
 
 class Workspaces(unittest.TestCase):
+    def test_project_manifest_preserves_effort_without_connection_details(self):
+        with TemporaryDirectory() as temp:
+            app = App(Path(temp) / "store.sqlite")
+            try:
+                search = {"provider": "codex", "model": "fixture", "reasoningEffort": "low"}
+                verify = {"provider": "opencode", "model": "fixture/model#high", "auth": "configured"}
+                created = app.new_project(
+                    {"title": "Routes", "language": "ru", "search": search, "verify": verify}
+                )
+                path = Path(created["workspace"]) / "project.json"
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["search"], search)
+                self.assertEqual(saved["verify"], {"provider": "opencode", "model": "fixture/model#high"})
+                defaults = {"project": created["id"], "language": "en", "search": {"provider": "codex"}}
+                app.post("/api/settings", defaults)
+                self.assertNotIn("reasoningEffort", json.loads(path.read_text(encoding="utf-8"))["search"])
+            finally:
+                app.pool.shutdown()
+                app.cards.pool.shutdown()
+
     def test_migration_and_concurrent_projects_keep_existing_folders(self):
         with TemporaryDirectory() as temp:
             root = Path(temp).resolve()
