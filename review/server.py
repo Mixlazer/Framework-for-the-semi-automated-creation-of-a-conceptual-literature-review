@@ -152,11 +152,14 @@ class App:
 
     def sync_workspace(self, project):
         with self.workspace_lock, self.store.db() as db:
-            db.execute("BEGIN")
             try:
-                location = workspaces.available_workspace(self.store.project(db, project)["workspace"])
+                # Release the read snapshot before file I/O and the pending_sync write.
+                with db:
+                    db.execute("BEGIN")
+                    location = workspaces.available_workspace(self.store.project(db, project)["workspace"])
+                    snapshot = self.store.snapshot(db, project) if location else None
                 if location:
-                    workspaces.materialize(location, self.store.snapshot(db, project))
+                    workspaces.materialize(location, snapshot)
             except (OSError, ValueError):
                 db.execute("INSERT OR IGNORE INTO pending_sync VALUES(?)", (project,))
                 LOG.warning("Could not update workspace files for project %s", project)
