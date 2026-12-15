@@ -1,22 +1,54 @@
 import {esc} from "./graph.js";
 import {icon} from "./icons.js";
 
-const topics = {
-  influence:["Убеждение","Persuasion",/persua|mislead|conformity|влияни|убежд/i],
-  systems:["Устройство систем","Systems",/system|architect|network|filter|failure|hardware|систем|сет[ьи]|фильтр/i],
-  reason:["Рассуждение","Reasoning",/reason|solv|math|logic|рассужд|логик/i],
-  debate:["Обсуждение","Discussion",/debate|agent|discuss|агент|обсужден/i],
-};
+const topics = [
+  ["Multi-agent systems","systems",/multi[- ]?agent|многоагент/i],
+  ["Language models","debate",/transformer|language model|языков[а-я]* модел/i],
+  ["Persuasion","influence",/persua|mislead|conformity|влияни|убежд/i],
+  ["Systems","systems",/system|architect|network|filter|failure|hardware|систем|сет[ьи]|фильтр/i],
+  ["Reasoning","reason",/reason|solv|math|logic|рассужд|логик/i],
+  ["Agent interaction","debate",/debate|agent|discuss|агент|обсужден/i],
+];
 function story(p,lang) {
-  const topic=Object.keys(topics).find(key=>topics[key][2].test(p.title));
-  const theme=topic || Object.keys(topics)[[...p.title].reduce((n,c)=>n+c.codePointAt(0),0)%4];
+  const topic=topics.find(([, ,pattern])=>pattern.test(p.title));
+  const theme=topic?.[1] || ["influence","systems","reason","debate"][[...p.title].reduce((n,c)=>n+c.codePointAt(0),0)%4];
   const ru=lang==="ru";
-  const label=topic?topics[topic][ru?0:1]:ru?"Исследование":"Research";
+  const label=topic?.[0] || "Research";
   const abstract=p.abstract?.trim() || "";
   const matches=text=>ru?/[а-яё]/i.test(text):!/[а-яё]/i.test(text);
   const summary=p.summaries?.[lang];
   const local=(summary && matches(summary)?summary:"") || (matches(abstract)?abstract:"");
-  return {label,theme,local,abstract};
+  const question=[p.title,local].flatMap(s=>s.split(/(?<=[.!?])\s+|:\s+/)).find(s=>matches(s) && s.endsWith("?") && s.length<=110);
+  return {label,theme,local,abstract,question,excerpt:matches(abstract) && abstract.length>local.length?abstract:local};
+}
+
+// Use only local excerpts and bibliographic facts until a grounded guide is ready.
+function preview(p,base,tr) {
+  const sentences=base.excerpt.split(/(?<=[.!?])\s+/u);
+  const excerpts=[...new Set(sentences.flatMap(s=>s.match(/.{1,175}(?:\s|$)|\S{1,175}/gu) || []).map(s=>s.trim()).filter(Boolean))];
+  const authors=p.authors || [];
+  const facts=[
+    authors.length && tr("Авторы","Authors")+" · "+authors.slice(0,3).join(", ")+(authors.length>3?tr(" и др."," et al."):""),
+    p.year && tr("Год публикации","Publication year")+" · "+p.year,
+    tr("Идентификатор","Identifier")+" · "+(p.doi || p.arxiv || p.id),
+  ].filter(Boolean);
+  const prompts=[
+    tr("Какие данные могли бы изменить вывод авторов?","What evidence could change the authors’ conclusion?"),
+    tr("С чем сравнивают предложенный подход?","What is the approach compared with?"),
+    tr("Как измеряли результат?","How was the outcome measured?"),
+    tr("Где результат может не повториться?","Where might this result fail to hold?"),
+  ];
+  const items=[];
+  function add(text,label) {
+    if(text && !items.some(s=>s.text===text)) items.push({text,label});
+  }
+  const question=tr("Вопрос к статье","Reading question");
+  add(base.question,question);
+  for(const s of excerpts.slice(0,14)) add(s,tr("Резюме","Summary"));
+  if(!items.length) add(tr("Что проверяли авторы этой работы?","What did this study put to the test?"),question);
+  for(const s of facts) add(s,tr("О публикации","Publication"));
+  for(const s of prompts) if(items.length<5) add(s,question);
+  return items.slice(0,14);
 }
 
 export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-details") {
@@ -27,19 +59,24 @@ export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-
   const summary=local || tr("Оригинал публикации доступен по ссылке.","See the original publication via the link.");
   const authorLine=[lead+(authors.length>1?tr(" и др."," et al."):""),p.year].filter(Boolean).join(" · ");
   return `<header class="card-top"><b aria-hidden="true">${esc(lead.slice(0,1))}</b><span>${esc(authorLine)}</span>${expand}</header>
-    <div class="card-main" data-theme="${theme}">
-      <div class="frames" aria-hidden="true">${"<i></i>".repeat(11)}</div>
-      <div class="story-meta"><span>${esc(label)}</span><b></b></div>
-      <div class="photo" hidden><img hidden draggable="false" alt=""><div class="diagram"></div></div>
-      <small class="guide-status" role="status"></small>
+    <div class="card-main" data-palette="${theme}" role="group" aria-roledescription="${tr("Карусель","Carousel")}" aria-label="${esc(p.title)}">
+      <div class="frames" aria-hidden="true"></div>
+      <div class="story-meta"><span lang="en">${esc(label)}</span><b class="slide-count" aria-live="polite"></b></div>
+      <svg class="orbit" aria-hidden="true" viewBox="0 0 440 210" fill="none">
+        <g transform="rotate(-13 257 100)">
+          ${Array.from({length:7},(_,i)=>' <ellipse cx="257" cy="100" rx="'+(62+i*45)+'" ry="'+(19+i*12)+'" stroke="currentColor" stroke-opacity=".28"/>').join("")}
+          <g fill="currentColor"><circle cx="105" cy="100" r="4"/><circle cx="257" cy="131" r="6"/><circle cx="364" cy="100" r="3"/></g>
+        </g>
+      </svg>
+      <div class="illustration">
+      <button type="button" aria-label="${tr("Предыдущий слайд","Previous slide")}" data-step="-1">${icon("left",22)}</button>
+      <div class="photo"><img hidden draggable="false" alt=""><div class="diagram"></div></div>
+      <button type="button" aria-label="${tr("Следующий слайд","Next slide")}" data-step="1">${icon("right",22)}</button>
+      </div>
       <div class="headline" aria-live="polite" aria-atomic="true"></div>
       <h2>${esc(p.title)}</h2>
     </div>
-    <div class="card-foot">
-      <button type="button" aria-label="${tr("Предыдущий слайд","Previous slide")}" data-step="-1">${icon("left",20)}</button>
-      <button type="button" aria-label="${tr("Следующий слайд","Next slide")}" data-step="1">${icon("right",20)}</button>
-      <span class="slide-count"></span>${link}
-    </div>
+    <div class="card-foot"><small class="guide-status" role="status"></small>${link}</div>
     <div class="story-body">
       <div class="caption">${esc(summary)}</div>
       <button type="button" class="more" aria-controls="${detailsId}" aria-expanded="false">${tr("Подробнее","More")}</button>
@@ -50,9 +87,9 @@ export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-
         <p class="story-copy"></p>
         <blockquote class="guide-quote" hidden></blockquote>
         <small class="credit"></small>
-        ${p.guide && !agent?"":agent?`<button class="btn small" data-generate="card">${tr("Создать серию агентом","Generate with search agent")}</button>`:verify?`<button class="btn small" data-generate="slides">${tr("Создать 11 подписей","Generate 11 captions")}</button>`:
+        ${detailsId==="saved-details" || p.guide && !agent?"":agent?`<button class="btn small" data-generate="card">${tr("Создать серию агентом","Generate with search agent")}</button>`:verify?`<button class="btn small" data-generate="slides">${tr("Создать подписи","Generate captions")}</button>`:
           `<button class="btn small" data-action="settings">${tr("Выбрать модель для подписей","Choose a caption model")}</button>`}
-        ${photos?`<button class="btn small" data-generate="photos">${tr("Создать 11 фото · платно","Generate 11 photos · paid")}</button>`:""}
+        ${photos?`<button class="btn small" data-generate="photos">${tr("Создать фото · платно","Generate photos · paid")}</button>`:""}
       </section>
     </div>`;
 }
@@ -62,16 +99,24 @@ export function bindGallery(card,p,lang,project,api,announce) {
   const get=selector=>card.querySelector(selector);
   const details=get(".story-details"), more=get(".more"), main=get(".card-main"), photo=get(".photo");
   const base=story(p,lang);
-  let slides=[], index=0, custom=false, plans=[];
+  const initial=preview(p,base,tr);
+  const tag=get(".story-meta span");
+  function setTag(value) {
+    tag.textContent=typeof value==="string" && /^[A-Za-z0-9][A-Za-z0-9 +&./-]{0,47}$/.test(value) && /[A-Za-z]/.test(value)?value:base.label;
+  }
+  let slides=initial.map(s=>s.text), index=Number(card.dataset.slide || 0), custom=false, plans=[], provisional=true;
   const image=get(".photo img"), diagram=get(".diagram"), status=get(".guide-status");
   const automatic=get('[data-generate="card"]'), photos=get('[data-generate="photos"]');
   function show(n) {
-    if (!slides.length) return;
-    index=(n+11)%11;
-    main.dataset.layout=["cover","inset","reverse"][index%3];
-    get(".story-meta b").textContent=get(".slide-count").textContent=(index+1)+" / 11";
+    index=(n+slides.length)%slides.length;
+    card.dataset.slide=index;
+    main.dataset.layout=index===0?"cover":index%2?"inset":"plain";
+    get(".slide-count").textContent=(index+1)+" / "+slides.length;
     for (const [i,line] of [...get(".headline").children].entries()) line.setAttribute("aria-hidden",String(i!==index));
     const plan=plans[index];
+    if (!index && plan && !custom) get(".guide-quote").before(diagram);
+    else if (diagram.parentElement!==photo) photo.append(diagram);
+    get(".guide-quote").hidden=!plan;
     if (plan) {
       diagram.dataset.kind=plan.diagram;
       diagram.replaceChildren(...plan.labels[lang].map(label=>{
@@ -80,34 +125,47 @@ export function bindGallery(card,p,lang,project,api,announce) {
         return item;
       }));
       get(".guide-quote").textContent=tr("Фрагмент источника","Source excerpt")+" · “"+plan.quote+"”";
-      get(".guide-quote").hidden=false;
+    } else {
+      diagram.dataset.kind="preview";
+      diagram.textContent=provisional?initial[index].label:tr("Слайд","Slide");
+      diagram.dataset.number=String(index+1).padStart(2,"0");
     }
-    image.style.transform="translate("+(-(index%3)*100/3)+"%,"+(-Math.floor(index/3)*25)+"%)";
+    const columns=slides.length>12?4:3;
+    image.style.width=columns*100+"%";
+    photo.style.aspectRatio=custom?(columns===4?"1.5":"2"):"";
+    image.style.transform="translate("+(-(index%columns)*100/columns)+"%,"+(-Math.floor(index/columns)*25)+"%)";
     get(".frames").childNodes.forEach((frame,i)=>frame.classList.toggle("lit",i<=index));
   }
   function update() {
+    index=Math.min(index,slides.length-1);
+    get(".frames").innerHTML="<i></i>".repeat(slides.length);
     // Layer the captions in one grid cell so the longest sets a stable height.
-    get(".headline").replaceChildren(...slides.map(text=>{
+    get(".headline").replaceChildren(...slides.map((text,i)=>{
       const line=document.createElement("span");
+      line.setAttribute("role","group");
+      line.setAttribute("aria-roledescription",tr("Слайд","Slide"));
+      line.setAttribute("aria-label",(i+1)+" / "+slides.length);
       line.textContent=text;
       if(text.length>48) line.className=text.length>90?"long":"dense";
       return line;
     }));
-    const ready=!!slides.length;
-    for(const element of card.querySelectorAll(".frames,.story-meta b,.headline,[data-step],.slide-count")) element.hidden=!ready;
-    photo.hidden=!custom && !plans.length;
+    if(provisional && !status.textContent) status.textContent=tr("Предпросмотр","Preview");
     image.hidden=!custom;
     diagram.hidden=custom;
-    if (photos) photos.hidden=!ready;
-    main.classList.toggle("plain",!ready);
-    get(".story-copy").textContent=slides.join(" ");
-    get(".credit").textContent=ready?tr("Подписи созданы ИИ.","AI-generated captions."):"";
-    if(ready) get(".caption").textContent=base.local || slides.slice(1,3).join(" ");
+    if (photos) {
+      photos.hidden=provisional;
+      photos.textContent=tr("Создать "+slides.length+" фото · платно","Generate "+slides.length+" photos · paid");
+    }
+    get(".story-copy").textContent=provisional?"":slides.join(" ");
+    get(".credit").textContent=provisional?tr("Предпросмотр по доступным данным. Вопросы служат подсказками для чтения.","Preview based on available data. Questions are reading prompts."):tr("Подписи созданы ИИ.","AI-generated captions.");
+    if(!provisional) get(".caption").textContent=base.local || slides.slice(1,3).join(" ");
+    get(".caption").hidden=provisional && base.local===slides[0] && details.hidden;
     show(index);
   }
   update();
   more.onclick=()=>{
     details.hidden=!details.hidden;
+    get(".caption").hidden=provisional && base.local===slides[0] && details.hidden;
     more.setAttribute("aria-expanded",String(!details.hidden));
     more.textContent=details.hidden?tr("Подробнее","More"):tr("Свернуть","Less");
     if (!details.hidden) get(".story-body").scrollIntoView({block:"nearest"});
@@ -115,7 +173,6 @@ export function bindGallery(card,p,lang,project,api,announce) {
   };
   for (const button of card.querySelectorAll("[data-step]")) button.onclick=()=>show(index+Number(button.dataset.step));
   card.onkeydown=event=>{
-    if (!slides.length) return;
     if (event.key!=="ArrowLeft" && event.key!=="ArrowRight") return;
     event.preventDefault();
     event.stopPropagation();
@@ -141,8 +198,8 @@ export function bindGallery(card,p,lang,project,api,announce) {
   const key=JSON.stringify([project,p.id,p.title,base.local,base.abstract,lang,p.guide?.[0]]);
   let cache, url;
   let previous;
-  const valid=items=>Array.isArray(items) && items.length===11 && items.every(s=>typeof s==="string" &&
-    s.trim() && s.length<=180 && (lang==="ru"?/[а-яё]/i.test(s):!/[а-яё]/i.test(s))) && new Set(items).size===11;
+  const valid=items=>Array.isArray(items) && items.length>=5 && items.length<=14 && items.every(s=>typeof s==="string" &&
+    s.trim() && s.length<=180 && (lang==="ru"?/[а-яё]/i.test(s):!/[а-яё]/i.test(s))) && new Set(items.map(s=>s.trim().toLowerCase())).size===items.length;
   async function apply(data) {
     if (data.slides && !valid(data.slides)) throw new Error();
     if (data.image) {
@@ -153,7 +210,13 @@ export function bindGallery(card,p,lang,project,api,announce) {
       get(".photo img").src=img.src;
       custom=true;
     }
-    if (data.slides) slides=data.slides;
+    if (data.slides) {
+      setTag(data.tag);
+      status.textContent="";
+      slides=data.slides;
+      provisional=false;
+      plans=[];
+    }
     update();
   }
   async function follow(data) {
@@ -162,6 +225,9 @@ export function bindGallery(card,p,lang,project,api,announce) {
       if (!data) data=await api("card",null,{project,paper:p.id});
       if (!card.isConnected) return;
       if (data.state==="ready") {
+        if (!Array.isArray(data.slides) || !valid(data.slides.map(s=>s[lang]))) throw new Error();
+        setTag(data.tag);
+        provisional=false;
         plans=data.slides;
         slides=plans.map(s=>s[lang]);
         status.textContent="";
@@ -183,7 +249,7 @@ export function bindGallery(card,p,lang,project,api,announce) {
         }
         return;
       }
-      status.textContent=data.state==="queued"?tr("Серия в очереди","Guide queued"):tr("Агент создаёт 11 слайдов…","Agent is creating 11 slides…");
+      status.textContent=data.state==="queued"?tr("Серия в очереди","Guide queued"):tr("Агент создаёт слайды…","Agent is creating slides…");
       await new Promise(resolve=>setTimeout(resolve,2200));
       data=null;
     }
@@ -207,7 +273,7 @@ export function bindGallery(card,p,lang,project,api,announce) {
   for (const button of buttons) button.onclick=async()=>{
     const kind=button.dataset.generate, text=button.textContent;
     if (kind==="slides" && custom && !confirm(tr("Заменить подписи и сбросить созданные фото?","Replace captions and reset generated photos?"))) return;
-    if (kind==="photos" && !confirm(tr("Передать название и подписи в OpenAI для платной генерации 11 фото?","Send title and captions to OpenAI to generate 11 photos for a fee?"))) return;
+    if (kind==="photos" && !confirm(tr("Передать название и подписи в OpenAI для платной генерации "+slides.length+" фото?","Send title and captions to OpenAI to generate "+slides.length+" photos for a fee?"))) return;
     buttons.forEach(b=>b.disabled=true);
     button.textContent=tr("Генерация…","Generating…");
     try {
@@ -218,7 +284,7 @@ export function bindGallery(card,p,lang,project,api,announce) {
       const source=await api("source",null,{project,paper:p.id});
       const result=await api(kind,{project,paper:p.id,...(kind==="photos"?{slides}:{})});
       if(!result[kind==="slides"?"slides":"image"]) throw new Error();
-      const data=kind==="slides"?{slides:result.slides}:{slides:previous?.slides,image:result.image};
+      const data=kind==="slides"?{slides:result.slides,tag:result.tag}:{slides:previous?.slides,tag:previous?.tag,image:result.image};
       data.version=source.version;
       await apply(data);
       if (kind==="slides" && custom) {

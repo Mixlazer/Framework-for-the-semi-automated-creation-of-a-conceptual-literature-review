@@ -303,8 +303,16 @@ class NativeResearch(unittest.TestCase):
                 self.assertEqual(catalog, "auto")
                 if queries:
                     self.assertEqual(queries, ["tool reliability benchmarks"])
-                    progress(65, [candidate], source="arXiv", checked=1, total=1)
-                    return [candidate], [], ["Crossref: HTTP 429"]
+                    batch = [
+                        {
+                            "id": "not-selected",
+                            "title": "Unrelated work",
+                            "url": "https://example.test/other",
+                        },
+                        candidate,
+                    ]
+                    progress(65, batch, source="arXiv", checked=1, total=1)
+                    return batch, [], ["Crossref: HTTP 429"]
                 self.assertEqual(seeds[0]["id"], seed["id"])
                 return [candidate], [edge], []
 
@@ -414,6 +422,8 @@ class NativeResearch(unittest.TestCase):
                 patch.object(sources, "discover", return_value=([candidate], [], [])) as lookup,
             ):
                 result = app.discover(new["id"], config, {"query": "fallback"}, stages)
+                app.cards.pool.shutdown()
+                self.assertEqual(app.cards.get(new["id"], candidate["id"])["state"], "missing")
             lookup.assert_called_once()
             self.assertEqual(result["added"], 1)
             self.assertEqual(result["modelIssue"]["code"], "timeout")

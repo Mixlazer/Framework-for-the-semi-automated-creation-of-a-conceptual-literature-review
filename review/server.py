@@ -14,8 +14,7 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import agents, embeddings, knowledge, literature, providers, sources, workspaces
-from .cards import CardQueue
+from . import agents, cards, embeddings, knowledge, literature, providers, sources, workspaces
 from .store import LANGUAGES, Store, dumps, source_blocks
 
 WEB = Path(__file__).resolve().parents[1] / "web"
@@ -124,7 +123,7 @@ class App:
         self.workspace_root = (
             Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
         )
-        self.cards = CardQueue(self.store)
+        self.cards = cards.CardQueue(self.store)
         self.workspace_lock = Lock()
         self.folder_picker = folder_picker
         self.cli_picker = cli_picker
@@ -314,21 +313,27 @@ class App:
                 paper = self.store.paper(db, project, line(body, "paper", 300))
                 source = self.store.source(db, project, paper)
             language = config["language"]
-            prompts = json.loads((WEB.parent / "examples/cards.json").read_text(encoding="utf-8"))
+            prompts = cards.PROMPTS
             if route == "/api/photos":
                 return providers.card_photos(prompts["photos"], paper["title"], body.get("slides"))
+            text = " ".join(block["text"] for block in source["blocks"])[:12000]
+            summary = knowledge.paper_summary(paper, language)
             try:
-                return providers.generate(
+                guide = providers.generate(
                     config["settings"].get("verify", {}),
-                    prompts["slides"],
+                    prompts["slides"] + prompts["brief"],
                     {
                         "title": paper["title"],
-                        "summary": knowledge.paper_summary(paper, language),
-                        "text": " ".join(block["text"] for block in source["blocks"])[:12000],
+                        "summary": summary,
+                        "text": text,
+                        "suggestedSlides": cards.suggested_slides(text or summary),
                     },
                     language,
                     cwd=config.get("workspace"),
                 )
+                if not isinstance(guide.get("slides"), list) or not 5 <= len(guide["slides"]) <= 14:
+                    raise ValueError("Expected 5 to 14 slides")
+                return guide
             except agents.ProviderError as exc:
                 raise ValueError("Could not generate the reading guide") from exc
         if route == "/api/open-folder":
@@ -637,13 +642,7 @@ class App:
                 phase = stage
                 progress(stage, percent, added=len(added), route=route_view, **details)
 
-            def publish_batch(batch):
-                if len(added) < 8:
-                    publish(ordered(batch)[:2], 8)
-
-            found, links, issues, screening, error = literature.run(
-                route, topic, seeds, agent_progress, publish_batch
-            )
+            found, links, issues, screening, error = literature.run(route, topic, seeds, agent_progress)
             candidates.update(found)
             edges.extend(links)
             warnings.update(issues)
@@ -651,11 +650,16 @@ class App:
                 model_failed(phase, 86 if candidates else 10, error, fallback=not candidates)
             if candidates:
                 progress("agentScreen", 90, added=len(added), found=len(candidates))
+                selected = [
+                    candidates[ident]
+                    for row in knowledge.rows(screening, "papers")
+                    if (ident := knowledge.string(row.get("id"), 240)) in candidates
+                ]
                 ranked = knowledge.screened_papers(
-                    screening, ordered(candidates.values()), config["language"]
-                )
+                    screening, selected or ordered(candidates.values()), config["language"]
+                )[:15]
                 progress("saveResults", 96, added=len(added))
-                registered = publish(ranked, 30, include_links=True)
+                registered = publish(ranked, 15, include_links=True)
                 self.cards.enqueue(
                     project, [aliases[p["id"]] for p in ranked if p["id"] in aliases], config["settings"]
                 )
@@ -719,6 +723,8 @@ class App:
                 model_failed("rank", 84, exc)
         progress("saveResults", 96, added=len(added))
         registered = publish(ranked[:40], 30, include_links=True)
+        if native_search:
+            self.cards.enqueue(project, list(added), config["settings"])
         return {
             "added": len(added),
             "links": registered,

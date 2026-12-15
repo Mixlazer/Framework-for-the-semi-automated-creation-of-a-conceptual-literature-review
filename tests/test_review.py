@@ -131,7 +131,7 @@ class ReviewTests(unittest.TestCase):
             app.store.save_source(
                 db, 1, paper, {"kind": "excerpt", "url": paper["url"], "blocks": source_blocks(QUOTE)}
             )
-        slides = [f"Вопрос {i}?" for i in range(11)]
+        slides = [f"Вопрос {i}?" for i in range(5)]
         with patch.object(providers, "generate", return_value={"slides": slides}) as model:
             self.assertEqual(app.post("/api/slides", body)["slides"], slides)
             self.assertEqual(model.call_args.args[2]["text"], QUOTE)
@@ -147,6 +147,36 @@ class ReviewTests(unittest.TestCase):
             images.assert_not_called()
             self.assertEqual(app.post("/api/photos", {**body, "slides": slides}), {"image": "test"})
             self.assertIn(paper["title"], images.call_args.args[1]["prompt"])
+            self.assertIn("3 columns", images.call_args.args[1]["prompt"])
+            long = [f"Question {i}?" for i in range(14)]
+            app.post("/api/photos", {**body, "slides": long})
+            self.assertIn("4 columns", images.call_args.args[1]["prompt"])
+            with self.assertRaises(ValueError):
+                app.post("/api/photos", {**body, "slides": [*long, "Extra?"]})
+
+    def test_adaptive_guide_size_and_tag(self):
+        self.assertEqual(cards.suggested_slides((QUOTE + ". ") * 120), 5)
+        self.assertEqual(cards.suggested_slides(" ".join(f"{QUOTE} {i}." for i in range(100))), 14)
+        rows = [
+            {
+                "en": f"Question {i}?",
+                "ru": f"Вопрос {i}?",
+                "quote": QUOTE,
+                "diagram": "group",
+                "labels": {"en": ["Test", "Result"], "ru": ["Тест", "Итог"]},
+            }
+            for i in range(15)
+        ]
+        for count in (4, 5, 14, 15):
+            raw = json.dumps({"tag": "Evidence quality", "slides": rows[:count]})
+            with self.subTest(count=count), patch.object(providers, "run_model", return_value=raw):
+                if count in (4, 15):
+                    with self.assertRaises(ValueError):
+                        cards.generate({"provider": "codex"}, "Verification", QUOTE)
+                else:
+                    guide = cards.generate({"provider": "codex"}, "Verification", QUOTE)
+                    self.assertEqual(len(guide["slides"]), count)
+                    self.assertEqual(guide["tag"], "Evidence quality")
 
     def test_agent_card_rejects_bad_quotes_and_uses_updated_source(self):
         app = App(self.path)

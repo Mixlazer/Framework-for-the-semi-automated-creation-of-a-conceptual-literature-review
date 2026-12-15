@@ -8,7 +8,7 @@ const ORIGINS = new Set([
 ]);
 import prompts from "../examples/cards.json" with {type:"json"};
 export const instructions = {
-  slides:prompts.slides,
+  slides:prompts.slides+prompts.brief,
   plan:'Return {"queries":["short scholarly query"]}. Generate up to three distinct bibliographic searches, usually in English for indexing.',
   rank:'Return {"papers":[{"id":"known paper ID","summary":"bounded description","reason":"relevance and uncertainty"}]}. Rank by relevance. Cite only supplied metadata. Do not invent findings.',
   extract:'Return {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt of 4 to 25 words","claim":"bounded interpretation","limits":"scope and caveats"}]}. Extract at most three supported claims. Preserve numerical conditions and comparison bases. For explicit relations add triple with string fields subject, subjectType, relation, object, objectType.',

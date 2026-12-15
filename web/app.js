@@ -327,13 +327,18 @@ function renderBoard() {
   const signature = JSON.stringify([canVerify(),config().search?.provider,state.capabilities?.cardPhotos,queue[0]]);
   const deck = arena.querySelector(".deck");
   if (signature !== known?.signature) {
+    const previous=deck.querySelector(".top-card");
     deck.innerHTML = queue.length ?
       [...queue.slice(0,3)].reverse().map((p, index, list) => {
         const html = card(p, ["top-card","behind","backmost"][list.length - 1 - index]);
         return priorIds && !priorIds.has(p.id) ? html.replace("study-card ","study-card arriving ") : html;
       }).join("") :
       `<div class="study-card empty">${icon("check",25)}<h2>${esc(t("emptyTitle"))}</h2><p>${esc(t("emptyText"))}</p>${button(t("find"),"search","find","small")}</div>`;
-    if (queue.length) bindGallery(deck.querySelector(".top-card"),queue[0],view.language,view.project,api,announce);
+    if (queue.length) {
+      const current=deck.querySelector(".top-card");
+      if (previous?.dataset.card===current.dataset.card) current.dataset.slide=previous.dataset.slide;
+      bindGallery(current,queue[0],view.language,view.project,api,announce);
+    }
     bindDrag();
   }
   boardQueues.set(arena,{ids,signature});
@@ -838,7 +843,7 @@ function openPaper(id) {
     ${button(t("viewSource"),"file","saved-source","small",`data-id="${esc(p.id)}"`)}
     ${button(t("importText"),"plus","paste","small",`data-id="${esc(p.id)}"`)}
     ${p.arxiv ? button(t(hosted() ? "importHtml" : "importPdf"),"download","import","small",`data-id="${esc(p.id)}"`) : ""}</div>
-    ${p.guide?`<details class="saved-guide"><summary>${tr("Слайды статьи","Paper slides")}</summary></details>`:""}
+    <details class="saved-guide"><summary>${tr("Слайды статьи","Paper slides")}</summary></details>
     <form id="paper-form" class="modal-actions" data-paper="${esc(p.id)}">
     ${labeled("notes","note",'maxlength="2500"',p.note,"textarea")}
     <button class="btn" type="submit">${esc(t("save"))}</button></form>

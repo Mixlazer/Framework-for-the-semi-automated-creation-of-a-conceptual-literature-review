@@ -1,11 +1,11 @@
 """Scholarly metadata and source-text acquisition."""
 
-import json
 import os
 import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
@@ -19,7 +19,7 @@ from urllib.request import Request, build_opener
 from xml.etree import ElementTree
 
 from .providers import read_http_bytes, request_json
-from .store import source_blocks
+from .store import identifiers, source_blocks
 
 ARXIV = re.compile(r"(?:[a-z.\-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?", re.I)
 DOI = re.compile(r"10\.\d{4,9}/[^\s]+", re.I)
@@ -74,6 +74,8 @@ def retry_after(value):
 
 
 CATALOG_LIMITS = {
+    "alphaXiv": CatalogLimit(0.25),
+    "PubMed": CatalogLimit(0.36),
     "arXiv": CatalogLimit(3),
     "Crossref": CatalogLimit(0.25),
     "Semantic Scholar": CatalogLimit(1.1),
@@ -165,7 +167,8 @@ def s2_request(path, params, timeout=9):
 
 
 def alex_request(path="", **params):
-    params["api_key"] = os.environ["REVIEW_OPENALEX_API_KEY"]
+    if key := os.getenv("REVIEW_OPENALEX_API_KEY"):
+        params["api_key"] = key
     return CATALOG_LIMITS["OpenAlex"].call(
         lambda: request_json(OPENALEX + path + "?" + urlencode(params), timeout=10)
     )
@@ -243,9 +246,189 @@ def search_crossref(query):
     ]
 
 
-def search_alex(query):
-    response = alex_request(search=query, per_page=14)
-    return [alex_paper(p) for p in response.get("results", []) if p.get("display_name")]
+PRIORITIES = ("default", "recency", "historical", "popular")
+DISCOVERY = ("alphaXiv", "alphaXiv Semantic", "OpenAlex", "bioRxiv", "PubMed")
+
+
+def search_options(args):
+    options = {
+        k: args[k] for k in ("publishedAfter", "publishedBefore", "prioritize", "limit") if k in args
+    }
+    if options.get("prioritize", "default") not in PRIORITIES:
+        raise ValueError("Invalid ranking priority")
+    limit = options.get("limit", 15)
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("Expected limit from 1 to 200")
+    for key in ("publishedAfter", "publishedBefore"):
+        if key in options:
+            value = options[key]
+            if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+                raise ValueError("Expected YYYY-MM-DD")
+            date.fromisoformat(value)
+    if options.get("publishedAfter", "") > options.get("publishedBefore", "9999-12-31"):
+        raise ValueError("Invalid publication window")
+    return options
+
+
+def in_window(published, after, before):
+    if not (after or before):
+        return True
+    stamp = str(published or "")[:10]
+    if not re.fullmatch(r"\d{4}(?:-\d\d(?:-\d\d)?)?", stamp):
+        return False
+    return bool(
+        stamp
+        and (not after or stamp >= after[: len(stamp)])
+        and (not before or stamp <= before[: len(stamp)])
+    )
+
+
+def rerank(papers, priority, limit):
+    if priority in ("recency", "historical"):
+        papers.sort(
+            key=lambda p: p.get("publicationDate") or ("0000" if priority == "recency" else "9999"),
+            reverse=priority == "recency",
+        )
+    elif priority == "popular":
+        papers.sort(key=lambda p: p.get("citations", 0), reverse=True)
+    return papers[:limit]
+
+
+def search_alex(
+    query, *, bio=False, publishedAfter=None, publishedBefore=None, prioritize="default", limit=15
+):
+    filters = ["primary_location.source.id:S4306402567"] if bio else []
+    if publishedAfter:
+        filters.append("from_publication_date:" + publishedAfter)
+    if publishedBefore:
+        filters.append("to_publication_date:" + publishedBefore)
+    size = limit if prioritize == "default" else min(200, max(50, 4 * limit))
+    response = alex_request(
+        search=query,
+        per_page=size,
+        select="id,doi,display_name,publication_date,publication_year,cited_by_count,abstract_inverted_index,authorships",
+        **({"filter": ",".join(filters)} if filters else {}),
+    )
+    papers = []
+    for row in response["results"]:
+        if not row.get("display_name") or not row.get("id"):
+            continue
+        if not in_window(row.get("publication_date"), publishedAfter, publishedBefore):
+            continue
+        paper = alex_paper(row)
+        paper.update(publicationDate=row.get("publication_date"), citations=row.get("cited_by_count") or 0)
+        if bio:
+            paper["origin"] = "bioRxiv"
+        papers.append(paper)
+    return rerank(papers, prioritize, limit)
+
+
+def pubmed_article(node):
+    pmid = node.findtext("MedlineCitation/PMID", "")
+    article = node.find("MedlineCitation/Article")
+    if not pmid.isdigit() or article is None:
+        return None
+
+    def content(path):
+        return metadata_text(" ".join("".join(e.itertext()) for e in article.findall(path)))
+
+    title = content("ArticleTitle")
+    if not title:
+        return None
+    doi = node.findtext("PubmedData/ArticleIdList/ArticleId[@IdType='doi']", "").lower()
+    if not DOI.fullmatch(doi):
+        doi = ""
+    pub = article.find("ArticleDate")
+    if pub is None:
+        pub = article.find("Journal/JournalIssue/PubDate")
+    published = ""
+    if pub is not None:
+        year = pub.findtext("Year") or pub.findtext("MedlineDate", "")[:4]
+        if year.isdigit() and len(year) == 4:
+            published = year
+            month = pub.findtext("Month", "")[:3]
+            months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+            if month in months:
+                month = str(months.index(month) + 1)
+            if month.isdigit() and 1 <= int(month) <= 12:
+                published += "-" + month.zfill(2)
+                day = pub.findtext("Day", "")
+                if day.isdigit() and 1 <= int(day) <= 31:
+                    published += "-" + day.zfill(2)
+    authors = [
+        " ".join(a.findtext(k, "") for k in ("ForeName", "LastName", "CollectiveName")).strip()
+        for a in article.findall("AuthorList/Author")
+    ]
+    return {
+        "id": "doi:" + doi if doi else "pmid:" + pmid,
+        "doi": doi,
+        "pmid": pmid,
+        "title": title,
+        "authors": [a for a in authors if a],
+        "year": int(published[:4]) if published else None,
+        "publicationDate": published,
+        "abstract": content("Abstract/AbstractText"),
+        "url": "https://pubmed.ncbi.nlm.nih.gov/" + pmid + "/",
+        "origin": "PubMed",
+    }
+
+
+def search_pubmed(
+    query, *, publishedAfter=None, publishedBefore=None, prioritize="default", limit=15, feedback=None
+):
+    base = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+    params = {"db": "pubmed", "tool": "Revision"}
+    if email := os.getenv("REVIEW_NCBI_EMAIL"):
+        params["email"] = email
+    size = min(200, max(50, 4 * limit)) if prioritize in ("historical", "recency") else limit
+    search = dict(params, term=query, retmode="json", retmax=size, sort="relevance")
+    if publishedAfter or publishedBefore:
+        search.update(
+            datetype="pdat",
+            mindate=(publishedAfter or "1000-01-01").replace("-", "/"),
+            maxdate=(publishedBefore or "3000-12-31").replace("-", "/"),
+        )
+    call = CATALOG_LIMITS["PubMed"].call
+    data = call(lambda: request_json(base + "esearch.fcgi?" + urlencode(search), timeout=10))[
+        "esearchresult"
+    ]
+    if data.get("ERROR"):
+        raise ValueError("Invalid PubMed search")
+    if feedback is not None:
+        for group, field, reason in (
+            ("errorlist", "phrasesnotfound", "phrases not found"),
+            ("errorlist", "fieldsnotfound", "fields not found"),
+            ("warninglist", "quotedphrasesnotfound", "quoted phrases not found"),
+            ("warninglist", "phrasesignored", "phrases ignored"),
+        ):
+            terms = (data.get(group) or {}).get(field)
+            if isinstance(terms, list) and terms:
+                feedback.append("PubMed " + reason + ": " + ", ".join(str(term) for term in terms)[:350])
+    ids = [v for v in data["idlist"][:size] if isinstance(v, str) and v.isdigit()]
+    if not ids:
+        return []
+    req = Request(  # noqa: S310 - fixed NCBI HTTPS origin
+        base + "efetch.fcgi?" + urlencode(dict(params, id=",".join(ids), retmode="xml"))
+    )
+    raw = call(lambda: read_http_bytes(req, 12, 16_000_000))
+    # NCBI includes an external public DTD. Strip it and reject inline declarations.
+    raw = re.sub(rb'<!DOCTYPE PubmedArticleSet PUBLIC "[^"]*" "[^"]*"\s*>', b"", raw, count=1)
+    if b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper() or b"\0" in raw:
+        raise ValueError("Unexpected PubMed XML declarations")
+    try:
+        root = ElementTree.fromstring(raw)  # noqa: S314 - bounded, entity declarations rejected
+    except ElementTree.ParseError as exc:
+        raise ValueError("Invalid PubMed XML") from exc
+    if root.tag != "PubmedArticleSet":
+        raise ValueError("Invalid PubMed response")
+    papers = [
+        p
+        for node in root.findall("PubmedArticle")
+        if (p := pubmed_article(node))
+        and p["pmid"] in ids
+        and in_window(p["publicationDate"], publishedAfter, publishedBefore)
+    ]
+    return rerank(papers, prioritize, limit)
 
 
 def s2_identifier(paper):
@@ -377,43 +560,28 @@ def arxiv_neighbors(paper):
     ]
 
 
-def openresearch_cli():
-    override = os.getenv("REVISION_ORX_CLI")
-    found = shutil.which("orx")
-    if override or found:
-        exe = Path(override or found)
-        if exe.is_absolute() and exe.is_file() and (os.name != "nt" or exe.suffix.lower() == ".exe"):
-            return exe
-        return None
-    if os.name == "nt":
-        program = Path.home() / "AppData" / "Local" / "Programs" / "OpenResearch" / "orx.exe"
-        if program.is_file():
-            return program
-    return None
-
-
-def search_alphaxiv(query):
-    cli = openresearch_cli()
-    if not cli:
-        return []
-    run = subprocess.run(  # noqa: S603 - fixed CLI and flags, query is a positional argument after --
-        [str(cli), "discover", "--no-telemetry", "keyword", "--limit", "12", "--", query],
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=22,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        check=True,
-    )
-    records = json.loads(run.stdout)
+def search_alphaxiv(
+    query, *, semantic=False, publishedAfter=None, publishedBefore=None, prioritize="default", limit=15
+):
+    params = {"q": query, "prioritize": prioritize}
+    if publishedAfter:
+        params["publishedAfter"] = publishedAfter
+    if publishedBefore:
+        params["publishedBefore"] = publishedBefore
+    strategy = "embedding" if semantic else "keyword"
+    url = "https://api.alphaxiv.org/search/v2/paper/discover/" + strategy + "?" + urlencode(params)
+    records = CATALOG_LIMITS["alphaXiv"].call(lambda: request_json(url, timeout=12))
     if not isinstance(records, list):
-        raise ValueError("Unexpected OpenResearch discovery response")
+        raise ValueError("Unexpected alphaXiv response")
     papers = []
-    for record in records[:12]:
-        if not isinstance(record, dict) or record.get("source") != "alphaxiv":
+    for record in records:
+        if not isinstance(record, dict):
             continue
-        ident = str(record.get("id") or "")
-        title = metadata_text(str(record.get("title") or ""))
+        ident = record.get("paperId") if isinstance(record.get("paperId"), str) else ""
+        title = metadata_text(record["title"]) if isinstance(record.get("title"), str) else ""
         if not ARXIV.fullmatch(ident) or not title:
+            continue
+        if not in_window(record.get("publicationDate"), publishedAfter, publishedBefore):
             continue
         year = str(record.get("publicationDate") or "")[:4]
         papers.append(
@@ -421,42 +589,95 @@ def search_alphaxiv(query):
                 "id": "arxiv:" + re.sub(r"v\d+$", "", ident),
                 "arxiv": ident,
                 "title": title,
-                "abstract": metadata_text(str(record.get("abstract") or "")),
+                "abstract": metadata_text(record["abstract"])
+                if isinstance(record.get("abstract"), str)
+                else "",
                 "year": int(year) if year.isdigit() else None,
                 "url": "https://arxiv.org/abs/" + ident,
                 "origin": "alphaXiv",
+                "publicationDate": record.get("publicationDate"),
+                "votes": record.get("votes", 0),
+                "snippets": [
+                    {"page": s.get("pageNumber"), "text": metadata_text(s["snippet"])[:400]}
+                    for s in (record["snippets"] if isinstance(record.get("snippets"), list) else [])[:2]
+                    if isinstance(s, dict) and isinstance(s.get("snippet"), str)
+                ],
             }
         )
-    return papers
+    return papers[:limit]
 
 
-def search_catalogs():
-    catalogs = {"arXiv": search_arxiv, "Crossref": search_crossref, "Semantic Scholar": search_s2}
-    if os.getenv("REVIEW_OPENALEX_API_KEY"):
-        catalogs["OpenAlex"] = search_alex
-    if openresearch_cli():
-        catalogs["alphaXiv"] = search_alphaxiv
-    return catalogs
+def search_catalogs(feedback=None):
+    return {
+        "alphaXiv": search_alphaxiv,
+        "alphaXiv Semantic": lambda q, **opts: search_alphaxiv(q, semantic=True, **opts),
+        "OpenAlex": search_alex,
+        "bioRxiv": lambda q, **opts: search_alex(q, bio=True, **opts),
+        "PubMed": lambda q, **opts: search_pubmed(q, feedback=feedback, **opts),
+        "arXiv": search_arxiv,
+        "Crossref": search_crossref,
+        "Semantic Scholar": search_s2,
+    }
 
 
-def discover(queries, seeds, progress, *, catalog="auto"):
-    catalogs = search_catalogs()
-    chosen = (
-        [catalog]
-        if catalog != "auto"
-        else [
-            "arXiv",
-            "Crossref",
-            "OpenAlex" if os.getenv("REVIEW_OPENALEX_API_KEY") else "Semantic Scholar",
-        ]
-    )
-    if catalog == "auto" and "alphaXiv" in catalogs:
-        chosen.insert(0, "alphaXiv")
-    work = [
-        (name, lambda fetch=catalogs[name], query=query: (fetch(query), []))
-        for query in queries[:4]
-        for name in chosen
-    ]
+def automatic_catalogs(query):
+    if re.search(
+        r"biomed|clinical|patient|medical|disease|therap|клинич|пациент|медицин|терап|заболев", query, re.I
+    ):
+        return ["PubMed", "OpenAlex", "Crossref"]
+    if re.search(r"biology|genom|protein|biolog|биолог|геном|белк", query, re.I):
+        return ["bioRxiv", "PubMed", "OpenAlex"]
+    return ["alphaXiv", "alphaXiv Semantic", "OpenAlex", "arXiv", "Crossref", "Semantic Scholar"]
+
+
+def merge_hit(found, paper):
+    ident = paper["id"]
+    if ident not in found:
+        keys = identifiers(paper)
+        title = re.sub(r"\W+", " ", paper["title"].casefold()).strip()
+        for other in found.values():
+            if keys & identifiers(other) or (
+                title
+                and other.get("origin") != paper.get("origin")
+                and title == re.sub(r"\W+", " ", other["title"].casefold()).strip()
+                and not any(
+                    paper.get(k) and other.get(k) and paper[k] != other[k]
+                    for k in ("arxiv", "doi", "pmid", "openalex", "year")
+                )
+            ):
+                ident = other["id"]
+                break
+    old = found.get(ident, {})
+    if old.get("origin") == "alphaXiv":
+        old, paper = paper, old
+    found[ident] = {**old, **{k: v for k, v in paper.items() if v or k not in old}, "id": ident}
+    return found[ident]
+
+
+def discover(queries, seeds, progress, *, catalog="auto", **options):
+    options = search_options(options)
+    if options and catalog not in (*DISCOVERY, "auto"):
+        raise ValueError("This catalog does not support discovery controls")
+    feedback = []
+    catalogs = search_catalogs(feedback)
+    work = []
+    for query in queries[:4]:
+        chosen = automatic_catalogs(query) if catalog == "auto" else [catalog]
+        for name in chosen:
+            if options and name not in DISCOVERY:
+                continue
+            phrases = [query]
+            if name == "alphaXiv":
+                acronyms = [
+                    w
+                    for w in re.findall(r"\b[A-Za-z][A-Za-z0-9-]{1,9}\b", query)
+                    if sum(c.isupper() for c in w) >= 2
+                ]
+                if acronyms and " ".join(acronyms) != query:
+                    phrases.append(" ".join(acronyms))
+            work.extend(
+                (name, lambda fetch=catalogs[name], q=q: (fetch(q, **options), [])) for q in phrases
+            )
     for seed in seeds[:3]:
         if seed.get("arxiv"):
             work.append(("arXiv bibliography", lambda seed=seed: arxiv_neighbors(seed)))
@@ -473,25 +694,38 @@ def discover(queries, seeds, progress, *, catalog="auto"):
         name, fetch = task
         try:
             return name, fetch(), None
-        except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as exc:
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             code = getattr(exc, "code", None)
             return name, ([], []), f"{name}: HTTP {code}" if code else f"{name}: unavailable"
 
-    found, links, warnings = {}, [], set()
+    found, links, warnings, aliases = {}, [], set(), {}
     with ThreadPoolExecutor(max_workers=5) as pool:
         tasks = [pool.submit(safe, task) for task in work]
         for index, task in enumerate(as_completed(tasks), 1):
             name, (papers, edges), warning = task.result()
             if warning:
                 warnings.add(warning)
+            batch = {}
             for paper in papers:
-                old = found.get(paper["id"], {})
-                found[paper["id"]] = {**old, **{k: v for k, v in paper.items() if v}}
+                hit = merge_hit(found, paper)
+                aliases[paper["id"]] = hit["id"]
+                batch[hit["id"]] = hit
             links.extend(edges)
             progress(
-                round(index / len(tasks) * 65), source=name, checked=index, total=len(tasks), batch=papers
+                round(index / len(tasks) * 65),
+                source=name,
+                checked=index,
+                total=len(tasks),
+                batch=list(batch.values()),
             )
-    return list(found.values()), links, sorted(warnings)
+    remap_links(links, aliases)
+    return list(found.values()), links, sorted(warnings.union(feedback))
+
+
+def remap_links(links, aliases):
+    for edge in links:
+        for key in ("source", "target"):
+            edge[key] = aliases.get(edge[key], edge[key])
 
 
 def import_arxiv_text(paper):

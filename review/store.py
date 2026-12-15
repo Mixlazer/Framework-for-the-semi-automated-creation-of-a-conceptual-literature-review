@@ -327,7 +327,7 @@ def source_version(source):
 def identifiers(paper):
     return {
         re.sub(r"v\d+$", "", str(paper[key]).lower()) if key == "arxiv" else str(paper[key]).lower()
-        for key in ("doi", "arxiv", "openalex", "s2")
+        for key in ("doi", "arxiv", "openalex", "s2", "pmid")
         if paper.get(key)
     }
 

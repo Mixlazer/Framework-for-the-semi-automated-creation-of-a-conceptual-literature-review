@@ -38,8 +38,25 @@ try {
 
   const story = page.locator(".top-card");
   await story.locator(".more").waitFor();
-  assert.ok(await story.locator(".photo").isHidden());
-  assert.equal(await story.locator(".slide-count").textContent(),"");
+  const stock=()=>story.locator(".card-main").evaluate(el=>getComputedStyle(el).backgroundColor);
+  const original=await stock();
+  const preview=new Set(), article=await story.getAttribute("data-card");
+  assert.equal(await story.locator(".story-meta span").textContent(),"Multi-agent systems");
+  assert.equal(await story.locator(".frames i").count(),5);
+  for(let n=1;n<=5;n++) {
+    assert.equal(await story.getAttribute("data-card"),article);
+    assert.equal(await story.locator(".slide-count").textContent(),n+" / 5");
+    preview.add(await story.locator('.headline [aria-hidden=false]').textContent());
+    await story.locator('[data-step="1"]').click();
+  }
+  assert.equal(preview.size,5);
+  await story.locator('[data-step="-1"]').click();
+  await page.locator("[data-action=theme]").click();
+  assert.notEqual(await stock(),original);
+  assert.equal(await story.locator(".slide-count").textContent(),"5 / 5");
+  if (process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"preview-dark.png")});
+  await page.locator("[data-action=theme]").click();
+  assert.equal(await stock(),original);
   async function simulateGuide(target) {
     await target.route("**/api/state?*",async route=>{
       const response=await route.fetch(), data=await response.json();
@@ -47,31 +64,40 @@ try {
       if (p && data.project.id===1) p.guide=[1,"ready"];
       await route.fulfill({response,json:data});
     });
-    await target.route("**/api/card?*",route=>route.fulfill({json:{state:"ready",
-      slides:Array.from({length:11},(_,i)=>({ru:"Подпись исследования "+i,en:"Study caption "+i,
+    await target.route("**/api/card?*",route=>route.fulfill({json:{state:"ready",tag:"AI collaboration",
+      slides:Array.from({length:14},(_,i)=>({ru:"Подпись исследования "+i,en:"Study caption "+i,
         quote:"Source "+i,diagram:"flow",labels:{ru:["Начало","Шаг "+i],en:["Start","Step "+i]}}))}}));
   }
   await simulateGuide(page);
   await page.reload();
-  await story.locator(".diagram").getByText("Шаг 0",{exact:true}).waitFor();
+  await story.locator(".diagram").getByText("Шаг 0",{exact:true}).waitFor({state:"attached"});
   await story.locator("[data-action=paper]").click();
   await page.locator(".saved-guide summary").click();
-  await page.locator(".saved-guide .diagram").getByText("Шаг 0",{exact:true}).waitFor();
+  await page.locator(".saved-guide .diagram").getByText("Шаг 0",{exact:true}).waitFor({state:"attached"});
   await page.keyboard.press("Escape");
   const frames=new Set(), captions=new Set();
   const controls=await story.locator(".card-foot").boundingBox();
-  for(let n=1;n<=11;n++) {
-    assert.equal(await story.locator(".slide-count").textContent(),n+" / 11");
+  assert.equal(await story.locator(".story-meta span").textContent(),"AI collaboration");
+  assert.equal(await story.locator(".frames i").count(),14);
+  for(let n=1;n<=14;n++) {
+    assert.equal(await story.locator(".slide-count").textContent(),n+" / 14");
     assert.ok(Math.abs((await story.locator(".card-foot").boundingBox()).y-controls.y)<1);
+    assert.ok(await story.locator(n===1?".orbit":".photo .diagram").isVisible());
     frames.add(await story.locator(".diagram").textContent());
     captions.add(await story.locator('.headline [aria-hidden=false]').textContent());
     await story.locator('[data-step="1"]').click();
   }
-  assert.equal(frames.size,11);
-  assert.equal(captions.size,11);
-  assert.equal(await story.locator(".slide-count").textContent(),"1 / 11");
+  assert.equal(frames.size,14);
+  assert.equal(captions.size,14);
+  assert.equal(await story.locator(".slide-count").textContent(),"1 / 14");
+  await page.keyboard.press("ArrowLeft");
+  assert.equal(await story.locator(".slide-count").textContent(),"14 / 14");
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await story.locator(".slide-count").textContent(),"1 / 14");
+  assert.equal(await story.getAttribute("data-card"),article);
   await story.getByRole("button",{name:"Подробнее",exact:true}).click();
   assert.ok(await story.locator("#story-details").isVisible());
+  assert.ok(await story.locator("#story-details .diagram").isVisible());
   if (process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"card-more.png")});
   await story.getByRole("button",{name:"Свернуть",exact:true}).click();
   assert.ok(await story.locator("#story-details").isHidden());
@@ -107,7 +133,8 @@ try {
   await page.getByRole("heading",{name:"Publication queue"}).waitFor();
   assert.equal(await page.locator("html").getAttribute("lang"),"en");
 
-  await story.locator(".diagram").getByText("Step 0",{exact:true}).waitFor();
+  await story.locator(".diagram").getByText("Step 0",{exact:true}).waitFor({state:"attached"});
+  assert.equal(await story.locator(".story-meta span").textContent(),"AI collaboration");
   assert.match(await story.locator('.headline [aria-hidden=false]').textContent(),/Study caption/);
   await story.getByRole("button",{name:"More",exact:true}).click();
   await story.getByRole("button",{name:"Less",exact:true}).click();
@@ -314,7 +341,7 @@ try {
   phone.on("pageerror",error=>mobileErrors.push(error.message));
   await simulateGuide(phone);
   await phone.goto(local);
-  await phone.locator('.diagram').getByText('Step 0',{exact:true}).waitFor();
+  await phone.locator('.diagram').getByText('Step 0',{exact:true}).waitFor({state:"attached"});
   await phone.getByRole("heading",{name:"Publication queue"}).waitFor();
   const fits = () => phone.evaluate(() => ({
     outer:document.documentElement.scrollWidth,
@@ -336,7 +363,7 @@ try {
   await touch.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x:swipeX,y:swipeY}]});
   await touch.send("Input.dispatchTouchEvent",{type:"touchMove",touchPoints:[{x:swipeX-80,y:swipeY}]});
   await touch.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
-  await phone.locator(".slide-count").getByText("2 / 11").waitFor();
+  await phone.locator(".slide-count").getByText("2 / 14").waitFor();
   assert.equal(await phone.locator(".top-card h2").textContent(),oldMobile);
   if (process.env.REVIEW_SCREEN_OUT) await phone.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"cards-mobile.png"),fullPage:true});
   await phone.locator('[data-step="-1"]').tap();
@@ -406,8 +433,8 @@ try {
     data.capabilities.agentCards=false;
     await route.fulfill({response,json:data});
   });
-  const slides=Array.from({length:11},(_,i)=>`Verified caption ${i+1}.`);
-  await editor.route("**/api/slides?*",route=>route.fulfill({json:{slides}}));
+  const slides=Array.from({length:14},(_,i)=>`Verified caption ${i+1}.`);
+  await editor.route("**/api/slides?*",route=>route.fulfill({json:{slides,tag:"Paper analysis"}}));
   const image=await editor.evaluate(()=>{
     const canvas=document.createElement("canvas");
     canvas.width=1536; canvas.height=1024;
@@ -425,9 +452,13 @@ try {
   await editor.locator('[data-generate="photos"]').click();
   await editor.locator('.photo img[src^="data:"]').waitFor();
   await editor.locator('[data-generate="photos"]:enabled').waitFor();
+  await editor.locator('[data-step="-1"]').click();
+  assert.equal(await editor.locator(".slide-count").textContent(),"14 / 14");
+  assert.equal(await editor.locator(".photo img").evaluate(img=>img.style.transform),"translate(-25%, -75%)");
   await editor.reload();
   await editor.locator('.headline [aria-hidden=false]').getByText(slides[0],{exact:true}).waitFor();
   await editor.locator('.photo img[src^="data:"]').waitFor();
+  assert.equal(await editor.locator(".story-meta span").textContent(),"Paper analysis");
   await editor.unroute("**/api/state?*");
   await editor.locator(".top-card [data-action=paper]").click();
   await editor.getByRole("button",{name:"Open saved source"}).click();
@@ -436,7 +467,7 @@ try {
   assert.equal(await editor.getByText("Test passage 1",{exact:true}).count(),0);
   await editor.getByRole("button",{name:"Previous blocks"}).click();
   await editor.getByText("Test passage 1",{exact:true}).waitFor();
-  await editor.getByRole("button",{name:"Back",exact:true}).click();
+  await editor.getByRole("dialog").getByRole("button",{name:"Back",exact:true}).click();
   const missing=workspace+"-missing";
   await rename(workspace,missing);
   try {

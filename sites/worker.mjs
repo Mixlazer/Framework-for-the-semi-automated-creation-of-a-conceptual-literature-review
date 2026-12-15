@@ -106,19 +106,21 @@ async function postApi(env,ctx,owner,path,body) {
     case "/api/slides": {
       const p=locate(state,string(body.paper,300)), source=await sourceOf(env.DB,id,p,"");
       const lang=state.project.language;
-      return json(await generate(state.project.settings.verify,env,lang,"slides",{
+      const guide=await generate(state.project.settings.verify,env,lang,"slides",{
         title:p.title,summary:p.summaries?.[lang]||p.abstract||p.summaries?.en||"",
         text:source.blocks.map(b=>b.text).join(" ").slice(0,12000)
-      }));
+      });
+      if(!Array.isArray(guide.slides)||guide.slides.length<5||guide.slides.length>14) throw new Problem("Expected 5 to 14 slides");
+      return json(guide);
     }
     case "/api/photos": {
       const p=locate(state,string(body.paper,300)), slides=body.slides;
-      if (!env.REVIEW_CARD_API_KEY || !Array.isArray(slides) || slides.length!==11 ||
-          !slides.every(s=>typeof s==="string" && s.length && s.length<=180)) throw new Problem("Invalid photo request");
+      if (!env.REVIEW_CARD_API_KEY || !Array.isArray(slides) || slides.length<5 || slides.length>14 ||
+          !slides.every(s=>typeof s==="string" && s.trim() && s.length<=180)) throw new Problem("Invalid photo request");
       const result=await fetchText("https://api.openai.com/v1/images/generations",{
         method:"POST",headers:{"Content-Type":"application/json",Authorization:"Bearer "+env.REVIEW_CARD_API_KEY},
         body:JSON.stringify({model:"gpt-image-2",size:"1536x1024",output_format:"webp",
-          prompt:prompts.photos+JSON.stringify({title:p.title,slides})})
+          prompt:prompts.photos.replace("{columns}",slides.length>12?"4":"3")+JSON.stringify({title:p.title,slides})})
       },8_000_000,240_000);
       return json({image:JSON.parse(result).data[0].b64_json});
     }

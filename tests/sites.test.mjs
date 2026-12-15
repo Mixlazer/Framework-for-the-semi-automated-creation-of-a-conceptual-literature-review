@@ -45,7 +45,7 @@ const mf = new Miniflare({
       observed.push({model,prompt,context});
       const output=prompt.includes("Russian")?"Проверяемое свидетельство":"Verified evidence";
       let obj;
-      if (prompt.includes("11 distinct")) obj={slides:Array.from({length:11},(_,i)=>output+" "+i)};
+      if (prompt.includes("5 to 14 distinct slides")) obj={slides:Array.from({length:5},(_,i)=>output+" "+i)};
       else if (prompt.includes("bibliographic searches")) obj={queries:["debate evidence"]};
       else if (prompt.includes("Rank by relevance")) obj={papers:context.papers.map(p=>({id:p.id,summary:output,reason:output}))};
       else if (prompt.includes("Extract at most")) obj={claims:[
@@ -140,7 +140,7 @@ try {
     const verify={provider:"api",model:"audit",baseUrl:"https://models.fixture.test/v1",keyEnv:"REVIEW_FIXTURE_API_KEY"};
     await post("settings",{project,language:"ru",verify});
     const {slides}=await post("slides",{project,paper:a.id});
-    assert.equal(slides.length,11);
+    assert.equal(slides.length,5);
     assert.match(slides[0],/Проверяемое/);
     assert.equal(observed.at(-1).context.text,"Second revision");
     assert.equal((await request("/api/photos",{body:{project,paper:a.id,slides}})).status,400);

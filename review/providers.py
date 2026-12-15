@@ -58,10 +58,10 @@ def card_photos(prompt, title, slides):
     if (
         not key
         or not isinstance(slides, list)
-        or len(slides) != 11
-        or not all(isinstance(s, str) and 0 < len(s) <= 180 for s in slides)
+        or not 5 <= len(slides) <= 14
+        or not all(isinstance(s, str) and s.strip() and len(s) <= 180 for s in slides)
     ):
-        raise ValueError("Photo generation requires a configured key and 11 captions")
+        raise ValueError("Photo generation requires a configured key and 5 to 14 captions")
     try:
         result = request_json(
             "https://api.openai.com/v1/images/generations",
@@ -69,7 +69,8 @@ def card_photos(prompt, title, slides):
                 "model": "gpt-image-2",
                 "size": "1536x1024",
                 "output_format": "webp",
-                "prompt": prompt + dumps({"title": title, "slides": slides}),
+                "prompt": prompt.replace("{columns}", "4" if len(slides) > 12 else "3")
+                + dumps({"title": title, "slides": slides}),
             },
             {"Authorization": "Bearer " + key},
             timeout=240,
