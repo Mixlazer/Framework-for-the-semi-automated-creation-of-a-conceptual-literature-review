@@ -330,10 +330,11 @@ h1, h2, h3, p { margin: 0; }
 .graph-node .node-dot { transform-box:fill-box; transform-origin:center; fill: var(--paper); stroke: var(--color, var(--positive)); stroke-width: 2; }
 .graph-node .node-label { fill: var(--ink); paint-order: stroke; stroke: var(--board); stroke-width: 4px; stroke-linejoin: round; font-size: 12px; font-weight: 650; pointer-events: none; }
 .dense-graph .graph-node:not(.selected, :hover, :focus-visible) .node-label { display: none; }
-.graph-pan { display: none; position: absolute; top: 12px; left: 12px; }
+.graph-pan { display: none; position: absolute; top: 12px; left: 12px; width: 44px; min-height: 44px; }
+.touch-input ~ .graph-pan { display: inline-grid; }
+.graph-pan[aria-pressed="true"] { background: var(--hover); border-color: var(--forest); }
 @media (any-pointer: coarse) {
-  .graph-pan { display: inline-grid; width: 44px; min-height: 44px; }
-  .graph-pan[aria-pressed="true"] { background: var(--hover); border-color: var(--forest); }
+  .graph-pan { display: inline-grid; }
   .graph-node .node-hit { stroke: transparent; stroke-width: 37px; }
 }
 .graph-node:hover .node-dot, .graph-node.selected .node-dot, .graph-node:focus-visible .node-dot { fill: var(--color, var(--positive)); stroke-width: 2.7px; }

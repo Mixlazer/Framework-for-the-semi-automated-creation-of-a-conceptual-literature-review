@@ -536,6 +536,7 @@ with store.db() as db:
   await touch.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
   await phone.waitForFunction(()=>window.scrollY>0);
   assert.equal(await phone.locator("#network").getAttribute("viewBox"),unpanned);
+  assert.ok(await phone.locator("#network.touch-input").count());
   await phone.getByRole("button",{name:"Drag graph"}).tap();
   assert.equal(await phone.getByRole("button",{name:"Drag graph"}).getAttribute("aria-pressed"),"true");
   await phone.getByRole("button",{name:"Zoom in",exact:true}).tap();

@@ -197,6 +197,8 @@ export function bindGraph(root, select, camera) {
     zoom(event.deltaY < 0 ? 1.15 : 1 / 1.15);
   }, {passive:false});
   svg.addEventListener("pointerdown", event => {
+    // Some webviews report a fine pointer even while delivering touch events.
+    if (event.pointerType === "touch") svg.classList.add("touch-input");
     if (event.button !== 0 || event.target.closest("[data-node]") ||
         (event.pointerType === "touch" && !svg.classList.contains("touch-pan"))) return;
     pan = {x:event.clientX,y:event.clientY,id:event.pointerId};
