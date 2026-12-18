@@ -23,6 +23,7 @@ for version in 1.19.6 2.4.4; do
 
     OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_AUTOUPDATE=1 python - "$binary" "$version" <<'PY'
 import os
+import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,7 +37,8 @@ binary, version = sys.argv[1:]
 os.environ["REVISION_OPENCODE_CLI"] = str(Path(binary).resolve(strict=True))
 with TemporaryDirectory(prefix="revision-opencode-") as temp:
     root = Path(temp)
-    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+    os.environ["HOME"] = os.environ["USERPROFILE"] = temp
+    for name in ("XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
         child = root / name
         child.mkdir()
         os.environ[name] = str(child)
@@ -51,10 +53,15 @@ with TemporaryDirectory(prefix="revision-opencode-") as temp:
         entry.update(package="@opencode/ai/providers/openai-compatible", settings=settings)
         profile = {"providers": {"fixture": entry}}
     config.write_text(dumps(profile), encoding="utf-8")
-    with serving(App(root / "review.sqlite")) as address:
-        catalog = providers.request_json(address + "/api/catalog?provider=opencode&auth=configured")
-        if catalog["auth"] != "configured" or catalog["version"] != version or "fixture/fixture" not in catalog["models"]:
-            raise SystemExit(f"OpenCode {version} catalog failed: {catalog['auth']} / {catalog['version']}")
+    try:
+        with serving(App(root / "review.sqlite")) as address:
+            catalog = providers.request_json(address + "/api/catalog?provider=opencode&auth=configured")
+            if catalog["auth"] != "configured" or catalog["version"] != version or "fixture/fixture" not in catalog["models"]:
+                raise SystemExit(f"OpenCode {version} catalog failed: {catalog['auth']} / {catalog['version']}")
+    finally:
+        # OpenCode 2 keeps the isolated catalog database open until its service stops.
+        if version.startswith("2."):
+            subprocess.run([os.environ["REVISION_OPENCODE_CLI"], "service", "stop"], check=True, timeout=30)
     print(f"OpenCode {version}: native CLI and configured model catalog passed")
 PY
 done
