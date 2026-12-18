@@ -264,6 +264,16 @@ with store.db() as db:
   await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async value=>window.copied=value}}));
   await page.locator(".index-main [data-action=copy-term]").click();
   assert.equal(await page.evaluate(()=>window.copied),await page.locator(".index-main .term-text").innerText());
+  await page.evaluate(()=>{
+    window.pywebview={platform:"qtwebengine"};
+    window.copied=null;
+    document.execCommand=command=>command==="copy" && (window.selectionCopy=getSelection().toString());
+  });
+  await page.locator(".index-main [data-action=copy-term]").click();
+  assert.equal(await page.evaluate(()=>window.copied),null);
+  assert.equal(await page.evaluate(()=>window.selectionCopy.trim().replace(/\s+/g," ")),
+    (await page.locator(".index-main .term-text").innerText()).trim().replace(/\s+/g," "));
+  await page.evaluate(()=>{delete window.pywebview; delete document.execCommand;});
   assert.equal(await page.locator(".index-main .term-text p").first().evaluate(e=>getComputedStyle(e).userSelect),"text");
   await page.locator(".index-main").getByRole("button",{name:"Open saved source"}).first().click();
   await page.getByRole("dialog").getByRole("heading",{name:"Source text"}).waitFor();

@@ -687,20 +687,22 @@ function conceptText(term, heading) {
 
 async function copyTerm(control) {
   const block = control.previousElementSibling;
-  try {
-    await navigator.clipboard.writeText(block.innerText);
-  } catch {
-    // Embedded webviews may restrict the Clipboard API. Keep the text selected for Ctrl+C.
-    const range = document.createRange();
-    range.selectNodeContents(block);
-    const selection = window.getSelection();
-    selection.removeAllRanges();
-    selection.addRange(range);
-    let copied = false;
-    try { copied = document.execCommand?.("copy"); } catch { /* Leave the selection ready for manual copy. */ }
-    if (!copied) return announce(tr("Текст выделен. Нажмите Ctrl+C.","Text selected. Press Ctrl+C."));
-    selection.removeAllRanges();
+  // pywebview 6.2.1 passes an invalid permission enum to PyQt6 on clipboard requests.
+  if (window.pywebview?.platform !== "qtwebengine" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(block.innerText);
+      return announce(tr("Скопировано","Copied"));
+    } catch { /* Try copying the selection instead. */ }
   }
+  const range = document.createRange();
+  range.selectNodeContents(block);
+  const selection = window.getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  let copied = false;
+  try { copied = document.execCommand?.("copy"); } catch { /* Leave the selection ready for manual copy. */ }
+  if (!copied) return announce(tr("Текст выделен. Нажмите Ctrl+C.","Text selected. Press Ctrl+C."));
+  selection.removeAllRanges();
   announce(tr("Скопировано","Copied"));
 }
 
