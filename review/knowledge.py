@@ -77,8 +77,8 @@ PROMPTS = {
     "rank": """Rank bibliographic candidates against the project question, starting with the most relevant. Emit {"papers":[{"id":"known ID","summary":"one bounded sentence based on provided metadata","reason":"how it relates and any uncertainty","relevance":0.0}]}. Include only listed IDs, never invent a title, result or reference. If all you see is a title, describe the apparent subject and mark uncertainty.""",
     "extract": """Extract at most three auditable claims relevant to the project question. Emit {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt in its original language, 4 to 25 words","claim":"bounded interpretation in the requested language","limits":"conditions or uncertainty","type":"finding|hypothesis|definition"}]}. Preserve numerical denominators, comparisons and qualifications. If no claim is supported return an empty list.""",
     "verify": """Read each quote in its supplied source block. Independently check whether the statement is supported in context and whether the conditions were kept. Emit {"verdicts":[{"id":"known ID","status":"supported|uncertain|rejected","reason":"brief rationale"}]}. Use uncertain if the source cannot justify the scope; do not infer missing results.""",
-    "synthesize": """Build a conceptual review from the verified claims. Emit {"title":"localized title","intro":"careful synthesis","types":[{"id":"class slug","label":"localized type","parent":null}],"concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"localized definition within the evidence","classId":"class slug","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","predicate":"relation slug","label":"localized relation","claims":["known typed claim ID"]}]}. For each relevant verified triple, cite its claim on both endpoint concepts and its edge. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope. Do not invent facts or citations.""",
-    "audit": """Review the synthesized concepts and relationship labels against the provided evidence and its limits. Return {"concepts":["supported concept ID"],"types":["approved class slug"],"parents":[{"child":"class slug","parent":"immediate superclass slug"}],"edges":[{"source":"supported source ID","target":"supported target ID","predicate":"exact predicate slug"}],"intro":"supported synthesis only"}. For each supported edge, copy the identifiers including predicate from the provided edge. Omit unsupported claims or relations. Do not convert conjecture into findings.""",
+    "synthesize": """Build a conceptual review from the verified claims. Emit {"title":"localized title","intro":"careful synthesis","types":[{"id":"class slug","label":"localized type","parent":null}],"concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"clear self-contained definition","detail":"explanation grounded in the cited claims","nuance":"distinctions and limits","classId":"class slug","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","predicate":"relation slug","label":"localized relation","claims":["known typed claim ID"]}]}. Write for a curious reader who has not read the papers. In definition, use two or three natural sentences to explain what the term means and why it matters for this question. In detail, add a new fact from the cited claims. Explain a mechanism step by step if supported. When only results are available, illustrate the definition with a reported outcome, naming the task, measurement and comparator where given. Keep numerical differences distinct from absolute scores. Read the three paragraphs as one text. Cut repeated statements, generic lead-ins and commentary about the writing or the abstract. In nuance, contrast supported readings, scope conditions or a nearby concept. Aim for 80-140 words across all three fields where the evidence allows. Cite all supporting claim IDs on that concept. Never add unsupported detail, analogies or examples. Omit an optional paragraph if the claims cannot support it. Avoid repeated paraphrases and undefined jargon. For each relevant verified triple, cite its claim on both endpoint concepts and its edge. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope. Do not invent facts or citations.""",
+    "audit": """Review the synthesized concepts and relationship labels against the provided evidence and its limits. Check the definition, detail and nuance against each concept's own cited claims. Reject a concept if any paragraph is unsupported. Return {"concepts":["supported concept ID"],"types":["approved class slug"],"parents":[{"child":"class slug","parent":"immediate superclass slug"}],"edges":[{"source":"supported source ID","target":"supported target ID","predicate":"exact predicate slug"}],"intro":"supported synthesis only"}. For each supported edge, copy the identifiers including predicate from the provided edge. Omit unsupported claims or relations. Do not convert conjecture into findings.""",
     "answer": """Answer the question using the retrieved evidence in the requested language. Emit {"answer":"brief answer with citation markers [1], [2] for substantive claims","citations":[1,2],"insufficient":false}. Use only the numbered citations supplied. If evidence is insufficient set insufficient to true and return an empty citations list. Distinguish a supported source quote from an editorial summary.""",
 }
 
@@ -260,6 +260,8 @@ def generated_review(out, claims, config):
                 "id": ident,
                 "title": title,
                 "definition": definition,
+                "detail": string(row.get("detail"), 1400),
+                "nuance": string(row.get("nuance"), 1100),
                 "aliases": [string(a, 100) for a in aliases[:10] if isinstance(a, str)]
                 if isinstance(aliases, list)
                 else [],
@@ -489,17 +491,29 @@ def export_index(config, review, papers):
         for concept in review["concepts"]:
             if not any(e["paper"] in allowed for e in concept["evidence"]):
                 continue
-            text.extend(
-                ["## " + concept["title"], "", concept["definition"], "", "**" + source_heading + "**", ""]
-            )
+            text.extend(["## " + concept["title"], "", concept["definition"], ""])
+            if concept.get("detail"):
+                text.extend(
+                    ["### Как это работает" if ru else "### How it works", "", concept["detail"], ""]
+                )
+            if concept.get("nuance"):
+                heading_nuance = "Нюансы и границы применимости" if ru else "Distinctions and limits"
+                text.extend(["### " + heading_nuance, "", concept["nuance"], ""])
+            text.extend(["**" + source_heading + "**", ""])
             for evidence in concept["evidence"]:
                 p = allowed.get(evidence["paper"])
                 if p:
                     label = markdown_label(p["title"])
                     link = evidence["url"]
-                    text.append(
-                        f"- [{label}](<{link}>) · {evidence['block']} · {evidence['kind']} — {evidence['claim']}"
-                    )
+                    kind = evidence["kind"]
+                    location = {
+                        "abstract": "Аннотация" if ru else "Abstract",
+                        "excerpt": "Выдержка" if ru else "Excerpt",
+                        "fulltext": "Полный текст" if ru else "Full text",
+                    }.get(kind, kind)
+                    if evidence["block"] != kind:
+                        location += " · " + evidence["block"]
+                    text.append(f"- [{label}](<{link}>) · {location} — {evidence['claim']}")
                     if evidence.get("quote"):
                         text.append(f"  > {evidence['quote']}")
                     if evidence.get("limits"):
@@ -532,7 +546,15 @@ def graph_search(query, config, review, papers, links, sources=None):
         )
     for ident, concept in concepts.items():
         key = "concept:" + ident
-        docs[key] = " ".join([concept["title"], concept["definition"], *concept["aliases"]])
+        docs[key] = " ".join(
+            [
+                concept["title"],
+                concept["definition"],
+                concept.get("detail", ""),
+                concept.get("nuance", ""),
+                *concept["aliases"],
+            ]
+        )
         for e in concept["evidence"]:
             if e["paper"] in allowed:
                 adjacent[key].add(e["paper"])

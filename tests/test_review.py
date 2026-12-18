@@ -76,6 +76,8 @@ class MockModel(BaseHTTPRequestHandler):
                         "id": "verification",
                         "title": label,
                         "definition": label,
+                        "detail": "A verified measurement.",
+                        "nuance": "Evidence applies to this sample.",
                         "claims": [payload["claims"][0]["id"]],
                     },
                     {
@@ -341,17 +343,12 @@ class ReviewTests(unittest.TestCase):
                 "labels": {"ru": ["parsing", "рост"], "en": ["parsing", "gain"]},
             }
         ]
-        with patch.object(providers, "run_model") as model:
-            for n in (82, 28):
-                model.return_value = json.dumps(
-                    {"edits": [{"index": 0, "ru": f"Качество разбора {n}%", "labels": ["разбор", "рост"]}]}
-                )
-                cards.edit_russian({}, slides)
-                self.assertIn("28%", slides[0]["ru"])
-            self.assertEqual(slides[0]["labels"]["ru"][0], "разбор")
-            self.assertEqual(slides[0]["quote"], "28%")
-            cards.edit_russian({}, slides)
-            self.assertEqual(model.call_count, 2)
+        for n in (82, 28):
+            edits = [{"index": 0, "ru": f"Качество разбора {n}%", "labels": ["разбор", "рост"]}]
+            cards.edit_russian(slides, edits)
+            self.assertIn("28%", slides[0]["ru"])
+        self.assertEqual(slides[0]["labels"]["ru"][0], "разбор")
+        self.assertEqual(slides[0]["quote"], "28%")
 
     def test_native_export_saves_only_to_chosen_path(self):
         target = self.path.parent / "Проверка экспорта.md"
@@ -712,6 +709,18 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(build["typedRelations"], 0)
         review = get(f"state?project={project}")["review"]
         self.assertEqual(review["title"], "Evidence verification")
+        self.assertEqual(review["concepts"][0]["detail"], "A verified measurement.")
+        self.assertEqual(review["concepts"][0]["nuance"], "Evidence applies to this sample.")
+        snapshot = get(f"state?project={project}")
+        markdown = knowledge.export_index(snapshot["project"], review, snapshot["papers"])
+        self.assertIn(" · Excerpt · ", markdown)
+        evidence = review["concepts"][0]["evidence"][0]
+        with patch.dict(evidence, kind="abstract", block="abstract"):
+            exported = knowledge.export_index(snapshot["project"], review, snapshot["papers"])
+            self.assertIn(" · Abstract — ", exported)
+            self.assertNotIn("abstract · abstract", exported)
+        self.assertIn("### How it works\n\nA verified measurement.", markdown)
+        self.assertIn("### Distinctions and limits\n\nEvidence applies to this sample.", markdown)
         self.assertEqual(len(review["concepts"][0]["evidence"]), 1)
         self.assertEqual(review["edges"], [])
         self.assertEqual(review["concepts"][0]["evidence"][0]["quote"], QUOTE)

@@ -485,6 +485,34 @@ class NativeResearch(unittest.TestCase):
 
 
 class Workspaces(unittest.TestCase):
+    def test_home_lists_saved_reviews_without_opening_one_and_preserves_card_route(self):
+        with TemporaryDirectory() as temp:
+            app = App(Path(temp) / "store.sqlite")
+            try:
+                body = {"title": "Past review", "language": "en", "search": {"provider": "builtin"}}
+                route = {"provider": "codex", "model": "slides", "reasoningEffort": "high"}
+                created = app.new_project({**body, "cards": route})
+                home = app.get("/api/state", {"project": ["812"], "home": ["1"]})
+                self.assertIsNone(home["project"])
+                self.assertNotIn("papers", home)
+                self.assertEqual([p["title"] for p in home["projects"]], ["Past review"])
+                path = Path(created["workspace"]) / "project.json"
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["cards"], route)
+                body["project"] = created["id"]
+                app.post("/api/settings", body)
+                settings = app.get("/api/state", {})["project"]["settings"]
+                self.assertEqual(settings["cards"]["reasoningEffort"], "high")
+                for bad in ({"provider": "claude"}, {"provider": "opencode"}):
+                    with self.assertRaises(ValueError):
+                        app.post("/api/settings", {**body, "cards": bad})
+                app.post("/api/settings", {**body, "cards": {"provider": "builtin"}})
+                self.assertEqual(
+                    app.get("/api/state", {})["project"]["settings"]["cards"]["provider"], "builtin"
+                )
+            finally:
+                app.pool.shutdown()
+                app.cards.pool.shutdown()
+
     def test_project_manifest_preserves_effort_without_connection_details(self):
         with TemporaryDirectory() as temp:
             app = App(Path(temp) / "store.sqlite")

@@ -55,7 +55,7 @@ const mf = new Miniflare({
       ]};
       else if (prompt.includes("Independently assess")) obj={verdicts:context.claims.map(c=>({id:c.id,status:"supported",reason:output}))};
       else if (prompt.includes("stable ASCII slug")) obj={title:output,intro:output,concepts:[
-        {id:"verification",title:output,definition:output,classId:"study",claims:[context.claims[0].id]},
+        {id:"verification",title:output,definition:output,detail:"Проверка.",nuance:"Ограничение.",classId:"study",claims:[context.claims[0].id]},
         {id:"measurement",title:"Measurement",definition:"Observed evidence",classId:"result",claims:[context.claims[0].id]},
         {id:"unverified",title:"Unverified",definition:"Invented",claims:["missing"]},
       ],types:[{id:"research",label:"Research"},{id:"study",label:"Study",parent:"research"},{id:"result",label:"Result"}],
@@ -113,6 +113,10 @@ try {
     const a=await state();
     assert.deepEqual(a.papers,[]);
     const newB=await post("projects",{language:"ru",title:"Owner B private review"},{owner:"owner-b"});
+    const home=await data("/api/state?home=1");
+    assert.equal(home.project,null);
+    assert.deepEqual(home.projects.map(p=>p.title),["Owner A review"]);
+    assert.equal(home.papers,undefined);
     assert.equal((await state(1,"owner-b")).project.id,newB.id);
     assert.equal((await request("/api/state?project="+newB.id)).status,404);
     assert.equal((await request("/api/undo",{body:{project:a.project.id},headers:{"X-Review-Request":"0"}})).status,403);
@@ -211,6 +215,8 @@ try {
     assert.ok(observed.some(x=>x.context.argumentProfiles?.study?.["subject: measures"]===1));
     const exportText=await (await request("/api/export?project="+project)).text();
     assert.match(exportText,/## Проверяемое свидетельство/);
+    assert.match(exportText,/### Как это работает\n\nПроверка\./);
+    assert.match(exportText,/### Нюансы и границы применимости\n\nОграничение\./);
     assert.match(exportText,/2305\.14325v2#methods/);
     assert.match(exportText,/## Онтология/);
     await post("settings",{project,language:"en",search,verify,embedding:"lexical"});

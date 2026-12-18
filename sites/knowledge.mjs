@@ -68,7 +68,7 @@ export function reviewFrom(raw,claims,project) {
     if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(id)||known.has(id)||!title||!definition||!claims.length) continue;
     const aliases=(Array.isArray(row.aliases)?row.aliases:[]).slice(0,10).map(a=>string(a,100)).filter(Boolean);
     const classId=slug(row.classId);
-    known.set(id,{id,title,definition,aliases,evidence:claims.map(k=>evidence.get(k)),...(types.has(classId)?{classId}:{})});
+    known.set(id,{id,title,definition,detail:string(row.detail,1400),nuance:string(row.nuance,1100),aliases,evidence:claims.map(k=>evidence.get(k)),...(types.has(classId)?{classId}:{})});
   }
   for (const row of items(raw,"edges").slice(0,35)) {
     const a=known.get(row.source), b=known.get(row.target), label=string(row.label,120), predicate=slug(row.predicate);
@@ -117,7 +117,7 @@ export async function retrieval(db,state,query) {
   for (const concept of concepts) {
     const key="concept:"+concept.id, evidence=concept.evidence.filter(e=>papers.has(e.paper));
     docs.set(key,{type:"concept",id:concept.id,title:concept.title,text:concept.definition,
-      search:[concept.title,concept.definition,...(concept.aliases||[])].join(" "),evidence});
+      search:[concept.title,concept.definition,concept.detail,concept.nuance,...(concept.aliases||[])].join(" "),evidence});
     for (const item of evidence) link(key,item.paper);
   }
   for (const e of state.links) if (docs.has(e.source)&&docs.has(e.target)) link(e.source,e.target);
@@ -215,6 +215,9 @@ export function markdown(state) {
     const entries=term.evidence.filter(e=>valid.has(e.paper));
     if (!entries.length) continue;
     result.push("## "+label(term.title),"",term.definition,"");
+    if (term.detail) result.push(ru?"### Как это работает":"### How it works","",term.detail,"");
+    if (term.nuance) result.push(ru?"### Нюансы и границы применимости":"### Distinctions and limits","",term.nuance,"");
+    result.push(ru?"**Источники**":"**Sources**","");
     for (const e of entries) {
       result.push(`- [${label(valid.get(e.paper).title)}](<${e.url}>) · ${e.block} — ${e.claim}`);
       if (e.quote) result.push("  > "+e.quote);

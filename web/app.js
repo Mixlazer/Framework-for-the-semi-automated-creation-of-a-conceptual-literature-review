@@ -76,6 +76,8 @@ const bound = (s, n=580) => String(s ?? "").length > n ? String(s).slice(0,n - 1
 const papers = () => state?.papers ?? [];
 const byId = id => papers().find(p => p.id === id);
 const config = () => state?.project?.settings ?? {};
+const cardRoute = () => config().cards?.provider && config().cards.provider !== "builtin" ? config().cards : config().search;
+const canMakeCards = () => state.capabilities?.agentCards && ["codex","opencode"].includes(cardRoute()?.provider);
 const kept = p => p && ["include","external"].includes(p.status);
 const counts = status => papers().filter(p => p.status === status).length;
 const undoLabel = () => t(state.decisions[0]?.noteOnly ? "undoNote" : "undo");
@@ -88,6 +90,7 @@ const localProjects = () => state?.capabilities?.localProjects === true;
 const supportedProviders = () => hosted() ? ["builtin","api"] : Object.keys(providerNames);
 const supportedEmbedders = () => state?.capabilities?.embeddings || ["lexical"];
 const canVerify = () => config().verify?.provider && config().verify.provider !== "builtin";
+const atHome = () => !location.hash && !new URLSearchParams(location.search).has("project");
 const pageHash = (page, id) => "#" + page + (id ? "/" + encodeURIComponent(id) : "");
 const titleForProvider = key => ["builtin", "api"].includes(key) ? t(key) : providerNames[key] || key;
 const routeLabel = (route={}) => [titleForProvider(route.provider || "builtin"),
@@ -148,7 +151,7 @@ function announceSaved(result, label) {
 async function load({incoming=false,restoreAnswer=false}={}) {
   const project = view.project;
   const request = ++stateRequest;
-  const data = await api("state",null,{project});
+  const data = await api("state",null,atHome() ? {project:1,home:1} : {project});
   if (project !== view.project || request !== stateRequest || (incoming && (drag || view.loading))) return false;
   state = data;
   for (const id of data.activeJobProjects || []) jobTopics.add(id);
@@ -240,7 +243,7 @@ function renderTop() {
       ${menu ? `aria-current="${selected}"` : `role="tab" aria-selected="${selected}" aria-controls="content" tabindex="${selected ? 0 : -1}"`}
       title="${esc(label)}"><i class="topic-activity" role="img"></i><span>${esc(label)}</span></button>`;
   };
-  const markup = `<div class="topbar"><a class="brand" href="#board"><span class="brand-mark">${icon("logo",18)}</span>${esc(t("brand"))}</a>
+  const markup = `<div class="topbar"><a class="brand" href="./" title="${esc(t("home"))}"><span class="brand-mark">${icon("logo",18)}</span>${esc(t("brand"))}</a>
     <div class="topic-strip" aria-label="${esc(t("topicTabs"))}">
       <div class="topic-scroll" role="tablist" aria-label="${esc(t("topicTabs"))}">${state.projects.map(p => topic(p)).join("")}</div>
       ${iconButton(t("newProject"),"plus","new-project")}
@@ -278,6 +281,10 @@ async function switchProject(project) {
   await loadProject();
 }
 function renderWelcome() {
+  topMarkup = "";
+  topicResize.disconnect();
+  jobBox.hidden = true;
+  document.querySelector("#footer").replaceChildren();
   view.page = "board";
   document.documentElement.lang = view.language;
   document.title = t("brand");
@@ -285,11 +292,28 @@ function renderWelcome() {
   top.innerHTML = `<div class="topbar"><span class="brand"><span class="brand-mark">${icon("logo",18)}</span>${esc(t("brand"))}</span>
     ${button(tr("English","Русский"),"","welcome-language","","lang="+tr("en","ru"))}</div>`;
   content.innerHTML = `<section class="welcome">
-    <div class="welcome-art" aria-hidden="true">${icon("search",23)}${icon("layers",23)}${icon("graph",23)}</div>
+    <svg class="welcome-figure" viewBox="0 0 310 96" fill="none" stroke="currentColor" aria-hidden="true">
+      <path d="M56 48C94 48 109 23 146 23M56 48C94 48 109 74 146 74M158 23Q217 23 252 48M158 74Q217 74 252 48" stroke-dasharray="3 4"/>
+      <g fill="var(--paper)" stroke-width="1.6" stroke-linejoin="round">
+        <rect x="17" y="24" width="36" height="48" rx="4" transform="rotate(-15 35 48)"/>
+        <rect x="25" y="24" width="36" height="48" rx="4"/>
+        <path d="M32 36H53M32 43H48M32 53H53M32 60H45M122 44L153 22 184 46 154 74 122 44 156 46 184 46M153 22L154 74"/>
+        <circle cx="153" cy="22" r="7"/><circle cx="122" cy="44" r="5"/><circle cx="184" cy="46" r="6"/>
+        <circle cx="154" cy="74" r="6"/><circle cx="154" cy="46" r="9" fill="currentColor"/>
+        <path d="M244 28Q260 24 271 32Q282 24 298 28V68Q282 64 271 72Q260 64 244 68ZM271 32V72"/>
+        <path d="M250 38Q258 37 265 40M250 46Q258 45 265 48M250 54Q258 53 265 56M277 40Q285 37 292 38M277 48Q285 45 292 46M277 56Q285 53 292 54"/>
+      </g>
+    </svg>
     <h1>${esc(t("welcomeTitle"))}</h1>
     <p>${esc(t("welcomeIntro"))}</p>
-    ${button(t("newProject"),"plus","new-project","primary")}
+    <div class="welcome-buttons">${button(t("newProject"),"plus","new-project","primary")}
+      ${state.projects.length ? button(t("openProject"),"folder","open-project") : ""}</div>
   </section>`;
+}
+function openProjectList() {
+  dialog(t("openProject"),`<div class="welcome-projects">${[...state.projects].reverse().map(p=>
+    `<button type="button" data-action="switch-project" data-project="${p.id}">
+      <small>#${p.id}</small><span>${esc(p.title)}</span>${icon("right",18)}</button>`).join("")}</div>`);
 }
 function render() {
   if (!state) return;
@@ -307,7 +331,7 @@ function render() {
 function card(p, style) {
   if (style !== "top-card") return `<article class="study-card ${style}" aria-hidden="true" inert><h2 class="visually-hidden">${esc(p.title)}</h2></article>`;
   const expand=iconButton(t("expand"),"external","paper",`data-id="${esc(p.id)}"`);
-  const agent=state.capabilities?.agentCards && ["codex","opencode"].includes(config().search?.provider);
+  const agent=canMakeCards();
   return `<article class="study-card top-card" data-card="${esc(p.id)}">
     ${gallery(p,view.language,expand,external(p.url),canVerify(),state.capabilities?.cardPhotos,agent)}</article>`;
 }
@@ -345,7 +369,7 @@ function renderBoard() {
   const known = boardQueues.get(arena);
   const priorIds = known?.ids;
   const ids = new Set(queue.map(p => p.id));
-  const signature = JSON.stringify([canVerify(),config().search?.provider,state.capabilities?.cardPhotos,queue[0]]);
+  const signature = JSON.stringify([canVerify(),cardRoute(),state.capabilities?.cardPhotos,queue[0]]);
   const deck = arena.querySelector(".deck");
   if (signature !== known?.signature) {
     const previous=deck.querySelector(".top-card");
@@ -547,6 +571,11 @@ function graphSidebarPaper(p) {
 function activeNode(id, edges) {
   const connected = new Set(edges.filter(e => e.source === id || e.target === id).flatMap(e => [e.source,e.target]));
   if (id) connected.add(id);
+  content.querySelectorAll(".graph-line").forEach(line=>{
+    const adjacent = line.dataset.from===id || line.dataset.to===id;
+    line.classList.toggle("adjacent",adjacent);
+    line.classList.toggle("subdued",connected.size>1 && !adjacent);
+  });
   content.querySelectorAll("[data-node]").forEach(node => {
     const selected = node.dataset.node === id;
     node.classList.toggle("selected",selected);
@@ -558,9 +587,10 @@ function selectPaper(id) {
   const p = byId(id);
   if (!p) return;
   view.selectedPaper = id;
-  content.querySelector("#paper-inspector").innerHTML = graphSidebarPaper(p);
   if (content.querySelector(`.graph-node[data-node="${CSS.escape(id)}"]`)) activeNode(id,displayedLinks);
   else renderPublicationDiagram(publicationNodes());
+  content.querySelector("#paper-inspector").innerHTML = graphSidebarPaper(p);
+  content.querySelector(".graph-side").scrollTop=0;
 }
 function renderPublicationDiagram(nodes) {
   const stage = content.querySelector(".graph-stage");
@@ -646,8 +676,36 @@ function conceptType(concept) {
   const path = typePath(concept.classId,types);
   return path ? `<p><small>${esc(t("ontologyClass"))} · ${esc(path)}</small></p>` : "";
 }
+function conceptText(term, heading) {
+  const copy = term.definition ? tr("Скопировать понятие и определение","Copy term and definition") : tr("Скопировать термин","Copy term");
+  return `<section class="term-text"><${heading}>${esc(term.title)}</${heading}>
+    ${term.definition ? `<p>${esc(term.definition)}</p>` : ""}
+    ${term.detail ? `<h4>${tr("Как это работает","How it works")}</h4><p>${esc(term.detail)}</p>` : ""}
+    ${term.nuance ? `<h4>${tr("Нюансы и границы применимости","Distinctions and limits")}</h4><p>${esc(term.nuance)}</p>` : ""}</section>
+    ${button(copy,"copy","copy-term","small")}`;
+}
+
+async function copyTerm(control) {
+  const block = control.previousElementSibling;
+  try {
+    await navigator.clipboard.writeText(block.innerText);
+  } catch {
+    // Embedded webviews may restrict the Clipboard API. Keep the text selected for Ctrl+C.
+    const range = document.createRange();
+    range.selectNodeContents(block);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    let copied = false;
+    try { copied = document.execCommand?.("copy"); } catch { /* Leave the selection ready for manual copy. */ }
+    if (!copied) return announce(tr("Текст выделен. Нажмите Ctrl+C.","Text selected. Press Ctrl+C."));
+    selection.removeAllRanges();
+  }
+  announce(tr("Скопировано","Copied"));
+}
+
 function conceptBody(c) {
-  return `<h2>${esc(c.title)}</h2><p>${esc(c.definition)}</p>
+  return `${conceptText(c,"h2")}
     ${conceptType(c)}
     ${c.aliases?.length ? `<h3>${esc(t("aliases"))}</h3><p>${esc(c.aliases.join(" · "))}</p>` : ""}
     <h3>${esc(t("evidence"))}</h3>${c.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
@@ -694,6 +752,29 @@ function knowledgeEdges(concepts) {
   return (state.review?.edges || []).filter(edge => known.has(edge.source) && known.has(edge.target)
     && (!edge.claims?.length || edge.claims.some(id => claims.has(id))));
 }
+function drawTermMap(nodes, edges, kind, id, select) {
+  const stage = content.querySelector(".graph-stage");
+  const overview = stage.querySelector(".all-links")?.checked || !edges.length;
+  const shown = overview ? edges : edges.filter(e=>e.source===id || e.target===id);
+  const related = new Set([id,...shown.flatMap(e=>[e.source,e.target])]);
+  const visible = overview ? nodes : nodes.filter(n=>related.has(n.id));
+  const camera = view.camera[view.page];
+  const focus = document.activeElement;
+  const nodeFocused = focus?.matches(".graph-node"), switchFocused = focus?.matches(".all-links");
+  const reset = switchFocused || (!overview && stage.dataset.focus!==id);
+  if (reset) Object.assign(camera,{x:0,y:0,zoom:1});
+  stage.dataset.focus=id;
+  stage.innerHTML = drawGraph(visible,shown,kind,translations[view.language],overview ? null : id,stage.clientWidth<590) +
+    (edges.length ? `<label class="graph-mode"><input type="checkbox" class="all-links" ${overview?"checked":""}>
+      ${tr("Все связи","All links")} · ${shown.length}/${edges.length}</label>` : "");
+  stage.querySelector(".all-links")?.addEventListener("change",()=>select(id));
+  bindGraph(stage,select,camera);
+  activeNode(id,shown);
+  if (!switchFocused) content.querySelector(".graph-side").scrollTop=0;
+  if (nodeFocused) stage.querySelector(".graph-node.selected")?.focus({preventScroll:true});
+  if (switchFocused) stage.querySelector(".all-links")?.focus({preventScroll:true});
+}
+
 function selectConcept(id) {
   const term = conceptById(id);
   if (!term) return;
@@ -708,13 +789,19 @@ function selectConcept(id) {
     return [sources.length ? `<details><summary>${esc(e.label)} · ${esc(other.title)}</summary>
       ${control}${sources.map(evidenceCard).join("")}</details>` : control];
   });
-  content.querySelector("#concept-inspector").innerHTML = `<h3>${esc(term.title)}</h3><p>${esc(term.definition)}</p>
+  content.querySelector("#concept-choice").value=id;
+  content.querySelector("#concept-inspector").innerHTML = `${conceptText(term,"h3")}
     ${conceptType(term)}
     ${button(t("browseIndex"),"file","open-concept","small",`data-id="${esc(id)}"`)}
     ${relations.length ? `<div class="graph-side-actions concept-relations">${relations.join("")}</div>` : ""}
     <h3>${esc(t("evidence"))}</h3>
     ${term.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
-  activeNode(id,edges);
+  const visual = new Map();
+  for (const edge of edges) {
+    const key = JSON.stringify([edge.source,edge.target]), previous = visual.get(key);
+    visual.set(key,previous ? {...previous,label:previous.label + " · " + edge.label} : edge);
+  }
+  drawTermMap(activeConcepts(),[...visual.values()],"concepts",id,selectConcept);
 }
 function renderSearchResults() {
   const output = content.querySelector("#search-results");
@@ -759,7 +846,7 @@ function renderSelectionTerms() {
     return;
   }
   content.innerHTML = `${heading}<section class="panel graph-shell">
-    <div class="graph-stage">${drawGraph(nodes,shownEdges,"terms",translations[view.language])}</div>
+    <div class="graph-stage"></div>
     <aside class="graph-side"><label class="form-label">${esc(t("termChoice"))}<select id="selection-term-choice">
     ${nodes.map(term => `<option value="${esc(term.id)}">${esc(term.title)} (${term.sources.length})</option>`).join("")}</select></label>
     <div id="selection-term-inspector"></div></aside></section>`;
@@ -771,35 +858,34 @@ function renderSelectionTerms() {
     view.selectedDraftTerm = id;
     choice.value = id;
     const sources = [...term.sources].sort((a,b) => b.priority - a.priority);
-    content.querySelector("#selection-term-inspector").innerHTML = `<h2>${esc(term.title)}</h2>
+    content.querySelector("#selection-term-inspector").innerHTML = `${conceptText(term,"h2")}
       <h3>${esc(t("termSources"))} · ${sources.length}</h3>${sources.map(source => `<div class="source-card">
       ${button(byId(source.paper).title,"","paper","small term-source",`data-id="${esc(source.paper)}"`)}
       <small>${esc(t(source.kind === "title" ? "termTitleSource" : "abstract"))}</small>
       ${source.kind === "abstract" ? `<blockquote>${esc(source.quote)}</blockquote>` : ""}</div>`).join("")}`;
-    activeNode(id,shownEdges);
+    drawTermMap(nodes,shownEdges,"terms",id,selectDraftTerm);
   }
   choice.addEventListener("change",() => selectDraftTerm(choice.value));
-  bindGraph(content.querySelector(".graph-stage"),selectDraftTerm,view.camera.terms);
-  selectDraftTerm(byTerm.has(view.selectedDraftTerm) ? view.selectedDraftTerm : nodes[0].id);
+  const connected = new Set(edges.flatMap(e=>[e.source,e.target]));
+  selectDraftTerm(byTerm.has(view.selectedDraftTerm) ? view.selectedDraftTerm : nodes.find(n=>connected.has(n.id))?.id ?? nodes[0].id);
 }
 function renderKnowledge() {
   const concepts = activeConcepts();
   const known = new Set(concepts.map(c => c.id));
-  const edges = knowledgeEdges(concepts);
-  const visual = new Map();
-  for (const edge of edges) {
-    const key = JSON.stringify([edge.source,edge.target]), previous = visual.get(key);
-    visual.set(key,previous ? {...previous,label:previous.label + " · " + edge.label} : edge);
-  }
-  const stage = drawGraph(concepts,[...visual.values()],"concepts",translations[view.language]);
+  const stage = concepts.length ? "" : drawGraph([],[],"concepts",translations[view.language]);
+  const selector = concepts.length ? `<label class="form-label">${esc(t("termChoice"))}
+    <select id="concept-choice">${concepts.map(c=>`<option value="${esc(c.id)}">${esc(c.title)}</option>`).join("")}</select></label>` : "";
   const controls = `<a class="btn" href="#terms">${icon("graph",16)}${esc(t("termGraph"))}</a>` +
     button(t("browseIndex"),"file","open-concept");
   content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title())}
   ${reviewNotice(state.review)}
   ${searchPanel()}${ontologyPanel()}
-  <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side" id="concept-inspector">${concepts.length ? "" : counts("include") ? button(t("build"),"spark","build") : '<a href="#board">'+esc(tr("Вернуться к отбору","Return to triage"))+'</a>'}</aside></section>${jump("index","prev")}`;
-  bindGraph(content.querySelector(".graph-stage"),selectConcept,view.camera.knowledge);
-  if (concepts.length) selectConcept(known.has(view.selectedTerm) ? view.selectedTerm : concepts[0].id);
+  <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side">${selector}<div id="concept-inspector">${concepts.length ? "" : counts("include") ? button(t("build"),"spark","build") : '<a href="#board">'+esc(tr("Вернуться к отбору","Return to triage"))+'</a>'}</div></aside></section>${jump("index","prev")}`;
+  content.querySelector("#concept-choice")?.addEventListener("change",e=>selectConcept(e.target.value));
+  if (concepts.length) {
+    const connected = new Set(knowledgeEdges(concepts).flatMap(e=>[e.source,e.target]));
+    selectConcept(known.has(view.selectedTerm) ? view.selectedTerm : concepts.find(c=>connected.has(c.id))?.id ?? concepts[0].id);
+  }
   bindSearch();
 }
 function ontologyPanel() {
@@ -902,7 +988,7 @@ function openPaper(id, back=false) {
     if(!guide.open || guide.querySelector("article")) return;
     const article=document.createElement("article");
     article.className="saved-card";
-    article.innerHTML=gallery(p,view.language,"",external(p.url),false,false,p.status!=="exclude" && ["codex","opencode"].includes(config().search?.provider),"saved-details");
+    article.innerHTML=gallery(p,view.language,"",external(p.url),false,false,p.status!=="exclude" && canMakeCards(),"saved-details");
     guide.append(article);
     bindGallery(article,p,view.language,view.project,api,announce);
   };
@@ -941,8 +1027,8 @@ function openExcerpt(id) {
   if (!p) return;
   dialog(t("importText"), `<form id="excerpt-form"><p>${esc(p.title)}</p>
     ${labeled("sourceUrl","url",'type="url" maxlength="900"',p.url)}
-    ${p.guide && p.status==="inbox" && ["codex","opencode"].includes(config().search?.provider)?
-      `<small>${tr("При изменении текста агент поиска получит до 12 000 знаков для новой серии.","If you change the text, the search agent will receive up to 12,000 characters for a new guide.")}</small>`:""}
+    ${p.guide && p.status==="inbox" && canMakeCards()?
+      `<small>${tr("При изменении текста модель карточек получит до 12 000 знаков для новой серии.","If you change the text, the card model will receive up to 12,000 characters for a new guide.")}</small>`:""}
     ${labeled("sourceText","text",'required maxlength="260000" rows="8"',"","textarea")}
     ${formFooter(t("save"))}</form>`);
   bindForm("#excerpt-form", async data => {
@@ -1026,8 +1112,9 @@ function openNewProject() {
     ${labeled("projectName","title",'required maxlength="150"')}
     ${labeled("newQuestion","question",'maxlength="900"',"","textarea")}
     <label class="form-label">${esc(t("lang"))}<select name="language"><option value="ru" ${view.language === "ru" ? "selected" : ""}>Русский</option><option value="en" ${view.language === "en" ? "selected" : ""}>English</option></select></label>
-    ${projectFolderInput()}${routePanel("search",search)}${photoConsent()}
+    ${projectFolderInput()}${routePanel("search",search)}
     <label class="inline-choice"><input type="checkbox" name="reuse-search" ${canVerify() ? "" : "checked"}>${esc(t("reuseModel"))}</label>
+    ${routePanel("cards")}${photoConsent()}
     ${formFooter(t("createResearch"),withoutRun)}</form>`);
   const panels = bindRoutePanels({search});
   const searchSelect = panels[0].querySelector(".provider");
@@ -1039,11 +1126,13 @@ function openNewProject() {
   const form = modal.querySelector("#project-form");
   form.querySelector('[name="reuse-search"]').disabled = searchSelect.value === "builtin";
   bindForm("#project-form", async data => {
-    const newSearch = getRoute(panels[0]);
-    if (!data["without-run"]) requireLaunchable(newSearch,panels[0]);
-    const verify = data["reuse-search"] ? newSearch : (prior.verify || {provider:"builtin"});
+    const routes = formRoutes(panels);
+    if (!data["without-run"]) {
+      for (const panel of panels) requireLaunchable(routes[panel.dataset.role],panel);
+    }
+    const verify = data["reuse-search"] ? routes.search : (prior.verify || {provider:"builtin"});
     const next = await api("projects", {title:data.title,question:data.question,language:data.language,
-      parentFolder:data.parentFolder,autoPhotos:data.autoPhotos==="on",search:newSearch,verify});
+      parentFolder:data.parentFolder,autoPhotos:data.autoPhotos==="on",...routes,verify});
     if (data.parentFolder?.trim()) remember("workspace-parent",data.parentFolder.trim());
     if (view.project === project && form.isConnected) {
       modal.close();
@@ -1058,13 +1147,16 @@ function providerLogo(id) {
   return brandIcons.has(id) ? `<img alt="" src="/icons/${id}.svg">` : icon(id === "api" ? "link" : "layers",18);
 }
 function routePanel(role, route) {
+  const cards = role === "cards";
+  if (cards && !state.capabilities?.agentCards) return "";
   const id = route?.provider || "builtin";
-  const option = key => `<option value="${key}" ${id === key ? "selected" : ""}>${esc(titleForProvider(key))}</option>`;
+  const option = key => `<option value="${key}" ${id === key ? "selected" : ""}>${esc(cards && key==="builtin" ? t("inheritSearch") : titleForProvider(key))}</option>`;
   const group = (label, keys) => `<optgroup label="${esc(t(label))}">${keys.map(option).join("")}</optgroup>`;
   return `<fieldset class="route-fields" data-role="${role}"><legend>${esc(t(role + "Route"))}</legend>
     <div class="provider-line"><span class="provider-logo" aria-hidden="true">${providerLogo(id)}</span>
-      <select class="provider" aria-label="${esc(t(role + "Route"))}">${hosted() ? ["builtin","api"].map(option).join("") :
+      <select class="provider" aria-label="${esc(t(role + "Route"))}">${cards ? ["builtin","codex","opencode"].map(option).join("") : hosted() ? ["builtin","api"].map(option).join("") :
         option("builtin") + group("subscriptionGroup",Object.keys(cliHelp)) + group("localGroup",[...localProviders]) + option("api")}</select></div>
+    ${cards ? `<small class="field-hint">${esc(t("cardsHint"))}</small>` : ""}
     <label class="form-label opencode-auth">${esc(t("openCodeMode"))}<select class="auth-mode">
       <option value="account" ${route?.auth !== "configured" ? "selected" : ""}>${esc(t("openCodeAccount"))}</option>
       <option value="configured" ${route?.auth === "configured" ? "selected" : ""}>${esc(t("openCodeConfigured"))}</option></select>
@@ -1092,6 +1184,11 @@ function getRoute(panel) {
     baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env").value.trim(),
     ...(provider === "codex" && reasoningEffort ? {reasoningEffort} : {}),
     ...(provider === "opencode" ? {auth:panel.querySelector(".auth-mode").value} : {})};
+}
+function formRoutes(panels) {
+  const routes = Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]));
+  if (routes.cards?.provider==="opencode" && !routes.cards.model) throw new Error(t("cardsRoute")+" · "+t("pickModelFirst"));
+  return routes;
 }
 function renderModelSelection(panel, effort=panel.querySelector(".reasoning-effort").value) {
   const {provider,model} = getRoute(panel);
@@ -1135,7 +1232,7 @@ function refreshRouteView(panel, effort) {
   panel.querySelector(".catalog-models").replaceChildren();
   modelLine.hidden = provider === "builtin";
   modelLine.querySelector(".model").placeholder = externalRoute || provider === "opencode" ? t("modelId") : t("modelDefault");
-  panel.querySelector(".catalog-state").textContent = provider === "builtin" ? t("builtinDescription") : "";
+  panel.querySelector(".catalog-state").textContent = provider === "builtin" && panel.dataset.role!=="cards" ? t("builtinDescription") : "";
   panel.querySelector(".cli-tools").innerHTML = cliPickerButton(panel,provider);
   delete panel.dataset.auth;
   catalogRequests.delete(panel);
@@ -1284,7 +1381,7 @@ function openSettings() {
     <span class="field-hint">${esc(t("langHint"))}</span></label>
     <label><input name="sound" type="checkbox" ${memo("sound","on")==="on"?"checked":""}> ${tr("Звуки интерфейса","Interface sounds")}</label>
     ${hostedModelNote()}${workspaceDetails()}
-    ${routePanel("search",current.search)}${photoConsent(current.autoPhotos)}${routePanel("verify",current.verify)}
+    ${routePanel("search",current.search)}${routePanel("cards",current.cards)}${photoConsent(current.autoPhotos)}${routePanel("verify",current.verify)}
     <label class="form-label">${esc(t("embedding"))}<select name="embedding">${embedders.map(key =>
       `<option value="${key}" ${(current.embedding || "lexical") === key ? "selected" : ""}>${esc(t(key))}</option>`).join("")}</select>
       ${embedders.length > 1 ? `<small class="field-hint" id="embedding-hint"></small>` : ""}</label>
@@ -1303,7 +1400,7 @@ function openSettings() {
   bindForm("#settings-form", async (data, form) => {
     const project = view.project;
     const {sound,...settings}=data;
-    const saved = await api("settings",{...settings,autoPhotos:data.autoPhotos==="on", ...Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]))});
+    const saved = await api("settings",{...settings,autoPhotos:data.autoPhotos==="on",...formRoutes(panels)});
     if (view.project !== project) return;
     remember("sound",sound==="on"?"on":"off");
     view.answer = null;
@@ -1529,6 +1626,7 @@ function moveHistory(step) {
 const actions = {
   settings:openSettings, theme, journal:openJournal, add:openManual, find:() => openDiscovery(null), undo,
   "new-project":openNewProject,
+  "open-project":openProjectList,
   "welcome-language":() => {
     view.language = tr("en","ru");
     remember("language",view.language);
@@ -1581,6 +1679,7 @@ const actions = {
   import:async button => { await startJob("import",{paper:button.dataset.id},true); modal.close(); },
   "open-concept":button => go("index",button.dataset.id),
   "paper-node":button => selectPaper(button.dataset.id),
+  "copy-term":copyTerm,
   "term-node":button => view.page === "index" ? go("index",button.dataset.id) : selectConcept(button.dataset.id),
   build:() => {
     if (!canVerify()) { announce(t("emptyReviewHelp")); return openSettings(); }
@@ -1649,6 +1748,8 @@ document.querySelector("#skip").addEventListener("click", event => {
   content.scrollIntoView({block:"start"});
 });
 window.addEventListener("hashchange", () => {
+  // A hash-only deep link from Home needs the full project state.
+  if (state && (state.project ? atHome() : !atHome() && state.projects.length)) return location.reload();
   const previous=view.page;
   readHash();
   render();

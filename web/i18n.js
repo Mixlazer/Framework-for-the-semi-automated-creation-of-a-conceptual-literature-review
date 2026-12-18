@@ -1,7 +1,10 @@
 export const translations = {
   ru: {
     welcomeTitle:"Концептуальный обзор литературы по вашей теме",
-    welcomeIntro:"Ревизия поможет собрать обзор в полуавтоматическом режиме. Задайте вопрос и отберите подходящие статьи. Программа покажет связи между публикациями, выделит ключевые понятия и свяжет их с цитатами из источников.",
+    home:"На главную", openProject:"Открыть обзор",
+    cardsRoute:"Модель для карточек", inheritSearch:"Как для поиска",
+    cardsHint:"Для автоматической генерации слайдов нужен Codex CLI или OpenCode. Запросы расходуют лимит выбранного профиля.",
+    welcomeIntro:"«Ревизия» помогает собрать обзор в полуавтоматическом режиме. Вы задаёте вопрос и отбираете статьи. Программа находит связи между работами и объясняет понятия с опорой на цитаты.",
     ontology:"Онтология", ontologyClass:"Класс", ontologyTypes:"Иерархия классов",
     ontologySignatures:"Типы начала и конца отношений", ontologySupport:"Связей",
     noTypedRelations:"Проверенных типизированных связей в графе нет. Собранные понятия доступны с источниками.",
@@ -104,7 +107,10 @@ export const translations = {
   },
   en: {
     welcomeTitle:"A conceptual literature review of your topic",
-    welcomeIntro:"Revision helps you build a semi-automated review. Start with a research question and select the relevant papers. Revision maps connections between publications, identifies key concepts and links them to quotes from your sources.",
+    home:"Home", openProject:"Open review",
+    cardsRoute:"Card model", inheritSearch:"Same as search",
+    cardsHint:"Automatic slide generation requires Codex CLI or OpenCode. Requests count towards the selected profile’s usage limits.",
+    welcomeIntro:"Revision helps you build a semi-automated review. You ask a question and select relevant papers. Revision maps connections between studies and explains key concepts with quotes from the sources.",
     ontology:"Ontology", ontologyClass:"Class", ontologyTypes:"Class hierarchy",
     ontologySignatures:"Relation domain and range", ontologySupport:"Edges",
     noTypedRelations:"The graph has no verified typed relationships. Extracted concepts and their sources are available.",

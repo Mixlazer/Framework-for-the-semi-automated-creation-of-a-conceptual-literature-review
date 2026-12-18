@@ -44,7 +44,18 @@ from review.store import Store
 store = Store(sys.argv[1])
 with store.db() as db:
     store.seed(db)`,join(dir,"review.sqlite")],{cwd:root});
+  await page.evaluate(()=>localStorage.setItem("review-project","1"));
   await page.reload();
+  await page.locator(".welcome").waitFor();
+  assert.equal(await page.locator(".topic-tab,.arena").count(),0);
+  await page.locator('[data-action="open-project"]').click();
+  await page.locator('.welcome-projects [data-project="1"]').click();
+  await page.getByRole("heading",{name:"Очередь публикаций"}).waitFor();
+  await page.locator("a.brand").click();
+  await page.locator(".welcome").waitFor();
+  await page.goto(local+"/#board");
+  await page.locator(".arena").waitFor();
+  await page.goto(local+"/?project=1#board");
   await page.getByRole("heading",{name:"Очередь публикаций"}).waitFor();
   const favicon=await page.locator('link[rel="icon"]').getAttribute("href");
   assert.equal((await page.request.get(local+favicon)).status(),200);
@@ -85,10 +96,47 @@ with store.db() as db:
       if (p && data.project.id===1) p.guide=[1,"ready"];
       await route.fulfill({response,json:data});
     });
-    await target.route("**/api/card?*",route=>route.fulfill({json:{state:"ready",tag:"AI collaboration",
+    await target.route(url=>url.pathname==="/api/card" && url.searchParams.get("project")==="1",route=>route.fulfill({json:{state:"ready",tag:"AI collaboration",
       slides:Array.from({length:14},(_,i)=>({ru:"Подпись исследования "+i,en:"Study caption "+i,
         quote:i===1?"A 48% vs B 82%":"Source "+i,diagram:i===1?"compare":"flow",chart:i===1,labels:{ru:["Начало","Шаг "+i],en:["Start","Step "+i]}}))}}));
   }
+  const retry=await browser.newPage();
+  await retry.route("**/api/state?*",async route=>{
+    const data=await (await route.fetch()).json();
+    data.capabilities.agentCards=true;
+    data.project.settings.cards={provider:"codex"};
+    await route.fulfill({json:data});
+  });
+  const sequence=Array.from({length:5},(_,i)=>({
+    ru:i===1?"Оценка 28,4 BLEU, прирост более 2 BLEU.":"Слайд "+i,en:"Slide "+i,
+    quote:i===1?"Score of 28.4 BLEU improved by over 2 BLEU.":"Source "+i,
+    section:i===1?"result":"method",diagram:"flow",labels:{ru:["Вход","Выход"],en:["Input","Output"]},
+    details:{ru:["Данные","Результат"],en:["Data","Result"]},
+  }));
+  const requests=[];
+  await retry.route("**/api/card?*",route=>{
+    if(route.request().method()==="GET") return route.fulfill({json:{state:"failed",slides:sequence.slice(0,2),error:"unmatched_quote"}});
+    const {regenerate}=route.request().postDataJSON();
+    requests.push(regenerate);
+    return route.fulfill({json:{state:"ready",slides:sequence,regenerateError:regenerate?"quota":null}});
+  });
+  await retry.goto(local+"/?project=1#board");
+  const articleCard=retry.locator(".top-card");
+  await articleCard.locator(".guide-status").filter({hasText:"Проверено слайдов · 2"}).waitFor();
+  await articleCard.locator(".card-foot [data-generate=card]").click();
+  await articleCard.locator(".slide-count").getByText("1 / 5",{exact:true}).waitFor();
+  await articleCard.locator(".frames button").nth(1).click();
+  assert.equal(await articleCard.locator(".diagram").textContent(),"28,4 BLEU");
+  await articleCard.locator(".frames button").nth(2).click();
+  await articleCard.locator(".diagram.annotated small").first().waitFor();
+  await articleCard.locator(".more").click();
+  retry.once("dialog",dialog=>dialog.accept());
+  await articleCard.locator("[data-generate=card]").click();
+  await articleCard.locator(".guide-status").filter({hasText:"Сохранена прежняя серия"}).waitFor();
+  assert.equal(await articleCard.locator(".slide-count").textContent(),"3 / 5");
+  assert.deepEqual(requests,[false,true]);
+  await retry.close();
+
   await simulateGuide(page);
   await page.reload();
   await story.locator(".diagram").getByText("Шаг 0",{exact:true}).waitFor({state:"attached"});
@@ -204,7 +252,8 @@ with store.db() as db:
   const oldBox = await page.locator("#network").getAttribute("viewBox");
   await page.getByRole("button",{name:"Zoom in",exact:true}).click();
   assert.notEqual(await page.locator("#network").getAttribute("viewBox"),oldBox);
-  assert.ok(await page.locator(".graph-line:not(.related)").count());
+  assert.ok(await page.locator(".graph-line:not(.related)[marker-end]").count());
+  assert.ok(await page.locator(".graph-line.adjacent").count());
   await page.getByRole("button",{name:"Reset zoom",exact:true}).click();
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"publications.png")});
 
@@ -212,6 +261,10 @@ with store.db() as db:
   await page.getByRole("heading",{name:"Conceptual review",exact:true}).waitFor();
   await page.locator(".index-nav").getByRole("button",{name:"Error propagation",exact:true}).click();
   await page.locator(".index-main").getByRole("heading",{name:"Error propagation"}).waitFor();
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{value:{writeText:async value=>window.copied=value}}));
+  await page.locator(".index-main [data-action=copy-term]").click();
+  assert.equal(await page.evaluate(()=>window.copied),await page.locator(".index-main .term-text").innerText());
+  assert.equal(await page.locator(".index-main .term-text p").first().evaluate(e=>getComputedStyle(e).userSelect),"text");
   await page.locator(".index-main").getByRole("button",{name:"Open saved source"}).first().click();
   await page.getByRole("dialog").getByRole("heading",{name:"Source text"}).waitFor();
   assert.ok(await page.locator(".source-block").count());
@@ -229,6 +282,8 @@ with store.db() as db:
     const response = await route.fetch();
     const data = await response.json();
     const [a,b] = data.review.concepts;
+    a.detail = "A description grounded in the cited source.";
+    a.nuance = "Interpret the finding only for this sample.";
     a.classId = "method";
     b.classId = "metric";
     a.evidence[0].id = "test-claim";
@@ -249,6 +304,23 @@ with store.db() as db:
   await page.getByText(/measures · Method → Metric/).waitFor();
   assert.equal(await warning.count(),0);
   await page.locator("#concept-inspector").getByText("Class · Method",{exact:true}).waitFor();
+  assert.equal(await page.locator("#network.local-graph .graph-node").count(),2);
+  assert.ok(await page.locator(".focus-caption").evaluate(e=>e.getBBox().width>e.nextElementSibling.getBBox().width));
+  const termText = await page.locator("#concept-inspector .term-text").innerText();
+  assert.match(termText,/How it works[\s\S]*grounded in the cited source/);
+  assert.match(termText,/Distinctions and limits[\s\S]*only for this sample/);
+  await page.evaluate(()=>{
+    Object.defineProperty(navigator,"clipboard",{value:undefined});
+    document.execCommand = () => false;
+  });
+  await page.locator("#concept-inspector [data-action=copy-term]").click();
+  const selectedText = await page.evaluate(()=>getSelection().toString());
+  assert.equal(selectedText.trim().replace(/\s+/g," "),termText.trim().replace(/\s+/g," "));
+  await page.locator(".all-links").click();
+  await page.locator("#network:not(.local-graph)").waitFor();
+  assert.ok(await page.locator(".graph-node").count()>2);
+  await page.locator(".all-links").click();
+  await page.locator("#network.local-graph").waitFor();
   await page.locator("#concept-inspector details summary").first().click();
   await page.locator("#concept-inspector details .source-card").first().waitFor();
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"autoontic.png"),fullPage:true});
@@ -283,6 +355,11 @@ with store.db() as db:
   });
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   const searchRoute = page.locator('#settings-form fieldset[data-role="search"]');
+  const cardsRoute = page.locator('#settings-form fieldset[data-role="cards"]');
+  assert.equal(await cardsRoute.locator(".provider").inputValue(),"builtin");
+  await cardsRoute.locator(".provider").selectOption("opencode");
+  await cardsRoute.locator(".catalog-models").selectOption("fixture/model-v1");
+  await cardsRoute.locator(".reasoning-effort").selectOption("max");
   await searchRoute.locator("select.provider").selectOption("codex");
   await searchRoute.locator("select.catalog-models").selectOption("codex-second");
   assert.equal(await searchRoute.locator("input.model").inputValue(),"codex-second");
@@ -291,6 +368,7 @@ with store.db() as db:
   await page.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   assert.equal(await searchRoute.getByLabel("Reasoning effort").inputValue(),"high");
+  assert.equal(await cardsRoute.locator("input.model").inputValue(),"fixture/model-v1#max");
   await page.getByRole("dialog").getByRole("button",{name:"Close",exact:true}).click();
   await page.locator(".board-toolbar").getByRole("button",{name:"Discover papers"}).click();
   await page.getByText("Search model · Codex CLI · Codex Research Model · high",{exact:true}).waitFor();
@@ -312,30 +390,36 @@ with store.db() as db:
   const parentFolder = join(dir,"Review workspaces");
   await mkdir(parentFolder);
   await projectForm.locator('[name="parentFolder"]').fill(parentFolder);
-  await projectForm.locator("select.provider").selectOption("opencode");
-  await projectForm.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
-  const variant = projectForm.getByLabel("Reasoning effort");
+  const newSearch=projectForm.locator('fieldset[data-role="search"]');
+  const newCards=projectForm.locator('fieldset[data-role="cards"]');
+  assert.equal(await newCards.locator(".provider").inputValue(),"builtin");
+  await newSearch.locator("select.provider").selectOption("opencode");
+  await newSearch.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
+  const variant = newSearch.getByLabel("Reasoning effort");
   assert.ok(await variant.isDisabled());
-  await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
+  await newSearch.locator("select.catalog-models").selectOption("fixture/model-v1");
   assert.deepEqual(await variant.locator("option").evaluateAll(opts=>opts.map(o=>o.value)),["","low","high","max"]);
   await variant.selectOption("max");
-  assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1#max");
-  await projectForm.locator("input.model").fill("fixture/no-variants");
+  assert.equal(await newSearch.locator("input.model").inputValue(),"fixture/model-v1#max");
+  await newSearch.locator("input.model").fill("fixture/no-variants");
   assert.ok(await variant.isDisabled());
-  await projectForm.locator("input.model").fill("fixture/other");
+  await newSearch.locator("input.model").fill("fixture/other");
   await variant.selectOption("medium");
-  await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
+  await newSearch.locator("select.catalog-models").selectOption("fixture/model-v1");
   assert.equal(await variant.inputValue(),"");
-  assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1");
+  assert.equal(await newSearch.locator("input.model").inputValue(),"fixture/model-v1");
   await variant.selectOption("low");
-  assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1#low");
-  await projectForm.locator("input.model").fill("fixture/model-v1#custom-1");
+  assert.equal(await newSearch.locator("input.model").inputValue(),"fixture/model-v1#low");
+  await newSearch.locator("input.model").fill("fixture/model-v1#custom-1");
   assert.equal(await variant.inputValue(),"custom-1");
   await variant.selectOption("");
-  assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1");
+  assert.equal(await newSearch.locator("input.model").inputValue(),"fixture/model-v1");
   await variant.selectOption("high");
-  assert.equal(await projectForm.locator("select.catalog-models").inputValue(),"fixture/model-v1");
-  await projectForm.getByText("OpenCode variant · #high",{exact:true}).waitFor();
+  assert.equal(await newSearch.locator("select.catalog-models").inputValue(),"fixture/model-v1");
+  await newSearch.getByText("OpenCode variant · #high",{exact:true}).waitFor();
+  await newCards.locator(".provider").selectOption("codex");
+  await newCards.locator(".catalog-models").selectOption("codex-second");
+  await newCards.locator(".reasoning-effort").selectOption("low");
   await page.getByRole("button",{name:"Create and start research"}).click();
   await page.locator('[data-search="center"] .research-motion h2').getByText("Planning queries",{exact:true}).waitFor();
   const arriving=await page.request.post(local+"/api/papers",{headers:{"X-Review-Request":"1"},
@@ -352,6 +436,8 @@ with store.db() as db:
   assert.equal(submitted.project,2);
   const added=await (await page.request.get(local+"/api/state?project=2")).json();
   assert.equal(added.project.settings.search.provider,"opencode");
+  assert.equal(added.project.settings.cards.model,"codex-second");
+  assert.equal(added.project.settings.cards.reasoningEffort,"low");
   assert.equal(added.project.settings.verify.model,"fixture/model-v1#high");
   assert.equal(added.project.settings.search.modelLabel,"Fixture Chat · high");
   assert.equal(added.project.question,"How are diffusion models evaluated?");
@@ -395,7 +481,7 @@ with store.db() as db:
   const mobileErrors = [];
   phone.on("pageerror",error=>mobileErrors.push(error.message));
   await simulateGuide(phone);
-  await phone.goto(local);
+  await phone.goto(local+"/?project=1");
   await phone.locator('.diagram').getByText('Step 0',{exact:true}).waitFor({state:"attached"});
   await phone.getByRole("heading",{name:"Publication queue"}).waitFor();
   const fits = () => phone.evaluate(() => ({

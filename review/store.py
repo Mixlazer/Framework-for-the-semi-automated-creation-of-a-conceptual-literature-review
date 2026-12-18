@@ -300,12 +300,26 @@ class Store:
                       VALUES(?,?,?,?,?,?)""",
             (project, paper["id"], digest, source["kind"], source["url"], dumps(source["blocks"])),
         )
-        invalidated = db.execute(
-            "DELETE FROM reading_guides WHERE project=? AND paper=?", (project, paper["id"])
-        ).rowcount
         if paper["status"] in CORPUS:
             self.touch(db, project)
-        return invalidated
+        if source["kind"] == "fulltext" and paper.get("abstract") and not paper.get("abstractIsExcerpt"):
+            # The abstract remains valid after an automatic PDF import. put_paper invalidates
+            # its guide if the abstract or bibliographic identity changes.
+            if latest["kind"] == "abstract":
+                db.execute(
+                    """UPDATE reading_guides SET data=json_set(data,'$.sourceKind','abstract','$.sourceVersion',?)
+                    WHERE project=? AND paper=? AND json_extract(data,'$.sourceKind') IS NULL""",
+                    (latest["version"], project, paper["id"]),
+                )
+            guide = db.execute(
+                "SELECT json_extract(data,'$.sourceKind') FROM reading_guides WHERE project=? AND paper=?",
+                (project, paper["id"]),
+            ).fetchone()
+            if guide and guide[0] == "abstract":
+                return False
+        return db.execute(
+            "DELETE FROM reading_guides WHERE project=? AND paper=?", (project, paper["id"])
+        ).rowcount
 
     def review(self, db, project, language):
         row = db.execute(

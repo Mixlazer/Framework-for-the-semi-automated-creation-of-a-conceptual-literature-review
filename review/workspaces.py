@@ -116,7 +116,7 @@ def materialize(workspace, snapshot, *, creating=False):
             ) as copy:
                 copy.write(original)
     roles = {}
-    for role in ("search", "verify"):
+    for role in ("search", "verify", "cards"):
         route = settings.get(role, {})
         roles[role] = {field: route.get(field, "") for field in ("provider", "model")}
         if route.get("reasoningEffort"):

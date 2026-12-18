@@ -64,5 +64,11 @@ try {
     New-Item $Destination -ItemType Directory -Force | Out-Null
     Copy-Item -LiteralPath $Setup, (Join-Path $Release 'SHA256SUMS.txt') -Destination $Destination -Force
 } finally {
-    Remove-Item -LiteralPath $BuildRoot -Recurse -Force
+    $BuildDir = Get-Item -LiteralPath $BuildRoot
+    $TempDir = Get-Item -LiteralPath ([System.IO.Path]::GetTempPath())
+    if ($BuildDir.Parent.FullName -ne $TempDir.FullName.TrimEnd('\') -or
+        $BuildDir.LinkType -or $BuildDir.Name -notmatch '^rv-[a-f0-9]{12}$') {
+        throw 'Unexpected build cleanup path.'
+    }
+    Remove-Item -LiteralPath $BuildDir.FullName -Recurse -Force
 }

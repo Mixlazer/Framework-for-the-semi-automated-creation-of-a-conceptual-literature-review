@@ -158,7 +158,9 @@ def desktop():
     with serving(app, port) as address:
         with suppress(OSError):
             workspaces.atomic_text(port_file, address.rsplit(":", 1)[1])
-        window = webview.create_window(APP_NAME, address, width=1280, height=850, min_size=(420, 540))
+        window = webview.create_window(
+            APP_NAME, address, width=1280, height=850, min_size=(420, 540), text_select=True
+        )
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
         webview.start(
             gui=desktop_renderer(),
@@ -228,7 +230,7 @@ def smoke_test(report):
             if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
                 import webview
 
-                window = webview.create_window(APP_NAME, address, width=900, height=650)
+                window = webview.create_window(APP_NAME, address, width=900, height=650, text_select=True)
                 loaded = []
 
                 def check_window():

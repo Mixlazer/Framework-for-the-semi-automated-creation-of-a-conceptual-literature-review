@@ -47,6 +47,15 @@ def object_field(data, field):
     return value
 
 
+def card_route(data):
+    route = providers.validate_route(object_field(data, "cards"))
+    if route["provider"] not in ("builtin", "opencode", "codex"):
+        raise ValueError("Invalid card provider")
+    if route["provider"] == "opencode" and not route["model"]:
+        raise ValueError("Choose an OpenCode model for cards")
+    return route
+
+
 def language_of(data):
     language = data.get("language")
     if language not in LANGUAGES:
@@ -175,6 +184,7 @@ class App:
         settings = {
             role: providers.validate_route(object_field(body, role)) for role in ("search", "verify")
         }
+        settings["cards"] = card_route(body)
         settings["workspaceId"] = uuid.uuid4().hex
         settings["autoPhotos"] = bool(os.getenv("REVIEW_CARD_API_KEY")) and body.get("autoPhotos") is True
         try:
@@ -195,6 +205,12 @@ class App:
             if route == "/api/card":
                 return self.cards.get(project, query.get("paper", [""])[0])
             if route == "/api/state":
+                if query.get("home") == ["1"]:
+                    return {
+                        "project": None,
+                        "projects": self.store.projects(db),
+                        "capabilities": self.capabilities(),
+                    }
                 if project == 1 and not db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
                     return {"project": None, "projects": [], "capabilities": self.capabilities()}
                 pending = db.execute("SELECT 1 FROM pending_sync WHERE project=?", (project,)).fetchone()
@@ -228,7 +244,7 @@ class App:
                 }
             if route == "/api/catalog":
                 role = query.get("role", ["search"])[0]
-                if role not in ("search", "verify"):
+                if role not in ("search", "verify", "cards"):
                     raise ValueError("Invalid role")
                 raw = {
                     key: values[0]
@@ -325,7 +341,9 @@ class App:
             with self.store.db() as db:
                 settings = self.store.project(db, project)["settings"]
                 self.store.paper(db, project, paper_id)
-            self.cards.enqueue(project, [paper_id], settings, retry=True)
+            self.cards.enqueue(
+                project, [paper_id], settings, retry=True, regenerate=body.get("regenerate") is True
+            )
             return self.cards.get(project, paper_id)
         if route in {"/api/slides", "/api/photos"}:
             with self.store.db() as db:
@@ -377,6 +395,8 @@ class App:
                 language = language_of(body)
                 for role in ("search", "verify"):
                     settings[role] = providers.validate_route(object_field(body, role))
+                if "cards" in body:
+                    settings["cards"] = card_route(body)
                 embedding = body.get("embedding", "lexical")
                 if embedding not in ("lexical", *knowledge.EMBEDDERS):
                     raise ValueError("Unknown embedding setting")
@@ -810,8 +830,7 @@ class App:
                 model_failed("rank", 84, exc)
         progress("saveResults", 96, added=len(added))
         registered = publish(ranked[:40], 30, include_links=True)
-        if native_search:
-            self.cards.enqueue(project, list(added), config["settings"])
+        self.cards.enqueue(project, list(added), config["settings"])
         return {
             "added": len(added),
             "links": registered,

@@ -14,6 +14,7 @@ const paths = {
   sun:'<circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2m0-14-2 2M5 19l2-2"/>',
   folder:'<path d="M3 6h7l2 2h9v12H3z"/>',
   graph:'<circle cx="5" cy="12" r="2"/><circle cx="18" cy="5" r="2"/><circle cx="18" cy="19" r="2"/><path d="m7 11 9-5M7 13l9 5m2-11v10"/>',
+  copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M5 16H4a1 1 0 0 1-1-1V5a2 2 0 0 1 2-2h10a1 1 0 0 1 1 1v1"/>',
   file:'<path d="M7 3h7l4 4v14H6V3zm7 0v5h4M9 12h6m-6 4h6"/>',
   download:'<path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/>',
   refresh:'<path d="M4 11a8 8 0 1 1 2 6m-2-2v3h4m12-7v-4h-4"/>',
