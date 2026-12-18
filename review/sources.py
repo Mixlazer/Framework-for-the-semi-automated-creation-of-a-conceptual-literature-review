@@ -29,6 +29,7 @@ OPENALEX = "https://api.openalex.org/works"
 CROSSREF = "https://api.crossref.org/works"
 ATOM = "https://export.arxiv.org/api/query"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
+SEARCH_LIMIT = 50
 MAX_SOURCE_BYTES = 16_000_000
 
 
@@ -257,8 +258,8 @@ def search_options(args):
     if options.get("prioritize", "default") not in PRIORITIES:
         raise ValueError("Invalid ranking priority")
     limit = options.get("limit", 15)
-    if type(limit) is not int or not 1 <= limit <= 200:
-        raise ValueError("Expected limit from 1 to 200")
+    if type(limit) is not int or not 1 <= limit <= SEARCH_LIMIT:
+        raise ValueError(f"Expected limit from 1 to {SEARCH_LIMIT}")
     for key in ("publishedAfter", "publishedBefore"):
         if key in options:
             value = options[key]
@@ -302,7 +303,7 @@ def search_alex(
         filters.append("from_publication_date:" + publishedAfter)
     if publishedBefore:
         filters.append("to_publication_date:" + publishedBefore)
-    size = limit if prioritize == "default" else min(200, max(50, 4 * limit))
+    size = limit if prioritize == "default" else SEARCH_LIMIT
     response = alex_request(
         search=query,
         per_page=size,
@@ -380,7 +381,7 @@ def search_pubmed(
     params = {"db": "pubmed", "tool": "Revision"}
     if email := os.getenv("REVIEW_NCBI_EMAIL"):
         params["email"] = email
-    size = min(200, max(50, 4 * limit)) if prioritize in ("historical", "recency") else limit
+    size = SEARCH_LIMIT if prioritize in ("historical", "recency") else limit
     search = dict(params, term=query, retmode="json", retmax=size, sort="relevance")
     if publishedAfter or publishedBefore:
         search.update(
@@ -630,7 +631,7 @@ def automatic_catalogs(query):
     return ["alphaXiv", "alphaXiv Semantic", "OpenAlex", "arXiv", "Crossref", "Semantic Scholar"]
 
 
-def merge_hit(found, paper):
+def merge_hit(found, paper, limit=SEARCH_LIMIT):
     ident = paper["id"]
     if ident not in found:
         keys = identifiers(paper)
@@ -647,6 +648,8 @@ def merge_hit(found, paper):
             ):
                 ident = other["id"]
                 break
+    if ident not in found and len(found) >= limit:
+        return None
     old = found.get(ident, {})
     if old.get("origin") == "alphaXiv":
         old, paper = paper, old
@@ -707,7 +710,9 @@ def discover(queries, seeds, progress, *, catalog="auto", **options):
                 warnings.add(warning)
             batch = {}
             for paper in papers:
-                hit = merge_hit(found, paper)
+                hit = merge_hit(found, paper, options.get("limit", SEARCH_LIMIT))
+                if not hit:
+                    continue
                 aliases[paper["id"]] = hit["id"]
                 batch[hit["id"]] = hit
             links.extend(edges)
@@ -761,6 +766,7 @@ def import_arxiv_text(paper):
             ],
             check=True,
             capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             timeout=35,
         )
     blocks = source_blocks(result.stdout.decode("utf-8", errors="replace"))

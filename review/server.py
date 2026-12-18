@@ -195,6 +195,8 @@ class App:
             if route == "/api/card":
                 return self.cards.get(project, query.get("paper", [""])[0])
             if route == "/api/state":
+                if project == 1 and not db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
+                    return {"project": None, "projects": [], "capabilities": self.capabilities()}
                 pending = db.execute("SELECT 1 FROM pending_sync WHERE project=?", (project,)).fetchone()
                 warning = bool(pending and not self.sync_workspace(project))
                 db.execute("BEGIN")
@@ -225,7 +227,6 @@ class App:
                     "activeJobProjects": [row["project"] for row in active],
                 }
             if route == "/api/catalog":
-                config = self.store.project(db, project)
                 role = query.get("role", ["search"])[0]
                 if role not in ("search", "verify"):
                     raise ValueError("Invalid role")
@@ -234,7 +235,7 @@ class App:
                     for key, values in query.items()
                     if key in ("provider", "model", "baseUrl", "keyEnv", "auth")
                 }
-                return providers.catalog(raw or config["settings"].get(role, {}))
+                return providers.catalog(raw or self.store.project(db, project)["settings"].get(role, {}))
             if route == "/api/source":
                 paper = self.store.paper(db, project, query.get("paper", [""])[0])
                 source = self.store.source(db, project, paper, query.get("version", [""])[0])
@@ -489,11 +490,14 @@ class App:
                 if previous != fingerprint:
                     completed = {}
 
+                request_locks = {}
+
                 def generate(*args, **kwargs):
                     key = sha256(dumps([args, kwargs]).encode()).digest()
-                    if key not in completed:
-                        completed[key] = providers.generate(*args, **kwargs)
-                    return deepcopy(completed[key])
+                    with request_locks.setdefault(key, Lock()):
+                        if key not in completed:
+                            completed[key] = providers.generate(*args, **kwargs)
+                        return deepcopy(completed[key])
 
                 try:
                     review = knowledge.review_with_models(
@@ -663,19 +667,37 @@ class App:
             return registered
 
         def collect(stage, first, last, searches, anchors, cap):
+            if len(candidates) >= sources.SEARCH_LIMIT:
+                return
             progress(stage, first, added=len(added), route=route_view)
 
+            # Keep room for subsequent citation searches even when the first catalog is large.
+            limit = sources.SEARCH_LIMIT
+            if stage == "references" and seed_id:
+                limit = 15
+            elif stage == "catalogs" and (expand or (seeds and not seed_id)):
+                limit -= 15
+            elif stage == "references" and expand:
+                limit -= 8
+            remapped = {}
+
+            def register(batch):
+                hits = []
+                for paper in batch:
+                    if hit := sources.merge_hit(candidates, paper, limit):
+                        remapped[paper["id"]] = hit["id"]
+                        hits.append(hit)
+                return hits
+
             def batch_progress(percent, batch=(), **details):
-                if batch and len(added) < cap:
-                    publish(ordered(batch)[:3], cap)
+                hits = register(batch)
+                if hits and len(added) < cap:
+                    publish(ordered(hits)[:3], cap)
                 progress(stage, first + int(percent / 65 * (last - first)), added=len(added), **details)
 
             papers, links, issues = sources.discover(searches, anchors, batch_progress)
-            for paper in papers:
-                candidates[paper["id"]] = {
-                    **candidates.get(paper["id"], {}),
-                    **{k: v for k, v in paper.items() if v},
-                }
+            register(papers)
+            sources.remap_links(links, remapped)
             edges.extend(links)
             warnings.update(issues)
 

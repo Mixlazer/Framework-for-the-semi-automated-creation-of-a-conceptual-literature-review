@@ -26,29 +26,51 @@ function story(p,lang) {
 function preview(p,base,tr) {
   const sentences=base.excerpt.split(/(?<=[.!?])\s+/u);
   const excerpts=[...new Set(sentences.flatMap(s=>s.match(/.{1,175}(?:\s|$)|\S{1,175}/gu) || []).map(s=>s.trim()).filter(Boolean))];
-  const authors=p.authors || [];
-  const facts=[
-    authors.length && tr("Авторы","Authors")+" · "+authors.slice(0,3).join(", ")+(authors.length>3?tr(" и др."," et al."):""),
-    p.year && tr("Год публикации","Publication year")+" · "+p.year,
-    tr("Идентификатор","Identifier")+" · "+(p.doi || p.arxiv || p.id),
-  ].filter(Boolean);
-  const prompts=[
-    tr("Какие данные могли бы изменить вывод авторов?","What evidence could change the authors’ conclusion?"),
-    tr("С чем сравнивают предложенный подход?","What is the approach compared with?"),
-    tr("Как измеряли результат?","How was the outcome measured?"),
-    tr("Где результат может не повториться?","Where might this result fail to hold?"),
-  ];
   const items=[];
-  function add(text,label) {
-    if(text && !items.some(s=>s.text===text)) items.push({text,label});
+  if (base.question) items.push({text:base.question,label:tr("Вопрос","Question")});
+  for (const text of excerpts) {
+    if (text!==base.question) items.push({text,label:tr("Из аннотации","Abstract")});
   }
-  const question=tr("Вопрос к статье","Reading question");
-  add(base.question,question);
-  for(const s of excerpts.slice(0,14)) add(s,tr("Резюме","Summary"));
-  if(!items.length) add(tr("Что проверяли авторы этой работы?","What did this study put to the test?"),question);
-  for(const s of facts) add(s,tr("О публикации","Publication"));
-  for(const s of prompts) if(items.length<5) add(s,question);
+  const assessment=tr(p.triage?.ru,p.triage?.en);
+  if (assessment && !items.some(item=>item.text===assessment)) {
+    items.push({text:assessment,label:tr("Связь с темой","Relevance")});
+  }
+  if (!items.length) items.push({
+    text:p.title,
+    label:tr("Оригинал","Original")
+  });
   return items.slice(0,14);
+}
+
+// A chart is valid only for comparable quantities with the same explicit unit.
+function renderFigure(diagram,plan,lang,text) {
+  const figures = [...(plan?.quote || text).matchAll(/(?<![\d.,+−-])(\d+(?:[.,]\d+)?)\s*(%|ms|s|MB|GB|мс|с|МБ|ГБ)(?![\p{L}\d])/gu)];
+  const values=figures.map(m=>Number(m[1].replace(",",".")));
+  if (!values.length || values.some(v=>!Number.isFinite(v))) return false;
+  const display=m=>{
+    const unit=lang==="ru"?({s:"с",ms:"мс",GB:"ГБ",MB:"МБ"}[m[2]] || m[2]):({с:"s",мс:"ms",ГБ:"GB",МБ:"MB"}[m[2]] || m[2]);
+    return (lang==="ru"?m[1].replace(".",","):m[1].replace(",","."))+(unit==="%"?"":" ")+unit;
+  };
+  const labels=plan?.labels[lang];
+  if (plan?.diagram==="compare" && plan.chart===true && values.length===labels.length &&
+      figures.every(m=>m[2]===figures[0][2]) && Math.max(...values)>0) {
+    diagram.dataset.kind="bars";
+    diagram.replaceChildren(...figures.map((m,i)=>{
+      const row=document.createElement("div");
+      row.textContent=labels[i];
+      const value=document.createElement("b");
+      value.textContent=display(m);
+      const bar=document.createElement("i");
+      bar.style.width=100*values[i]/Math.max(...values)+"%";
+      row.append(value,bar);
+      return row;
+    }));
+    return true;
+  }
+  if (figures.length!==1 || !text.includes(figures[0][1])) return false;
+  diagram.dataset.kind="stat";
+  diagram.textContent=display(figures[0]);
+  return true;
 }
 
 export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-details") {
@@ -107,6 +129,14 @@ export function bindGallery(card,p,lang,project,api,announce) {
   let slides=initial.map(s=>s.text), index=Number(card.dataset.slide || 0), custom=false, plans=[], provisional=true;
   const image=get(".photo img"), diagram=get(".diagram"), status=get(".guide-status");
   const automatic=get('[data-generate="card"]'), photos=get('[data-generate="photos"]');
+  function drawLabels(kind,labels) {
+    diagram.dataset.kind=kind;
+    diagram.replaceChildren(...labels.map(label=>{
+      const item=document.createElement("span");
+      item.textContent=label;
+      return item;
+    }));
+  }
   function show(n) {
     index=(n+slides.length)%slides.length;
     card.dataset.slide=index;
@@ -114,22 +144,24 @@ export function bindGallery(card,p,lang,project,api,announce) {
     get(".slide-count").textContent=(index+1)+" / "+slides.length;
     for (const [i,line] of [...get(".headline").children].entries()) line.setAttribute("aria-hidden",String(i!==index));
     const plan=plans[index];
-    if (!index && plan && !custom) get(".guide-quote").before(diagram);
-    else if (diagram.parentElement!==photo) photo.append(diagram);
+    const figure=!custom && renderFigure(diagram,plan,lang,slides[index]);
+    main.classList.toggle("has-figure",figure);
+    for (const control of main.querySelectorAll("[data-step]")) control.disabled=slides.length===1;
     get(".guide-quote").hidden=!plan;
-    if (plan) {
-      diagram.dataset.kind=plan.diagram;
-      diagram.replaceChildren(...plan.labels[lang].map(label=>{
-        const item=document.createElement("span");
-        item.textContent=label;
-        return item;
-      }));
-      get(".guide-quote").textContent=tr("Фрагмент источника","Source excerpt")+" · “"+plan.quote+"”";
-    } else {
-      diagram.dataset.kind="preview";
-      diagram.textContent=provisional?initial[index].label:tr("Слайд","Slide");
-      diagram.dataset.number=String(index+1).padStart(2,"0");
+    if (plan) get(".guide-quote").textContent=tr("Фрагмент источника","Source excerpt")+" · “"+plan.quote+"”";
+    if (!figure && plan) {
+      drawLabels(plan.diagram,plan.labels[lang]);
+    } else if (!figure) {
+      // Only show a comparison when the abstract actually names both alternatives.
+      const pair=slides[index].match(/(?:сравнивают|сопоставляют|разделяют|compar(?:e|es|ing|ed))\s+([^.,;:]{3,42}?)\s+(?:и|с|with|and|to)\s+([^.,;:]{3,42}?)(?=\s+(?:после|при|на|в|по|after|in|on|using|under|for)\s|[.,;:]|$)/iu);
+      if (pair) {
+        drawLabels("compare",pair.slice(1));
+      } else {
+        diagram.dataset.kind="preview";
+        diagram.textContent=provisional?initial[index].label:tr("Слайд","Slide");
+      }
     }
+    get("h2").hidden=provisional && slides[index]===p.title;
     const columns=slides.length>12?4:3;
     image.style.width=columns*100+"%";
     photo.style.aspectRatio=custom?(columns===4?"1.5":"2"):"";
@@ -157,15 +189,15 @@ export function bindGallery(card,p,lang,project,api,announce) {
       photos.textContent=tr("Создать "+slides.length+" фото · платно","Generate "+slides.length+" photos · paid");
     }
     get(".story-copy").textContent=provisional?"":slides.join(" ");
-    get(".credit").textContent=provisional?tr("Предпросмотр по доступным данным. Вопросы служат подсказками для чтения.","Preview based on available data. Questions are reading prompts."):tr("Подписи созданы ИИ.","AI-generated captions.");
+    get(".credit").textContent=provisional?tr("Предпросмотр по доступным данным.","Preview based on available data."):tr("Подписи созданы ИИ.","AI-generated captions.");
     if(!provisional) get(".caption").textContent=base.local || slides.slice(1,3).join(" ");
-    get(".caption").hidden=provisional && base.local===slides[0] && details.hidden;
+    get(".caption").hidden=provisional && !!base.local && details.hidden;
     show(index);
   }
   update();
   more.onclick=()=>{
     details.hidden=!details.hidden;
-    get(".caption").hidden=provisional && base.local===slides[0] && details.hidden;
+    get(".caption").hidden=provisional && !!base.local && details.hidden;
     more.setAttribute("aria-expanded",String(!details.hidden));
     more.textContent=details.hidden?tr("Подробнее","More"):tr("Свернуть","Less");
     if (!details.hidden) get(".story-body").scrollIntoView({block:"nearest"});

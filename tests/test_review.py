@@ -433,6 +433,27 @@ class ReviewTests(unittest.TestCase):
         self.dir = TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.path = Path(self.dir.name) / "review.sqlite"
+        store = Store(self.path)
+        with store.db() as db:
+            store.seed(db)
+
+    def test_first_launch_and_reopening(self):
+        path = Path(self.dir.name) / "new.sqlite"
+        app = App(path)
+        self.addCleanup(app.pool.shutdown)
+        self.addCleanup(app.cards.pool.shutdown)
+        state = app.get("/api/state", {})
+        self.assertIsNone(state["project"])
+        self.assertEqual(state["projects"], [])
+        self.assertTrue(state["capabilities"]["localProjects"])
+        with patch.object(providers, "catalog", return_value={"models": []}) as catalog:
+            app.get("/api/catalog", {"provider": ["opencode"]})
+            catalog.assert_called_once_with({"provider": "opencode"})
+        first = app.new_project({"title": "My topic", "language": "en"})
+        self.assertEqual(first["id"], 1)
+        store = Store(path)
+        with store.db() as db:
+            self.assertEqual([p["title"] for p in store.projects(db)], ["My topic"])
 
     def test_equal_titles_keep_distinct_publications_and_edits(self):
         store = Store(self.path)

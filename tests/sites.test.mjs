@@ -107,12 +107,13 @@ try {
     assert.equal(css.headers.get("X-Content-Type-Options"),"nosniff");
     assert.match(await css.text(),/mobile-decisions/);
     assert.equal((await request("/api/state",{owner:null})).status,401);
+    assert.deepEqual((await state()).projects,[]);
+    assert.equal((await state(1,"owner-b")).project,null);
+    await post("projects",{language:"en",title:"Owner A review"});
     const a=await state();
-    const b=await state(1,"owner-b");
-    assert.notEqual(a.project.id,b.project.id);
-    assert.equal(a.papers.length,11);
-    assert.equal(b.papers.length,11);
+    assert.deepEqual(a.papers,[]);
     const newB=await post("projects",{language:"ru",title:"Owner B private review"},{owner:"owner-b"});
+    assert.equal((await state(1,"owner-b")).project.id,newB.id);
     assert.equal((await request("/api/state?project="+newB.id)).status,404);
     assert.equal((await request("/api/undo",{body:{project:a.project.id},headers:{"X-Review-Request":"0"}})).status,403);
     assert.equal((await request("/api/undo",{body:{project:a.project.id},headers:{Origin:"https://other.invalid"}})).status,403);
@@ -150,14 +151,17 @@ try {
   });
 
   await test("preserves concurrent decisions, undo, source versions and graph retrieval",async()=>{
-    const a=await state();
+    const {id:project}=await post("projects",{language:"en",title:"Concurrent review"});
+    for (let i=0;i<3;i++) await post("papers",{project,title:"Paper "+i,identifier:"https://example.test/"+i});
+    const a=await state(project);
     const inbox=a.papers.filter(p=>p.status==="inbox");
     await Promise.all(inbox.slice(0,3).map(p=>post("decision",{project:a.project.id,paper:p.id,status:"later",note:p.title})));
     const moved=await state(a.project.id);
     assert.equal(moved.decisions.length,3);
     await post("undo",{project:a.project.id});
     assert.equal((await state(a.project.id)).decisions.length,2);
-    const p=a.papers.find(p=>p.status==="include");
+    const p=inbox[0];
+    await post("decision",{project,paper:p.id,status:"include"});
     await post("source",{project:a.project.id,paper:p.id,text:quote,url:p.url});
     const route="/api/source?project="+a.project.id+"&paper="+encodeURIComponent(p.id);
     const primary=await data(route);

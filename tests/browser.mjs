@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {spawn} from "node:child_process";
+import {execFileSync,spawn} from "node:child_process";
 import {once} from "node:events";
 import {mkdir, mkdtemp, readFile, realpath, rename, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
@@ -29,6 +29,22 @@ try {
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.goto(local);
+  await page.locator(".welcome").waitFor();
+  assert.equal(await page.locator(".topic-tab").count(),0);
+  assert.match(await page.locator(".welcome h1").textContent(),/обзор литературы/);
+  await page.getByRole("button",{name:"English"}).click();
+  await page.reload();
+  await page.getByRole("button",{name:"New review"}).click();
+  assert.equal(await page.locator("#project-form select[name=language]").inputValue(),"en");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button",{name:"Русский"}).click();
+  assert.deepEqual((await (await page.request.get(local+"/api/state")).json()).projects,[]);
+  execFileSync(process.env.PYTHON || "python3",["-c",`import sys
+from review.store import Store
+store = Store(sys.argv[1])
+with store.db() as db:
+    store.seed(db)`,join(dir,"review.sqlite")],{cwd:root});
+  await page.reload();
   await page.getByRole("heading",{name:"Очередь публикаций"}).waitFor();
   const favicon=await page.locator('link[rel="icon"]').getAttribute("href");
   assert.equal((await page.request.get(local+favicon)).status(),200);
@@ -42,18 +58,23 @@ try {
   const original=await stock();
   const preview=new Set(), article=await story.getAttribute("data-card");
   assert.equal(await story.locator(".story-meta span").textContent(),"Multi-agent systems");
-  assert.equal(await story.locator(".frames i").count(),5);
-  for(let n=1;n<=5;n++) {
+  const previewCount=await story.locator(".frames i").count();
+  assert.ok(previewCount>=1 && previewCount<=14);
+  assert.match(await page.locator(".remaining").textContent(),/Осталось карточек/);
+  for(let n=1;n<=previewCount;n++) {
     assert.equal(await story.getAttribute("data-card"),article);
-    assert.equal(await story.locator(".slide-count").textContent(),n+" / 5");
-    preview.add(await story.locator('.headline [aria-hidden=false]').textContent());
+    assert.equal(await story.locator(".slide-count").textContent(),n+" / "+previewCount);
+    const line=await story.locator('.headline [aria-hidden=false]').textContent();
+    assert.doesNotMatch(line,/Год публикации|Идентификатор/);
+    preview.add(line);
+    if (previewCount===1) break;
     await story.locator('[data-step="1"]').click();
   }
-  assert.equal(preview.size,5);
-  await story.locator('[data-step="-1"]').click();
+  assert.equal(preview.size,previewCount);
+  if (previewCount>1) await story.locator('[data-step="-1"]').click();
   await page.locator("[data-action=theme]").click();
   assert.notEqual(await stock(),original);
-  assert.equal(await story.locator(".slide-count").textContent(),"5 / 5");
+  assert.equal(await story.locator(".slide-count").textContent(),previewCount+" / "+previewCount);
   if (process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"preview-dark.png")});
   await page.locator("[data-action=theme]").click();
   assert.equal(await stock(),original);
@@ -66,7 +87,7 @@ try {
     });
     await target.route("**/api/card?*",route=>route.fulfill({json:{state:"ready",tag:"AI collaboration",
       slides:Array.from({length:14},(_,i)=>({ru:"Подпись исследования "+i,en:"Study caption "+i,
-        quote:"Source "+i,diagram:"flow",labels:{ru:["Начало","Шаг "+i],en:["Start","Step "+i]}}))}}));
+        quote:i===1?"A 48% vs B 82%":"Source "+i,diagram:i===1?"compare":"flow",chart:i===1,labels:{ru:["Начало","Шаг "+i],en:["Start","Step "+i]}}))}}));
   }
   await simulateGuide(page);
   await page.reload();
@@ -82,7 +103,9 @@ try {
   for(let n=1;n<=14;n++) {
     assert.equal(await story.locator(".slide-count").textContent(),n+" / 14");
     assert.ok(Math.abs((await story.locator(".card-foot").boundingBox()).y-controls.y)<1);
-    assert.ok(await story.locator(n===1?".orbit":".photo .diagram").isVisible());
+    assert.ok(await story.locator(".photo .diagram").isVisible());
+    if (n===2 && process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"chart.png")});
+    if (n===2) assert.deepEqual(await story.locator(".diagram b").allTextContents(),["48%","82%"]);
     frames.add(await story.locator(".diagram").textContent());
     captions.add(await story.locator('.headline [aria-hidden=false]').textContent());
     await story.locator('[data-step="1"]').click();
@@ -97,7 +120,7 @@ try {
   assert.equal(await story.getAttribute("data-card"),article);
   await story.getByRole("button",{name:"Подробнее",exact:true}).click();
   assert.ok(await story.locator("#story-details").isVisible());
-  assert.ok(await story.locator("#story-details .diagram").isVisible());
+  assert.ok(await story.locator(".photo .diagram").isVisible());
   if (process.env.REVIEW_SCREEN_OUT) await story.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"card-more.png")});
   await story.getByRole("button",{name:"Свернуть",exact:true}).click();
   assert.ok(await story.locator("#story-details").isHidden());
@@ -253,8 +276,10 @@ try {
     const provider = new URL(route.request().url()).searchParams.get("provider");
     const models = provider === "codex" ? ["codex-first","codex-second"] : ["fixture/model-v1"];
     return route.fulfill({json:{available:true,mode:"catalog",auth:"account",models,
-      modelLabels:provider === "codex" ? {"codex-second":"Codex Research Model"} : {},
-      reasoningEfforts:provider === "codex" ? {"codex-second":["low","high"]} : {}}});
+      modelLabels:provider === "codex" ? {"codex-second":"Codex Research Model"} : {"fixture/model-v1":"Fixture Chat"},
+      reasoningEfforts:provider === "codex" ? {"codex-second":["low","high"]} : {
+        "fixture/model-v1":["low","high","max"],"fixture/other":["medium"],"fixture/no-variants":[]
+      }}});
   });
   await page.getByRole("button",{name:"Settings",exact:true}).click();
   const searchRoute = page.locator('#settings-form fieldset[data-role="search"]');
@@ -291,11 +316,13 @@ try {
   await projectForm.locator('datalist option[value="fixture/model-v1"]').waitFor({state:"attached"});
   const variant = projectForm.getByLabel("Reasoning effort");
   assert.ok(await variant.isDisabled());
-  await projectForm.locator("input.model").fill("opencode-go/deepseek-v4.1-flash");
-  assert.deepEqual(await variant.locator("option").evaluateAll(opts=>opts.map(o=>o.value)),["","low","high"]);
-  await projectForm.locator("input.model").fill("opencode-go/mimo-v2.6-flash");
+  await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
+  assert.deepEqual(await variant.locator("option").evaluateAll(opts=>opts.map(o=>o.value)),["","low","high","max"]);
+  await variant.selectOption("max");
+  assert.equal(await projectForm.locator("input.model").inputValue(),"fixture/model-v1#max");
+  await projectForm.locator("input.model").fill("fixture/no-variants");
   assert.ok(await variant.isDisabled());
-  await projectForm.locator("input.model").fill("opencode-go/gpt-6-luna");
+  await projectForm.locator("input.model").fill("fixture/other");
   await variant.selectOption("medium");
   await projectForm.locator("select.catalog-models").selectOption("fixture/model-v1");
   assert.equal(await variant.inputValue(),"");
@@ -315,7 +342,7 @@ try {
     data:{project:2,identifier:"https://example.test/arrival",title:"An arriving publication"}});
   assert.ok(arriving.ok());
   activeResearch={...activeResearch,data:{stage:"agentSearch",progress:45,added:1,activity:"diffusion benchmarks",source:"arXiv",checked:1,total:2,stages:["plan","agentSearch"]}};
-  await page.locator('[data-search="dock"] .top-card').getByText("An arriving publication",{exact:true}).waitFor();
+  await page.locator('[data-search="dock"] .top-card .headline').getByText("An arriving publication",{exact:true}).waitFor();
   await page.locator(".research-motion .research-detail").getByText(/diffusion benchmarks.*arXiv/).waitFor();
   await page.locator("#content").focus();
   await page.keyboard.press("Shift+ArrowUp");
@@ -326,6 +353,7 @@ try {
   const added=await (await page.request.get(local+"/api/state?project=2")).json();
   assert.equal(added.project.settings.search.provider,"opencode");
   assert.equal(added.project.settings.verify.model,"fixture/model-v1#high");
+  assert.equal(added.project.settings.search.modelLabel,"Fixture Chat · high");
   assert.equal(added.project.question,"How are diffusion models evaluated?");
   const workspace = join(parentFolder,"Open diffusion models");
   assert.equal(await realpath(added.project.workspace),await realpath(workspace));
@@ -348,15 +376,18 @@ try {
   activeResearch={...activeResearch,state:"done",data:{added:1,progress:100,warnings:["Crossref: HTTP 429"]}};
   await page.locator("#toast").getByText("Added 1 · Catalogs temporarily rate-limited · Crossref",{exact:true}).waitFor();
   await page.locator(".top-tabs").getByRole("link",{name:"Publications",exact:true}).click();
-  await page.locator('.graph-node[aria-label="An arriving publication"]').waitFor();
+  await page.locator(".graph-empty").waitFor();
+  assert.equal(await page.locator(".graph-node").count(),0);
   await page.getByRole("tab",{name:"Independent research topic 8"}).click();
   await page.locator(".graph-empty").waitFor();
   assert.equal(await page.locator(".graph-node").count(),0);
   assert.equal(new URL(page.url()).searchParams.get("project"),"11");
   await page.getByRole("tab",{name:"Open diffusion models"}).click();
-  await page.locator('.graph-node[aria-label="An arriving publication"]').waitFor();
+  await page.locator(".graph-empty").waitFor();
+  assert.equal(await page.locator(".graph-node").count(),0);
   await page.reload();
-  await page.locator('.graph-node[aria-label="An arriving publication"]').waitFor();
+  await page.locator(".graph-empty").waitFor();
+  assert.equal(await page.locator(".graph-node").count(),0);
   assert.deepEqual(errors,[]);
 
   const mobile = await browser.newContext({viewport:{width:320,height:740},isMobile:true,hasTouch:true,deviceScaleFactor:2});
@@ -433,7 +464,7 @@ try {
   await phone.locator(".result-list button").first().waitFor();
   dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
-  await phone.getByRole("link",{name:"Terms",exact:true}).tap();
+  await phone.locator('a[href="#terms"]').tap();
   await phone.getByRole("heading",{name:"Term graph",exact:true}).waitFor();
   await phone.getByRole("combobox",{name:"Choose a term"}).waitFor();
   dimensions=await fits();
@@ -504,7 +535,11 @@ try {
   await editor.getByRole("dialog").getByRole("button",{name:"Undo note edit"}).click();
   await editor.getByRole("dialog").getByRole("button",{name:"Close"}).click();
 
-  for (let i=0;i<125;i++) await post("papers",{identifier:`https://example.test/item-${i}`,title:`Benchmark entry ${i}`});
+  await post("decision",{paper:arrivingId,status:"include"});
+  for (let i=0;i<125;i++) {
+    const {id}=await post("papers",{identifier:"https://example.test/item-"+i,title:"Benchmark entry "+i});
+    await post("decision",{paper:id,status:"include"});
+  }
   await editor.reload();
   await editor.locator('.top-tabs a[href="#library"]').click();
   await editor.getByText("Shown on the graph 125 / 126").waitFor();
@@ -516,10 +551,26 @@ try {
   assert.ok(await editor.locator(".node-label:visible").count()<5);
   await editor.locator("#paper-query").fill("Benchmark entry 124");
   await editor.waitForFunction(()=>document.querySelectorAll(".graph-node").length===1);
+  const builds=[];
+  await editor.route("**/api/jobs?*",route=>{
+    if (route.request().method()==="POST") {
+      builds.push(route.request().postDataJSON());
+      return route.fulfill({json:{id:99}});
+    }
+    return route.fulfill({json:builds.length?[{id:99,kind:"build",state:"running",data:{stage:"import",progress:5}}]:[]});
+  });
+  await editor.locator(".jump.next").click();
+  await editor.locator("#job.assembling:visible").waitFor();
+  assert.deepEqual(builds,[{kind:"build",project:2}]);
+  await editor.locator(".review-busy:visible").waitFor();
+  assert.equal(await editor.locator(".review-empty").isVisible(),false);
+  await editor.unroute("**/api/jobs?*");
   await editor.goto(`${local}/?project=1#board`);
   await editor.getByRole("button",{name:"Settings",exact:true}).click();
+  await editor.getByRole("checkbox",{name:"Interface sounds"}).uncheck();
   await editor.locator('select[name="language"]').selectOption("ru");
   await editor.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
+  await editor.waitForFunction(()=>localStorage.getItem("review-sound")==="off");
   await editor.getByRole("button",{name:"Добавить статью",exact:true}).click();
   await editor.locator('[name="identifier"]').fill("invalid publication identifier");
   await editor.locator('[name="title"]').fill("Invalid citation");
@@ -535,7 +586,11 @@ try {
     title:"Spectral clustering",abstract:"Spectral clustering partitions the graph."});
   await post("decision",{project:termProject,paper:externalTermPaper.id,status:"external",note:"Background"});
   await editor.goto(`${local}/?project=${termProject}#board`);
-  await editor.getByRole("link",{name:"Terms",exact:true}).click({timeout:5000});
+  assert.equal(await editor.locator('a[href="#terms"]').count(),0);
+  await editor.locator('.top-tabs a[href="#library"]').click();
+  await editor.locator(".graph-empty").waitFor();
+  await editor.locator('.top-tabs a[href="#index"]').click();
+  await editor.locator('a[href="#terms"]').click();
   await editor.getByText("Include publications during triage to see their terms here.").waitFor();
   assert.equal(await editor.locator(".graph-node").count(),0);
 
@@ -546,7 +601,11 @@ try {
     await editor.getByRole("dialog").getByRole("button",{name:"Include",exact:true}).click();
     assert.ok((await response).ok());
     await editor.locator("#toast").getByText("Include",{exact:true}).waitFor();
-    await editor.getByRole("link",{name:"Terms",exact:true}).click();
+    await editor.locator(".arena .jump.next").click();
+    await editor.locator(".graph-node").first().waitFor();
+    assert.equal(await editor.locator('.graph-node:not([data-status="include"])').count(),0);
+    await editor.locator(".jump.next").click();
+    await editor.locator('a[href="#terms"]').click();
   };
   await includeNext();
   const term=editor.getByRole("button",{name:/^cuckoo filters?$/i});
@@ -570,7 +629,11 @@ try {
   await editor.locator('.top-tabs a[href="#board"]').click();
   await editor.getByRole("button",{name:"Undo decision",exact:true}).click();
   await editor.locator(".included-size").getByText("2",{exact:true}).waitFor();
-  await editor.getByRole("link",{name:"Terms",exact:true}).click();
+  await editor.locator(".arena .jump.next").click();
+  await editor.locator(".graph-line.related").first().waitFor();
+  assert.equal(await editor.locator(".graph-node").count(),2);
+  await editor.locator(".jump.next").click();
+  await editor.locator('a[href="#terms"]').click();
   await inspector.getByRole("button",{name:"Cuckoo filter design"}).waitFor();
   await inspector.getByRole("button",{name:"Cuckoo filters and load balancing"}).waitFor();
   if (process.env.REVIEW_SCREEN_OUT) await editor.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"selection-terms.png"),fullPage:true});

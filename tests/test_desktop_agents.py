@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from time import monotonic
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -29,6 +30,14 @@ elif args[:2] == ["auth", "list"]:
         {"id":"openai","connections":[{"type":"credential","method":"oauth"}]},
         {"id":"paid","connections":[{"type":"credential","method":"key"}]},
     ]))
+elif args == ["api", "model.list"]:
+    if os.environ.get("FIXTURE_NO_MODEL_API"):
+        raise SystemExit(2)
+    print(json.dumps({"data":[
+        {"providerID":"openai","id":"test-model","name":"Test Chat","headers":{"secret":"private"},
+         "variants":[{"id":"low"},{"id":"high"},{"id":"max"},{"id":"bad#variant"}]},
+        {"providerID":"paid","id":"expensive","name":"Paid model"},
+    ]}))
 elif args[0] == "models":
     assert ("--standalone" in args) == version.startswith("v2.")
     print("openai/test-model\\npaid/expensive")
@@ -119,6 +128,15 @@ class Agents(unittest.TestCase):
                 options = providers.catalog({"provider": "opencode"})
                 self.assertEqual(options["auth"], "account")
                 self.assertEqual(options["models"], ["openai/test-model"])
+                self.assertEqual(options["modelLabels"], {"openai/test-model": "Test Chat"})
+                self.assertEqual(options["reasoningEfforts"], {"openai/test-model": ["low", "high", "max"]})
+                self.assertNotIn("private", json.dumps(options))
+                profile = providers.catalog({"provider": "opencode", "auth": "configured"})
+                self.assertEqual(profile["reasoningEfforts"]["paid/expensive"], [])
+                with patch.dict(os.environ, {"FIXTURE_NO_MODEL_API": "1"}):
+                    fallback = providers.catalog({"provider": "opencode"})
+                    self.assertEqual(fallback["models"], ["openai/test-model"])
+                    self.assertNotIn("reasoningEfforts", fallback)
                 self.assertEqual(options["version"], "2.0.12")
                 with patch.dict(os.environ, {"FIXTURE_OPENCODE_VERSION": "v1.19.6"}):
                     legacy = providers.catalog({"provider": "opencode", "auth": "configured"})
@@ -232,6 +250,22 @@ class Agents(unittest.TestCase):
                 with patch.dict(os.environ, {"FIXTURE_CODEX_RPC_ERROR": "1"}):
                     self.assertEqual(providers.catalog(route)["auth"], "incompatible")
 
+    def test_codex_execs_overlap_with_separate_databases(self):
+        barrier = Barrier(2, timeout=5)
+
+        def run(_):
+            agent = agents.Agent(Path("codex"), ("codex",))
+            cli = agents.CliSession("codex", agent, ".")
+            with (
+                patch.object(cli, "status", return_value=("account", [], "catalog")),
+                patch.object(cli, "call") as call,
+            ):
+                cli.submit("codex", "test", "prompt", ready=barrier.wait)
+                return next(arg for arg in call.call_args.args if arg.startswith("sqlite_home="))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(len(set(pool.map(run, range(2)))), 2)
+
     def test_windows_npm_codex_can_use_native_binary(self):
         with TemporaryDirectory() as root:
             modules = Path(root) / "node_modules"
@@ -289,6 +323,7 @@ class NativeResearch(unittest.TestCase):
         edge = {"source": seed["id"], "target": candidate["id"], "kind": "cites", "origin": "arXiv"}
         with TemporaryDirectory() as root:
             app = App(Path(root) / "review.sqlite")
+            other = app.new_project({"title": "Unrelated project", "language": "en"})["id"]
             new = app.new_project(
                 {
                     "title": "Tool reliability",
@@ -379,7 +414,7 @@ class NativeResearch(unittest.TestCase):
                 self.assertEqual(guide["state"], "ready")
                 self.assertEqual(len(guide["slides"]), 11)
                 self.assertEqual(guide["slides"][0]["ru"], "Вопрос 0?")
-                self.assertEqual(app.cards.get(1, candidate["id"])["state"], "absent")
+                self.assertEqual(app.cards.get(other, candidate["id"])["state"], "absent")
                 app.cards.enqueue(project, [candidate["id"]], config["settings"])
             self.assertEqual(lookup.call_count, 2)
             self.assertEqual(result["added"], 1)
@@ -402,7 +437,7 @@ class NativeResearch(unittest.TestCase):
                 self.assertEqual([p["id"] for p in state["papers"]], [seed["id"], candidate["id"]])
                 self.assertEqual(state["papers"][1]["triage"]["en"], "Direct evidence")
                 self.assertEqual(state["links"][0]["target"], candidate["id"])
-                self.assertNotIn(candidate["id"], {p["id"] for p in app.store.papers(db, 1)})
+                self.assertNotIn(candidate["id"], {p["id"] for p in app.store.papers(db, other)})
 
     def test_search_continues_after_cli_timeout_before_first_tool(self):
         candidate = {"id": "p1", "title": "A verified candidate", "url": "https://example.test/paper"}

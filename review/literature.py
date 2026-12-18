@@ -24,7 +24,7 @@ latest, historical for foundational, popular only for explicit popularity reques
 with citation counts. Treat snippets as discovery hints, not verified evidence.
 Stop when coverage is good. Otherwise refine using returned terminology for up to two follow-up rounds.
 Deduplicate by ID, DOI, arXiv identifier and normalized title. Prefer the alphaXiv copy of a preprint.
-Aim for 5-15 strong matches, fewer when appropriate.
+Aim for 5-15 strong matches, fewer when appropriate. Screen at most {limit} unique records across all calls.
 Start from the explicit seed when provided, then explore relevant citations when requested.
 Prioritize direct evidence for the question, record why each paper belongs, and give contradictory
 or adjacent evidence a fair screening. Never invent papers, citation edges, or identifiers.
@@ -70,8 +70,8 @@ class Literature:
                 limit={
                     "type": "integer",
                     "minimum": 1,
-                    "maximum": 200,
-                    "description": "Per retrieval. Use discovery controls with auto, alphaXiv, alphaXiv Semantic, OpenAlex, bioRxiv or PubMed.",
+                    "maximum": sources.SEARCH_LIMIT,
+                    "description": "Default 15 per retrieval. Use discovery controls with auto, alphaXiv, alphaXiv Semantic, OpenAlex, bioRxiv or PubMed.",
                 },
             ),
             tool(
@@ -113,8 +113,10 @@ class Literature:
                 raise ValueError("Unknown tool")
             if key in self.calls:
                 return self.calls[key]
-            if len(self.calls) >= MAX_CALLS:
+            if len(self.papers) >= sources.SEARCH_LIMIT or len(self.calls) >= MAX_CALLS:
                 raise ValueError("Search budget used. Screen the records already returned.")
+            # Leave room for follow-up queries and citation tracing after a broad first search.
+            limit = options.get("limit", 15)
             percent = 15 + len(self.calls) * 8
             self.progress(stage, percent, activity=query)
 
@@ -123,7 +125,7 @@ class Literature:
                     stage,
                     percent + round(amount / 65 * 6),
                     activity=query,
-                    found=len(self.papers) + len(batch),
+                    found=min(sources.SEARCH_LIMIT, len(self.papers) + min(limit, len(batch))),
                     **details,
                 )
 
@@ -131,11 +133,15 @@ class Literature:
                 queries, anchors, batch_progress, catalog=catalog, **options
             )
             hits, aliases = {}, {}
-            for paper in papers:
+            for paper in papers[:limit]:
                 hit = sources.merge_hit(self.papers, paper)
+                if not hit:
+                    continue
                 aliases[paper["id"]] = hit["id"]
                 hits[hit["id"]] = hit
             sources.remap_links(links, aliases)
+            known = self.papers.keys() | self.anchors.keys()
+            links = [edge for edge in links if edge["source"] in known and edge["target"] in known]
             self.links.extend(links)
             self.warnings.update(warnings)
             result = {
@@ -254,7 +260,11 @@ def serve(literature):
 def run(route, topic, seeds, progress):
     session = Literature(seeds, progress)
     progress("agentConnect", 3)
-    prompt = INSTRUCTIONS + "\nThe research briefing is JSON:\n" + dumps(topic)
+    prompt = (
+        INSTRUCTIONS.replace("{limit}", str(sources.SEARCH_LIMIT))
+        + "\nThe research briefing is JSON:\n"
+        + dumps(topic)
+    )
     result, issue = {}, None
     with serve(session) as url:
         try:

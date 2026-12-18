@@ -84,3 +84,31 @@ export function selectionTermGraph(papers, language) {
   }
   return {nodes,edges:[...links.values()]};
 }
+
+// Shared phrases describe topical similarity only, never a citation.
+export function publicationLinks(nodes, links, language) {
+  const ids = new Set(nodes.map(p => p.id));
+  const edges = links.filter(e => ids.has(e.source) && ids.has(e.target));
+  const pair = (a,b) => JSON.stringify([a,b].sort());
+  const connected = new Set(edges.map(e => pair(e.source,e.target)));
+  const groups = new Map();
+  for (const paper of nodes) {
+    for (const term of phrases(paper,language)) {
+      if (!term.id.includes(" ")) continue;
+      if (!groups.has(term.id)) groups.set(term.id,[]);
+      groups.get(term.id).push(paper.id);
+    }
+  }
+  const degree = new Map();
+  for (const [phrase, group] of [...groups].sort((a,b)=>a[1].length-b[1].length)) {
+    if (group.length > Math.max(3,nodes.length/2)) continue;
+    for (const [i,source] of group.entries()) for (const target of group.slice(i+1)) {
+      const key = pair(source,target);
+      if (connected.has(key) || [source,target].some(id=>degree.get(id)>=3)) continue;
+      connected.add(key);
+      for (const id of [source,target]) degree.set(id,(degree.get(id)||0)+1);
+      edges.push({source,target,kind:"related",origin:phrase});
+    }
+  }
+  return edges;
+}

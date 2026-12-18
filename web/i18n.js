@@ -1,5 +1,7 @@
 export const translations = {
   ru: {
+    welcomeTitle:"Концептуальный обзор литературы по вашей теме",
+    welcomeIntro:"Ревизия поможет собрать обзор в полуавтоматическом режиме. Задайте вопрос и отберите подходящие статьи. Программа покажет связи между публикациями, выделит ключевые понятия и свяжет их с цитатами из источников.",
     ontology:"Онтология", ontologyClass:"Класс", ontologyTypes:"Иерархия классов",
     ontologySignatures:"Типы начала и конца отношений", ontologySupport:"Связей",
     noTypedRelations:"Проверенных типизированных связей в графе нет. Собранные понятия доступны с источниками.",
@@ -101,6 +103,8 @@ export const translations = {
     dismiss:"Скрыть", themeDark:"Тёмная тема", themeLight:"Светлая тема", pendingJob:"Операция уже выполняется", viewJournal:"Открыть журнал решений",
   },
   en: {
+    welcomeTitle:"A conceptual literature review of your topic",
+    welcomeIntro:"Revision helps you build a semi-automated review. Start with a research question and select the relevant papers. Revision maps connections between publications, identifies key concepts and links them to quotes from your sources.",
     ontology:"Ontology", ontologyClass:"Class", ontologyTypes:"Class hierarchy",
     ontologySignatures:"Relation domain and range", ontologySupport:"Edges",
     noTypedRelations:"The graph has no verified typed relationships. Extracted concepts and their sources are available.",

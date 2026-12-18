@@ -200,6 +200,8 @@ def smoke_test(report):
         parent.mkdir()
         with serving(App(base / "review.sqlite", workspace_root=base / "projects")) as address:
             headers = {"X-Review-Request": "1", "Origin": address}
+            if providers.request_json(address + "/api/state")["projects"]:
+                raise RuntimeError("The application created a project before first use")
             default = providers.request_json(
                 address + "/api/projects",
                 {"title": "First review", "language": "en", "parentFolder": ""},

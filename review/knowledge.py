@@ -4,6 +4,7 @@ import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from . import providers
 from .embeddings import MODELS as EMBEDDERS
@@ -312,18 +313,33 @@ def generated_review(out, claims, config):
     }
 
 
+def review_batch(items, route, process, progress, stage, start, stop):
+    # Keep local inference serial so multiple context windows do not exhaust GPU memory.
+    workers = 1 if route.get("provider") in providers.ENDPOINTS else 6
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=stage)
+    try:
+        progress(stage, start)
+        tasks = [pool.submit(process, item) for item in items]
+        for done, task in enumerate(as_completed(tasks), 1):
+            task.result()
+            progress(stage, start + (stop - start) * done // len(tasks))
+        # Verification batches and claim references must follow corpus order.
+        return [task.result() for task in tasks]
+    finally:
+        pool.shutdown(cancel_futures=True)
+
+
 def review_with_models(config, pairs, search_route, verify_route, progress, *, generate=None):
     generate = generate or providers.generate
     if verify_route.get("provider", "builtin") == "builtin":
         raise ValueError("Select a verification model to generate analytic cards")
     extract_route = search_route if search_route.get("provider", "builtin") != "builtin" else verify_route
     language, question = config["language"], localized_question(config)
-    claims, omitted, inspected = [], [], []
-    for i, (paper, source) in enumerate(pairs[:REVIEW_LIMIT], 1):
-        progress("extract", 8 + int(i / max(1, min(REVIEW_LIMIT, len(pairs))) * 55))
+
+    def extract(pair):
+        paper, source = pair
         if not source["blocks"]:
-            omitted.append(paper["id"])
-            continue
+            return None
         blocks = selected_blocks(source["blocks"], question)
         out = generate(
             extract_route,
@@ -333,17 +349,24 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
             language,
             cwd=config.get("workspace"),
         )
-        claims.extend(validated_claims(out, paper, source))
-        inspected.append(paper["id"])
+        return validated_claims(out, paper, source)
+
+    claims, omitted, inspected = [], [], []
+    inputs = pairs[:REVIEW_LIMIT]
+    results = review_batch(inputs, extract_route, extract, progress, "extract", 8, 63)
+    for (paper, _), result in zip(inputs, results, strict=True):
+        if result is None:
+            omitted.append(paper["id"])
+        else:
+            inspected.append(paper["id"])
+            claims.extend(result)
     if not claims:
         raise providers.ProviderError(
             "No verbatim evidence survived extraction. Import full text or add source excerpts."
         )
-    progress("verify", 66)
-    verified = {}
-    for start in range(0, len(claims), 9):
-        batch = claims[start : start + 9]
-        out = generate(
+
+    def verify(batch):
+        return generate(
             verify_route,
             PROMPTS["verify"] + " A claim with a triple is supported only if its predicate, orientation "
             "and both typed endpoints are supported by the source.",
@@ -351,6 +374,11 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
             language,
             cwd=config.get("workspace"),
         )
+
+    verified = {}
+    batches = [claims[start : start + 9] for start in range(0, len(claims), 9)]
+    results = review_batch(batches, verify_route, verify, progress, "verify", 66, 86)
+    for batch, out in zip(batches, results, strict=True):
         allowed = {claim["id"] for claim in batch}
         for row in rows(out, "verdicts"):
             ident, status = string(row.get("id"), 300), row.get("status")

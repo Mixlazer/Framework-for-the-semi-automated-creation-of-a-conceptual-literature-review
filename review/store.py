@@ -72,8 +72,6 @@ class Store:
                 "UPDATE jobs SET state='failed',data=? WHERE state IN ('queued','running')",
                 (dumps({"code": "interrupted"}),),
             )
-            if not db.execute("SELECT id FROM projects LIMIT 1").fetchone():
-                self.seed(db)
 
     @contextmanager
     def db(self):

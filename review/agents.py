@@ -792,22 +792,48 @@ class CliSession:
 
     def opencode_status(self, models):
         self.check_version()
-        if self.configured:
-            choices = extract_catalog(self.opencode("models", timeout=35), "opencode") if models else []
-            return "configured", choices, "catalog" if choices else "unavailable"
-        flags = ("--format", "json") if self.major >= 2 else ()
-        accounts = opencode_accounts(self.opencode("auth", "list", *flags, timeout=18))
-        if not accounts:
-            return "login_required", [], "unavailable"
+        auth = "configured" if self.configured else "account"
+        accounts = None
+        if not self.configured:
+            flags = ("--format", "json") if self.major >= 2 else ()
+            accounts = opencode_accounts(self.opencode("auth", "list", *flags, timeout=18))
+            if not accounts:
+                return "login_required", [], "unavailable"
         if not models:
-            return "account", accounts, "catalog"
-        catalog = self.opencode("models", timeout=35)
-        choices = [m for m in extract_catalog(catalog, "opencode") if m.split("/")[0] in accounts]
-        return (
-            "account",
-            choices,
-            "catalog" if choices else "unavailable",
-        )
+            return auth, accounts or [], "catalog" if accounts else "unavailable"
+        if self.major >= 2:
+            # The private server can return an empty snapshot before providers have loaded.
+            with suppress(ProviderError):
+                data = json_object(self.call("api", "model.list", timeout=12)).get("data")
+                labels, efforts = {}, {}
+                for row in data if isinstance(data, list) else []:
+                    if not isinstance(row, dict):
+                        continue
+                    provider, ident = row.get("providerID"), row.get("id")
+                    if not isinstance(provider, str) or not isinstance(ident, str):
+                        continue
+                    model = f"{provider}/{ident}"
+                    if not MODEL_ID.fullmatch(model) or (accounts and provider not in accounts):
+                        continue
+                    label = row.get("name")
+                    labels[model] = (
+                        label.strip()[:120] if isinstance(label, str) and label.strip() else model
+                    )
+                    variants = row.get("variants")
+                    efforts[model] = [
+                        variant["id"]
+                        for variant in (variants if isinstance(variants, list) else [])
+                        if isinstance(variant, dict)
+                        and isinstance(variant.get("id"), str)
+                        and MODEL_ID.fullmatch(f"{model}#{variant['id']}")
+                    ]
+                if labels:
+                    self.catalog_details.update(modelLabels=labels, reasoningEfforts=efforts)
+                    return auth, names(labels), "catalog"
+        choices = extract_catalog(self.opencode("models", timeout=35), "opencode")
+        if accounts:
+            choices = [model for model in choices if model.split("/")[0] in accounts]
+        return auth, choices, "catalog" if choices else "unavailable"
 
     def submit(self, provider, model, prompt, *, local=None, literature_url=None, ready=None, effort=""):
         if provider in LOCAL_RUNTIMES:
@@ -838,10 +864,7 @@ class CliSession:
                     "-c",
                     f"{prefix}.tool_timeout_sec=75",
                 ]
-            with (
-                CODEX_LOCK,
-                TemporaryDirectory(prefix="revision-codex-", ignore_cleanup_errors=True) as sqlite_home,
-            ):
+            with TemporaryDirectory(prefix="revision-codex-", ignore_cleanup_errors=True) as sqlite_home:
                 if ready:
                     ready()
                 return self.call(

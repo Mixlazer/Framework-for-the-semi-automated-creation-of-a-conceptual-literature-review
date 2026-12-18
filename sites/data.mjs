@@ -1,5 +1,3 @@
-import seed from "../examples/hallucinations.json" with {type:"json"};
-
 export const corpus = new Set(["include", "external"]);
 export const statuses = new Set(["inbox", ...corpus,"exclude","later"]);
 
@@ -20,18 +18,6 @@ export function localized(project, field) {
   return project.settings[key]?.[project.language] || project[field];
 }
 
-export async function provision(db, owner) {
-  const starter = {
-    project: {title:seed.title.ru, question:seed.question.ru, language:"ru",
-      settings:{localizedTitle:seed.title,localizedQuestion:seed.question}},
-    papers:seed.papers.map(p => ({...p, note:""})), links:seed.links, decisions:[],
-    reviews:Object.fromEntries(Object.entries(seed.reviews).map(([lang, data]) =>
-      [lang,{...data,revision:0,origin:"curated"}])),
-  };
-  await db.prepare("INSERT OR IGNORE INTO workspace_project(owner,seed_slot,data) VALUES(?,1,?)")
-    .bind(owner, JSON.stringify(starter)).run();
-}
-
 export async function projects(db, owner) {
   const result = await db.prepare(
     "SELECT id, data ->> '$.project.title' AS title, data ->> '$.project.language' AS language FROM workspace_project WHERE owner=? ORDER BY id"
@@ -40,11 +26,7 @@ export async function projects(db, owner) {
 }
 
 export async function readProject(db, owner, id) {
-  let row = await db.prepare("SELECT * FROM workspace_project WHERE owner=? AND id=?").bind(owner,id).first();
-  if (!row && id === 1) {
-    await provision(db, owner);
-    row = await db.prepare("SELECT * FROM workspace_project WHERE owner=? AND seed_slot=1").bind(owner).first();
-  }
+  const row = await db.prepare("SELECT * FROM workspace_project WHERE owner=? AND id=?").bind(owner,id).first();
   if (!row) throw new Problem("Project not found", 404);
   const state = JSON.parse(row.data);
   state.project.id = row.id;

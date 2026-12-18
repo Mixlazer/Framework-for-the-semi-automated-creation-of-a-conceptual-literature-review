@@ -53,7 +53,18 @@ async function bodyOf(request) {
 
 async function getApi(env,ctx,owner,path,query) {
   const requested=idOf(query.get("project")||"1");
-  const {state}=await readProject(env.DB,owner,requested);
+  if (path==="/api/catalog") {
+    const role=query.get("role")||"search";
+    if (!["search","verify"].includes(role)) throw new Problem("Invalid role");
+    const routing={};
+    for (const field of ["provider","model","baseUrl","keyEnv"]) if (query.has(field)) routing[field]=query.get(field);
+    const config=routing.provider?routing:(await readProject(env.DB,owner,requested)).state.project.settings[role]||{};
+    return json(await catalog(config,env));
+  }
+  const tabs=path==="/api/state"?await projects(env.DB,owner):null;
+  const features={...capabilities,cardPhotos:Boolean(env.REVIEW_CARD_API_KEY)};
+  if (tabs && !tabs.length && requested===1) return json({project:null,projects:[],capabilities:features});
+  const {state}=await readProject(env.DB,owner,tabs&&requested===1?tabs[0].id:requested);
   const id=state.project.id;
   switch (path) {
     case "/api/state": {
@@ -61,7 +72,7 @@ async function getApi(env,ctx,owner,path,query) {
         JOIN workspace_project p ON p.id=j.project WHERE p.owner=? AND j.status IN ('queued','running')`).bind(owner).all();
       const answer=await env.DB.prepare(`SELECT data FROM workspace_job WHERE project=? AND kind='answer' AND status='done'
         AND json_extract(data,'$.language')=? ORDER BY id DESC LIMIT 1`).bind(id,state.project.language).first();
-      return json({...publicState(state),lastAnswer:answer?JSON.parse(answer.data):null,projects:await projects(env.DB,owner),capabilities:{...capabilities,cardPhotos:Boolean(env.REVIEW_CARD_API_KEY)},
+      return json({...publicState(state),lastAnswer:answer?JSON.parse(answer.data):null,projects:tabs,capabilities:features,
         activeJobProjects:active.results.map(row=>row.project)});
     }
     case "/api/jobs": {
@@ -77,13 +88,6 @@ async function getApi(env,ctx,owner,path,query) {
       if (!/^-?\d+$/.test(raw)) throw new Problem("Invalid source offset");
       const offset=Math.min(source.blocks.length,Math.max(0,Number(raw)));
       return json({...source,blocks:block?source.blocks.filter(b=>b.id===block):source.blocks.slice(offset,offset+12),total:source.blocks.length,offset});
-    }
-    case "/api/catalog": {
-      const role=query.get("role")||"search";
-      if (!["search","verify"].includes(role)) throw new Problem("Invalid role");
-      const routing={};
-      for (const field of ["provider","model","baseUrl","keyEnv"]) if (query.has(field)) routing[field]=query.get(field);
-      return json(await catalog(routing.provider?routing:state.project.settings[role]||{},env));
     }
     case "/api/search": return json(await retrieval(env.DB,state,string(query.get("q"),400)));
     case "/api/export": return new Response(markdown(state),{headers:{...SECURITY,"Content-Type":"text/markdown; charset=UTF-8",
