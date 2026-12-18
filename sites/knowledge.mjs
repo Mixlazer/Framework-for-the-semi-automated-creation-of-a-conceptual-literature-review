@@ -37,9 +37,56 @@ export function modelRank(raw, candidates, lang) {
 
 export function selectBlocks(blocks,question) {
   if (blocks.length<=8) return blocks;
-  const q=new Set(tokens(question+" evaluation findings limitations conclusions methods"));
-  const important=blocks.slice(1).map((b,i)=>[i+1,overlap(q,b.text)]).sort((a,b)=>b[1]-a[1]).slice(0,5).map(([i])=>i);
-  return [...new Set([0,...important,blocks.length-2,blocks.length-1])].sort((a,b)=>a-b).map(i=>blocks[i]);
+  const q=new Set(tokens(question)), chosen=new Set([0]);
+  const ranked=blocks.slice(1).map(({text},i)=>({
+    i:i+1,text:text.toLowerCase(),score:overlap(q,text),
+    refs:(text.match(/\b(?:19|20)\d\d\b/g)||[]).length>=4 && /arxiv:|doi[:.]|proceedings|\[\d+\]|vol\. |pp\. /i.test(text),
+  })).sort((a,b)=>a.refs-b.refs||b.score-a.score);
+  for (const pattern of [/defined as|we define|refers to|definition|определени|называется/,
+    /mechanism|methodology|algorithm|метод|механизм/,/results|findings|evaluation|результат|оценк/,
+    /conclusion|limitation|discussion|ограничени|вывод|заключение/]) {
+    const row=ranked.find(r=>!r.refs&&!chosen.has(r.i)&&pattern.test(r.text));
+    if (row) chosen.add(row.i);
+  }
+  for (const row of ranked) if (chosen.size<8) chosen.add(row.i);
+  return [...chosen].sort((a,b)=>a-b).map(i=>blocks[i]);
+}
+
+export const termLabels = row => [...new Set((Array.isArray(row?.terms)?row.terms:[])
+  .filter(t=>typeof t==="string"&&t.trim().length>1&&t.trim().length<=140).map(t=>t.trim()))];
+
+export function termIndex(claims) {
+  const index=new Map();
+  for (const claim of claims) {
+    for (const term of new Set([...(claim.terms||[]),claim.triple?.subject,claim.triple?.object].filter(Boolean))) {
+      if (!index.has(term)) index.set(term,[]);
+      index.get(term).push(claim.id);
+    }
+  }
+  return index;
+}
+
+export function synthesisGroups(claims) {
+  if (claims.length<=10) return [claims];
+  const ordered=new Map();
+  for (const ids of [...termIndex(claims).values()].sort((a,b)=>a.length-b.length)) {
+    if (ids.length>1) for (const id of ids) ordered.set(id,null);
+  }
+  for (const claim of claims) ordered.set(claim.id,claim);
+  const values=[...ordered.values()], groups=[];
+  for (let i=0;i<values.length;i+=10) groups.push(values.slice(i,i+10));
+  return groups;
+}
+
+export const conciseClaim=({id,paper,kind,type,quote,claim,limits,triple})=>({id,paper,kind,type,quote,claim,limits,triple});
+
+export function auditPayload(review) {
+  const evidence=new Map();
+  const concepts=review.concepts.map(({evidence:refs,...concept})=>{
+    for (const claim of refs) evidence.set(claim.id,conciseClaim(claim));
+    return {...concept,claims:refs.map(e=>e.id)};
+  });
+  return {concepts,claims:Object.fromEntries(evidence),edges:review.edges,types:review.types||[],intro:review.intro};
 }
 
 export function claimsFrom(raw,paper,source) {
@@ -52,17 +99,17 @@ export function claimsFrom(raw,paper,source) {
     const triple=typedTriplet(row.triple);
     claims.push({id:paper.id+":"+(claims.length+1),paper:paper.id,block:block.id,
       kind:source.kind,url:block.url||source.url,quote,claim,sourceVersion:source.version,
-      limits:string(row.limits,360),sourceText:block.text,...(triple?{triple}:{})});
+      terms:termLabels(row),limits:string(row.limits,360),sourceText:block.text,...(triple?{triple}:{})});
     if (claims.length===3) break;
   }
   return claims;
 }
 
-export function reviewFrom(raw,claims,project) {
+export function reviewFrom(raw,claims,project,allowEmpty=false) {
   const evidence=new Map(claims.map(c=>[c.id,c])), known=new Map(), edges=[], pairs=new Set();
   const types=proposedTypes(raw.types);
   const references = values => Array.isArray(values)?[...new Set(values.filter(id=>typeof id==="string"&&evidence.has(id)))]:[];
-  for (const row of items(raw,"concepts").slice(0,22)) {
+  for (const row of items(raw,"concepts")) {
     const id=string(row.id,64), title=string(row.title,140), definition=string(row.definition,1800);
     const claims=references(row.claims);
     if (!/^[a-z0-9][a-z0-9-]{0,60}$/.test(id)||known.has(id)||!title||!definition||!claims.length) continue;
@@ -70,7 +117,7 @@ export function reviewFrom(raw,claims,project) {
     const classId=slug(row.classId);
     known.set(id,{id,title,definition,detail:string(row.detail,1400),nuance:string(row.nuance,1100),aliases,evidence:claims.map(k=>evidence.get(k)),...(types.has(classId)?{classId}:{})});
   }
-  for (const row of items(raw,"edges").slice(0,35)) {
+  for (const row of items(raw,"edges")) {
     const a=known.get(row.source), b=known.get(row.target), label=string(row.label,120), predicate=slug(row.predicate);
     let refs=references(row.claims);
     const key=JSON.stringify([row.source,row.target,predicate]);
@@ -80,23 +127,68 @@ export function reviewFrom(raw,claims,project) {
     pairs.add(key);
     edges.push({source:a.id,target:b.id,label,claims:refs,...(predicate?{predicate}:{})});
   }
-  if (!known.size) throw new Problem("No evidence-linked concepts were returned",502);
+  if (!known.size&&!allowEmpty) throw new Problem("No evidence-linked concepts were returned",502);
   return {title:string(raw.title,180)||localized(project,"title"), intro:string(raw.intro,2400),
     concepts:[...known.values()],edges,types:[...types.values()]};
 }
 
-export function auditReview(review, raw) {
+export function auditReview(review, raw, allowEmpty=false) {
   const accepted=new Set(Array.isArray(raw.concepts)?raw.concepts.filter(x=>typeof x==="string"):[]);
+  const definitions=new Set(Array.isArray(raw.definitionsOnly)?raw.definitionsOnly:[]);
+  for (const id of definitions) accepted.add(id);
   const edgeKey=e=>JSON.stringify([e.source,e.target,slug(e.predicate)]);
   const edges=new Set(items(raw,"edges").map(edgeKey));
   const pairKey=e=>JSON.stringify([e.source,e.target]);
   const pairCounts=new Map();
   for (const edge of review.edges) pairCounts.set(pairKey(edge),(pairCounts.get(pairKey(edge))||0)+1);
-  const concepts=review.concepts.filter(c=>accepted.has(c.id));
-  if (!concepts.length) throw new Problem("The audit could not confirm any synthesized concept",502);
+  const concepts=review.concepts.filter(c=>accepted.has(c.id))
+    .map(c=>definitions.has(c.id)?{...c,detail:"",nuance:""}:c);
+  if (!concepts.length&&!allowEmpty) throw new Problem("The audit could not confirm any synthesized concept",502);
   return finishOntology({...review,concepts,intro:string(raw.intro,2400),
     edges:review.edges.filter(e=>accepted.has(e.source)&&accepted.has(e.target)&&
       (edges.has(edgeKey(e))||pairCounts.get(pairKey(e))===1&&edges.has(edgeKey({...e,predicate:""}))))},raw);
+}
+
+export function mergeReviews(parts,config) {
+  const reviews=parts.filter(r=>r.concepts.length);
+  if (!reviews.length) throw new Problem("The audit could not confirm any synthesized concept",502);
+  if (reviews.length===1) return reviews[0];
+  const types=new Map(), concepts=new Map(), edges=new Map();
+  const unique=(map,id,fields)=>{
+    let key=id, suffix=2;
+    while (map.has(key)&&Object.entries(fields).some(([name,value])=>map.get(key)[name]!==value)) {
+      key=id.slice(0,50)+"-"+suffix++;
+    }
+    return key;
+  };
+  for (const review of reviews) {
+    const kind=new Map(), term=new Map(), local=review.ontology?.types||[];
+    for (const {id,label} of local) {
+      const key=unique(types,id,{label});
+      kind.set(id,key);
+      if (!types.has(key)) types.set(key,{id:key,label});
+    }
+    for (const row of local) {
+      const type=types.get(kind.get(row.id)), parent=kind.get(row.parent)||null;
+      type.parent="parent" in type && type.parent!==parent ? null : parent;
+    }
+    for (const c of review.concepts) {
+      const classId=kind.get(c.classId);
+      const id=unique(concepts,c.id,{title:c.title,classId});
+      term.set(c.id,id);
+      const prior=concepts.get(id), depth=item=>Number(Boolean(item.detail))+Number(Boolean(item.nuance));
+      const best=prior && depth(prior)>=depth(c)?prior:c;
+      concepts.set(id,{...best,id,classId,evidence:[...(prior?.evidence||[]),...c.evidence]});
+    }
+    for (const edge of review.edges) {
+      const source=term.get(edge.source),target=term.get(edge.target);
+      const key=JSON.stringify([source,target,edge.predicate,edge.label]);
+      edges.set(key,{...edge,source,target,claims:[...(edges.get(key)?.claims||[]),...edge.claims]});
+    }
+  }
+  return finishOntology({title:localized(config,"title"),intro:[...new Set(reviews.map(r=>r.intro).filter(Boolean))].join("\n\n"),
+    types:[...types.values()],concepts:[...concepts.values()],edges:[...edges.values()]},
+  {types:[...types.keys()],parents:[...types.values()].map(({id,parent})=>({child:id,parent}))});
 }
 
 export async function retrieval(db,state,query) {
@@ -221,6 +313,23 @@ export function markdown(state) {
     for (const e of entries) {
       result.push(`- [${label(valid.get(e.paper).title)}](<${e.url}>) · ${e.block} — ${e.claim}`);
       if (e.quote) result.push("  > "+e.quote);
+    }
+    result.push("");
+  }
+  if (!review?.stale && Object.keys(review?.termIndex||{}).length) {
+    result.push(ru?"## Термины в проверенных свидетельствах":"## Terms in verified claims","");
+    const index=new Map([...review.concepts.flatMap(c=>c.evidence),...review.supporting].filter(e=>valid.has(e.paper)).map(e=>[e.id,e]));
+    for (const [term,ids] of Object.entries(review.termIndex).sort()) {
+      const links=ids.map(id=>index.get(id)).filter(Boolean).map(e=>"["+label(valid.get(e.paper).title)+"](<"+e.url+">) · "+e.block);
+      if (links.length) result.push("- **"+label(term)+"** — "+[...new Set(links)].join(", "));
+    }
+    result.push("");
+  }
+  if (!review?.stale && review?.supporting?.length) {
+    result.push(ru?"## Проверенные свидетельства вне определений":"## Verified evidence outside definitions","");
+    for (const e of review.supporting.filter(e=>valid.has(e.paper))) {
+      result.push("- ["+label(valid.get(e.paper).title)+"](<"+e.url+">) · "+e.block+" — "+e.claim,"  > "+e.quote);
+      if (e.limits) result.push("  - "+e.limits);
     }
     result.push("");
   }

@@ -2,7 +2,7 @@ import {bindGallery,gallery} from "./gallery.js";
 import {translations} from "./i18n.js";
 import {icon} from "./icons.js";
 import {bindGraph, drawGraph, esc, GRAPH_NODE_LIMIT} from "./graph.js";
-import {selectionTermGraph, publicationLinks} from "./selection-terms.js";
+import {selectionTermGraph, publicationLinks, conceptMap} from "./selection-terms.js";
 
 const content = document.querySelector("#content");
 const top = document.querySelector("#top");
@@ -41,7 +41,7 @@ const graphKeys = new WeakMap();
 const paperListMarkup = new WeakMap();
 const isDiscovery = kind => kind === "discover" || kind === "research";
 const navigationDefaults = () => ({
-  page:"board", concept:null, selectedPaper:null, selectedTerm:null, selectedDraftTerm:null,
+  page:"board", concept:null, selectedPaper:null, selectedTerm:null, selectedDraftTerm:null, mapLayer:"all",
   paperQuery:"", searchQuery:"", searchResult:null, answer:null,
   camera:{library:{x:0,y:0,zoom:1},terms:{x:0,y:0,zoom:1},knowledge:{x:0,y:0,zoom:1}},
 });
@@ -200,6 +200,7 @@ function readHash() {
   try { decoded = id ? decodeURIComponent(id) : null; } catch { decoded = null; }
   if (view.page === "index") view.concept = decoded;
   if (view.page === "knowledge") view.selectedTerm = decoded;
+  view.mapLayer = view.page === "terms" ? "mentions" : "all";
   if (view.page === "terms" && decoded) view.selectedDraftTerm = decoded;
   if (view.page === "library" && decoded) {
     view.selectedPaper = decoded;
@@ -320,7 +321,7 @@ function render() {
   document.querySelector("#skip").textContent = t("skip");
   if (!state.project) return renderWelcome();
   renderTop();
-  const renderers = {board:renderBoard, library:renderPublications, terms:renderSelectionTerms, index:renderIndex, knowledge:renderKnowledge};
+  const renderers = {board:renderBoard, library:renderPublications, terms:renderKnowledge, index:renderIndex, knowledge:renderKnowledge};
   content.parentElement.dataset.page = view.page;
   renderers[view.page]();
   renderJob(topics.get(view.project)?.active);
@@ -349,7 +350,8 @@ function renderBoard() {
       <section class="research-motion" aria-hidden="true" aria-label="${esc(t("discover"))}">
         <div class="research-orbit" aria-hidden="true"><i></i><i></i><i></i><span></span></div>
         <div class="research-body">
-          <div class="research-head"><h2 aria-live="polite"></h2><span class="research-percent"></span></div>
+          <div class="research-head"><h2 aria-live="polite"></h2><span class="research-percent"></span>
+          ${iconButton(t("stopSearch"),"cross","cancel-search","hidden")}</div>
           <div class="research-track" role="progressbar" aria-label="${esc(t("discover"))}" aria-valuemin="0" aria-valuemax="100"><span></span></div>
           <p class="research-detail"></p><ol class="research-steps"></ol><p class="research-warning"></p>
         </div>
@@ -378,23 +380,31 @@ function renderBoard() {
         const html = card(p, ["top-card","behind","backmost"][list.length - 1 - index]);
         return priorIds && !priorIds.has(p.id) ? html.replace("study-card ","study-card arriving ") : html;
       }).join("") :
-      `<div class="study-card empty">${icon("check",25)}<h2>${esc(t("emptyTitle"))}</h2><p>${esc(t("emptyText"))}</p>${button(t("find"),"search","find","small")}</div>`;
+      `<div class="study-card empty">${icon("check",25)}<h2>${esc(t("emptyTitle"))}</h2><p>${esc(t("emptyText"))}</p>${button(t("addHint"),"plus","add","small")}</div>`;
     if (queue.length) {
       const current=deck.querySelector(".top-card");
       if (previous?.dataset.card===current.dataset.card) current.dataset.slide=previous.dataset.slide;
-      bindGallery(current,queue[0],view.language,view.project,api,announce);
+      bindGallery(current,queue[0],view.language,view.project,api,announce,state.capabilities?.agentCards);
     }
     bindDrag();
   }
   if (!deck.querySelector(".remaining")) deck.insertAdjacentHTML("afterbegin",'<div class="remaining" aria-live="polite"></div>');
   deck.querySelector(".remaining").textContent=tr("Осталось карточек","Cards left")+" · "+queue.length;
   boardQueues.set(arena,{ids,signature});
-  const controls = button(t("addPaper"),"plus","add") +
-    button(t("find"),"search","find","primary");
+  const cost = [config().search,cardRoute()].some(route=>route?.provider && route.provider!=="builtin") ? t("searchCost") : "";
+  const externalHint = [t("externalSearch"),cost].filter(Boolean).join(" ");
+  const controls = button(t("addPapers"),"plus","add","primary",`title="${esc(t("addHint"))}" aria-describedby="search-hint"`) +
+    button(t("find"),"search","find","",`title="${esc(t("titleLookup"))}"`) +
+    iconButton(t("manualAdd"),"file","manual") +
+    `<small id="search-hint">${esc(tr("По теме +5 · Во внешние → поиск 1 похожей","Topic +5 · External → 1 similar paper"))}${cost?`<br>${esc(cost)}`:""}</small>`;
   const toolbar = arena.querySelector(".board-toolbar .page-actions");
   if (toolbar.dataset.markup !== controls) {
     toolbar.innerHTML = controls;
     toolbar.dataset.markup = controls;
+    for (const action of arena.querySelectorAll('[data-status="external"]')) {
+      action.title = externalHint;
+      action.setAttribute("aria-describedby","search-hint");
+    }
   }
   for (const bucket of arena.querySelectorAll(".bucket")) {
     bucket.querySelector(".bucket-count").textContent = counts(bucket.dataset.status);
@@ -538,12 +548,22 @@ async function decide(id, status, note) {
   if (!paper || view.loading) return;
   view.loading = true;
   try {
-    const saved = await api("decision", {paper:id, status, note:note ?? paper.note ?? ""});
+    const saved = await api("decision", {paper:id, status, note:note ?? paper.note ?? "",
+      findSimilar:status==="external" && paper.status!=="external"});
+    if (saved.searchJob) {
+      const topic = topicJobs(project);
+      topic.seen ??= saved.searchJob - 1;
+      jobTopics.add(project);
+      void pollTopic(project);
+    }
     if (view.project !== project) return;
     if (modal.open) modal.close();
     await load();
     cue(status==="include"?660:status==="exclude"?330:440);
-    announceSaved(saved, t(status === paper.status ? "done" : status));
+    const active = topicJobs(project).active;
+    const queued = saved.searchPending || (saved.searchJob && active && active.id!==saved.searchJob);
+    const feedback = queued ? t("similarQueued") : saved.searchJob ? t("lookingSimilar") : "";
+    announceSaved(saved, [t(status === paper.status ? "done" : status),feedback].filter(Boolean).join(" · "));
   } catch (error) { announce(error.message); }
   finally { if (view.project === project) view.loading = false; }
 }
@@ -553,19 +573,26 @@ function publicationNodes() {
   const q = view.paperQuery.trim().toLocaleLowerCase(view.language);
   return papers().filter(p => p.status === "include" &&
     (!q || [p.title, p.year, description(p), ...(p.authors || [])].some(v => String(v ?? "").toLocaleLowerCase(view.language).includes(q))))
-    .map(p => ({...p, label:(p.authors?.[0]?.split(" ").at(-1) || bound(p.title,18)) + (p.year ? " " + p.year : "")}));
+    .map(p => {
+      const first = p.authors?.[0]?.trim() || "";
+      const author = first.includes(",") ? first.split(",")[0] : first.split(/\s+/).at(-1);
+      return {...p,label:author || bound(p.title,11)};
+    });
 }
 function graphSidebarPaper(p) {
   if (!p) return `<p>${esc(t("clickGraph"))}</p>`;
-  const connections = displayedLinks.filter(e => [e.source,e.target].includes(p.id)).map(e => {
+  const adjacent = displayedLinks.filter(e => [e.source,e.target].includes(p.id));
+  const neighbors = new Set(adjacent.map(e=>e.source===p.id ? e.target : e.source));
+  const connections = adjacent.map(e => {
     const id=e.source===p.id?e.target:e.source;
     const relation=e.kind==="related"?t("graphRelated"):e.source===p.id?t("graphCites"):tr("Цитируется в","Cited by");
     return `<button type="button" data-action="paper-node" data-id="${esc(id)}"><small>${esc(relation)} · ${esc(e.origin||"")}</small>${esc(byId(id)?.title)}</button>`;
   });
-  return `<h3>${esc(p.title)}</h3><span data-status="${esc(p.status)}" class="eyebrow">${esc(t(p.status))}</span>
-    <p>${esc((p.authors ?? []).join(", "))}${p.year ? " · " + esc(p.year) : ""}</p>
+  return `<h3>${esc(p.title)}</h3><span data-status="${esc(p.status)}" class="eyebrow">${esc(t("included"))}</span>
+    <p>${esc([(p.authors ?? []).join(", "),p.year].filter(Boolean).join(" · "))}</p>
     <p>${esc(description(p))}</p><div class="graph-side-actions">${external(p.url,t("source"),"btn small")}
     ${button(t("expand"),"file","paper","small",`data-id="${esc(p.id)}"`)}${button(t("related"),"search","related","small",`data-id="${esc(p.id)}"`)}</div>
+    <strong>${esc(t("graphNeighbors"))} · ${neighbors.size}</strong>
     <div class="graph-list connections">${connections.join("") || esc(tr("Среди показанных статей связи не найдены.","No links found among displayed papers."))}</div>`;
 }
 function activeNode(id, edges) {
@@ -603,8 +630,9 @@ function renderPublicationDiagram(nodes) {
   displayedLinks = edges;
   const key = JSON.stringify([shown.map(({id,title,label,status,year}) => [id,title,label,status,year]), edges]);
   if (graphKeys.get(stage) !== key) {
+    if (graphKeys.has(stage)) Object.assign(view.camera.library,{x:0,y:0,zoom:1});
     graphKeys.set(stage,key);
-    stage.innerHTML = shown.length ? drawGraph(shown,edges,"papers",translations[view.language]) :
+    stage.innerHTML = shown.length ? drawGraph(shown,edges,"papers",translations[view.language],null,stage.clientWidth<590) :
       `<div class="graph-empty">${esc(counts("include") ? t("noPapers") : tr("Включите статьи в основной корпус на этапе отбора.","Include papers during triage to create the graph."))}</div>`;
     bindGraph(stage,selectPaper,view.camera.library);
   }
@@ -629,13 +657,31 @@ function renderPublicationStage() {
 function needsReview() {
   return counts("include") && (!state.review || state.review.stale) && canVerify();
 }
+const graphHelp = () => iconButton(t("graphHelp"),"help","graph-help");
+function explainGraphs() {
+  const sections = [
+    [t("paperGraph"),tr(
+      "Каждый круг — включённая статья. Внутри указаны первый автор и год, при отсутствии автора — начало названия. Чем больше соседей у статьи среди показанных работ, тем крупнее круг. Зелёным отмечены наиболее связанные работы. Стрелка ведёт к цитируемой статье, пунктир соединяет работы на близкие темы.",
+      "Each circle represents an included paper. Its label shows the first author and year, or a short title if the author is missing. More neighbors among the visible papers make a larger circle. Green highlights well-connected papers. Arrows point to cited papers. Dashes connect related topics.")],
+    [t("reviewTitle"),tr(
+      "Обзор объясняет понятия на языке проекта. В индексе они собраны по категориям. Откройте понятие, чтобы прочитать определение, увидеть варианты названия и проверить цитаты в источниках.",
+      "The review explains concepts in the project language. The index groups them by category. Open a concept for its definition, alternative names and source quotations.")],
+    [t("knowledge")+" · "+t("reviewedLinks"),tr(
+      "В этом слое собраны связи графа знаний. Стрелка показывает направление отношения. Выберите понятие и откройте связь в панели справа, чтобы проверить, что именно утверждают авторы.",
+      "This layer shows the knowledge graph. An arrow shows the direction of a relationship. Select a concept and inspect its links in the side panel to check what the authors say.")],
+    [t("knowledge")+" · "+t("mentionLinks"),tr(
+      "Этот слой заменяет отдельный граф терминов. Пунктир означает, что выражения встречаются в названии или аннотации одной статьи. Совместное упоминание само по себе не подтверждает, что одно влияет на другое.",
+      "This layer replaces the separate term graph. Dashed lines link expressions in the title or abstract of the same paper. Co-occurrence alone cannot establish that one affects the other.")],
+  ];
+  dialog(t("graphHelp"),`<div class="graph-guide">${sections.map(([name,text])=>`<section><h3>${esc(name)}</h3><p>${esc(text)}</p></section>`).join("")}</div>`);
+}
 function renderPublications() {
   const shell = content.querySelector(".graph-shell");
   if (shell?.dataset.project === String(view.project) && shell.lang === view.language) {
     renderPublicationStage();
     return;
   }
-  content.innerHTML = `${sectionHead(t("paperGraph"),t("publicationsDesc") + (needsReview()?tr(". Стрелка справа запустит сборку обзора с выбранной моделью.",". The right arrow starts the review using your selected model."):""),button(t("find"),"search","find","primary"),title())}
+  content.innerHTML = `${sectionHead(t("paperGraph"),t("publicationsDesc") + (needsReview()?tr(". Стрелка справа запустит сборку обзора с выбранной моделью.",". The right arrow starts the review using your selected model."):""),graphHelp()+button(t("find"),"search","find","primary"),title())}
   <section class="panel graph-shell" data-project="${view.project}" lang="${view.language}"><div class="graph-stage"></div><aside class="graph-side">
     <input id="paper-query" type="search" aria-label="${esc(t("publicationSearch"))}" placeholder="${esc(t("publicationSearch"))}" value="${esc(view.paperQuery)}">
     <p id="paper-graph-count" role="status" hidden></p>
@@ -712,33 +758,78 @@ function conceptBody(c) {
     ${c.aliases?.length ? `<h3>${esc(t("aliases"))}</h3><p>${esc(c.aliases.join(" · "))}</p>` : ""}
     <h3>${esc(t("evidence"))}</h3>${c.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
 }
+function paperCount(count) {
+  const ru = {one:"статья",few:"статьи",many:"статей",other:"статей"};
+  return count+" "+tr(ru[new Intl.PluralRules("ru").select(count)],count===1?"paper":"papers");
+}
+function conceptIndex(nodes,onMap) {
+  const types = new Map((state.review?.ontology?.types || []).map(type=>[type.id,type]));
+  const sections = new Map();
+  const action = onMap ? "focus-concept" : "open-concept";
+  for (const concept of nodes) {
+    const group = concept.definition ? typePath(concept.classId,types) || t("concepts") : t("terms");
+    if (!sections.has(group)) sections.set(group,[]);
+    const citations = concept.evidence?.filter(e=>kept(byId(e.paper))) || concept.sources;
+    const count = new Set(citations.map(e=>e.paper)).size;
+    sections.get(group).push({concept,count});
+  }
+  return `<section class="concept-index${onMap?" panel":""}" tabindex="-1">
+    <h2>${esc(t("conceptIndex"))}<small>${nodes.length}</small></h2>
+    ${[...sections].map(([category,entries],i)=>`<section class="index-group"><h3>${i+1}. ${esc(category)}</h3>
+      ${entries.sort((a,b)=>b.count-a.count || a.concept.title.localeCompare(b.concept.title,view.language)).map(({concept:c,count})=>
+        `<div class="index-entry"><button type="button" data-action="${action}" data-id="${esc(c.id)}">
+          <span>${esc(c.title)}${c.aliases?.length?` <small>(${esc(c.aliases.join(", "))})</small>`:""}</span>
+          <small>${esc(paperCount(count))}${icon(onMap?"up":"right",15)}</small></button>
+          ${c.definition?`<p>${esc(c.definition)}</p>`:""}</div>`).join("")}</section>`).join("")}</section>`;
+}
+function termEvidence(review) {
+  if (!review?.termIndex || review.stale) return new Map();
+  const rows = [...review.concepts.flatMap(c=>c.evidence),...(review.supporting||[])];
+  const evidence = new Map(rows.filter(e=>kept(byId(e.paper))).map(e=>[e.id,e]));
+  return new Map(Object.entries(review.termIndex).map(([term,ids])=>
+    [term,ids.map(id=>evidence.get(id)).filter(Boolean)]).filter(([,refs])=>refs.length));
+}
+function evidenceIndex(review) {
+  const index = termEvidence(review);
+  if (!index.size) return "";
+  const names = [...index.keys()].sort((a,b)=>a.localeCompare(b,view.language));
+  return `<details class="review-support"><summary>${esc(t("evidenceTerms"))} · ${names.length}</summary>
+    <p>${esc(t("evidenceTermsHelp"))}</p><div class="term-list">${names.map(name=>
+      `<button type="button" data-action="term-evidence" data-term="${esc(name)}">${esc(name)}
+        <small>${esc(paperCount(new Set(index.get(name).map(e=>e.paper)).size))}</small>${icon("right",16)}</button>`).join("")}</div></details>`;
+}
 function renderIndex() {
   const review = state.review;
   const concepts = activeConcepts();
   const concept = conceptById(view.concept);
   const exportControl = state.capabilities?.exportPicker ? button(t("saveExport"),"download","save-export") :
     `<a class="btn" href="/api/export?project=${view.project}" download="index.md">${icon("download",16)}${esc(t("export"))}</a>`;
-  const terms = selectionTermGraph(papers(),view.language);
-  const controls = `<a class="btn" href="#terms">${icon("graph",16)}${esc(t("termGraph"))} · ${terms.nodes.length}</a>` +
+  const mapUrl = concepts.length ? pageHash("knowledge",concept?.id) : "#terms";
+  const controls = graphHelp()+`<a class="btn" href="${mapUrl}">${icon("graph",16)}${esc(t("showGraph"))}</a>` +
     exportControl + button(t("build"),"spark","build","primary");
-  let body = `<div class="review-empty"><h2>${esc(t("emptyReview"))}</h2><p>${esc(t("emptyReviewHelp"))}</p></div>
-    <section class="review-busy" hidden><div class="research-orbit" aria-hidden="true"><i></i><i></i><i></i><span></span></div>
-      <h2>${tr("Собираем концептуальный обзор","Building the conceptual review")}</h2>
-      <p>${tr("Пока идёт проверка источников, можно изучить граф терминов.","Explore the term graph while sources are checked.")}</p></section>`;
+  let body = `<div class="review-empty"><h2>${esc(t("emptyReview"))}</h2><p>${esc(t("emptyReviewHelp"))}</p></div>`;
   if (review && !concept) {
     body = `<span class="eyebrow">${esc(t(review.origin === "curated" ? "curated" : "modelReview"))}</span><h2>${esc(review.title)}</h2>
-      <p>${esc(review.intro)}</p>${concepts.length ? `<h3>${esc(t("concepts"))}</h3><div class="term-list">${concepts.map(c =>
-      `<button type="button" data-action="open-concept" data-id="${esc(c.id)}">${esc(c.title)}${icon("right",16)}</button>`).join("")}</div>` : ""}
+      <p>${esc(review.intro)}</p>${concepts.length ? conceptIndex(concepts,false) : ""}
+      ${evidenceIndex(review)}
+      ${!review.stale && review.supporting?.some(e => kept(byId(e.paper))) ?
+        `<details class="review-support"><summary>${esc(t("reviewSupport"))} · ${review.supporting.length}</summary>
+          <p>${esc(t("reviewSupportHelp"))}</p>${review.supporting.filter(e => kept(byId(e.paper))).map(e =>
+          `${e.terms?.length ? `<strong>${esc(e.terms.join(" · "))}</strong>` : ""}${evidenceCard(e)}`).join("")}</details>` : ""}
       ${review.notes?.some(e => kept(byId(e.paper))) ? `<details><summary>${esc(t("reviewNotes"))}</summary>${review.notes.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}</details>` : ""}`;
   }
   if (concept) body = conceptBody(concept);
   content.innerHTML = `${sectionHead(t("reviewTitle"),t("reviewDescription"),controls,title())}
   ${reviewNotice(review)}
+  <section class="panel review-busy" hidden role="status" aria-live="polite">
+    <div class="research-orbit" aria-hidden="true"><i></i><i></i><i></i><span>${icon("spark",18)}</span></div>
+    <div><h2></h2><p></p><progress></progress><ol class="research-steps"></ol></div>
+  </section>
   ${searchPanel()}
   <section class="panel index-layout"><aside class="index-nav"><h2>${esc(t("contents"))}</h2>
     <button type="button" data-action="open-concept" aria-current="${!concept}">${esc(t("overview"))}</button>${concepts.map(c =>
     `<button type="button" data-action="open-concept" data-id="${esc(c.id)}" aria-current="${c.id === concept?.id}">${esc(c.title)}</button>`).join("")}</aside>
-  <article class="index-main">${body}</article></section>${jump("library","prev")}${jump("knowledge","down-jump",t("showGraph"))}`;
+  <article class="index-main">${body}</article></section>${jump("library","prev")}`;
   bindSearch();
 }
 
@@ -768,7 +859,7 @@ function drawTermMap(nodes, edges, kind, id, select) {
   stage.dataset.focus=id;
   stage.innerHTML = drawGraph(visible,shown,kind,translations[view.language],overview ? null : id,stage.clientWidth<590) +
     (edges.length ? `<label class="graph-mode"><input type="checkbox" class="all-links" ${overview?"checked":""}>
-      ${tr("Все связи","All links")} · ${shown.length}/${edges.length}</label>` : "");
+      ${esc(t("allRelations"))} · ${shown.length}/${edges.length}</label>` : "");
   stage.querySelector(".all-links")?.addEventListener("change",()=>select(id));
   bindGraph(stage,select,camera);
   activeNode(id,shown);
@@ -777,11 +868,8 @@ function drawTermMap(nodes, edges, kind, id, select) {
   if (switchFocused) stage.querySelector(".all-links")?.focus({preventScroll:true});
 }
 
-function selectConcept(id) {
-  const term = conceptById(id);
-  if (!term) return;
-  view.selectedTerm = id;
-  const edges = knowledgeEdges(activeConcepts());
+function conceptInspector(term,edges) {
+  const id = term.id;
   const relations = edges.filter(e => e.source === id || e.target === id).flatMap(e => {
     const other = conceptById(e.source === id ? e.target : e.source);
     if (!other) return [];
@@ -791,19 +879,23 @@ function selectConcept(id) {
     return [sources.length ? `<details><summary>${esc(e.label)} · ${esc(other.title)}</summary>
       ${control}${sources.map(evidenceCard).join("")}</details>` : control];
   });
-  content.querySelector("#concept-choice").value=id;
-  content.querySelector("#concept-inspector").innerHTML = `${conceptText(term,"h3")}
+  return `${conceptText(term,"h3")}
     ${conceptType(term)}
     ${button(t("browseIndex"),"file","open-concept","small",`data-id="${esc(id)}"`)}
     ${relations.length ? `<div class="graph-side-actions concept-relations">${relations.join("")}</div>` : ""}
     <h3>${esc(t("evidence"))}</h3>
     ${term.evidence.filter(e => kept(byId(e.paper))).map(evidenceCard).join("")}`;
-  const visual = new Map();
-  for (const edge of edges) {
-    const key = JSON.stringify([edge.source,edge.target]), previous = visual.get(key);
-    visual.set(key,previous ? {...previous,label:previous.label + " · " + edge.label} : edge);
+}
+function selectConcept(id) {
+  const choice = content.querySelector(".concept-choice");
+  if (choice && [...choice.options].some(option=>option.value===id)) {
+    choice.value = id;
+    choice.dispatchEvent(new Event("change"));
+  } else {
+    view.selectedTerm = id;
+    view.mapLayer = "all";
+    renderKnowledge();
   }
-  drawTermMap(activeConcepts(),[...visual.values()],"concepts",id,selectConcept);
 }
 function renderSearchResults() {
   const output = content.querySelector("#search-results");
@@ -837,58 +929,77 @@ function bindSearch() {
     runSearch();
   });
 }
-function renderSelectionTerms() {
-  const {nodes,edges} = selectionTermGraph(papers(),view.language);
-  const shownEdges = edges.map(edge => ({...edge,label:`${t("termCooccurrence")} · ${edge.count}`}));
-  const controls = `<a class="btn" href="#index">${icon("left",16)}${esc(t("reviewTitle"))}</a>`;
-  const heading = sectionHead(t("termGraph"),t("termGraphDesc"),controls,title());
-  if (!nodes.length) {
-    const empty = counts("include") ? "noTermMetadata" : "noIncludedTerms";
-    content.innerHTML = `${heading}<p class="state-note">${esc(t(empty))}</p>`;
-    return;
-  }
-  content.innerHTML = `${heading}<section class="panel graph-shell">
-    <div class="graph-stage"></div>
-    <aside class="graph-side"><label class="form-label">${esc(t("termChoice"))}<select id="selection-term-choice">
-    ${nodes.map(term => `<option value="${esc(term.id)}">${esc(term.title)} (${term.sources.length})</option>`).join("")}</select></label>
-    <div id="selection-term-inspector"></div></aside></section>`;
-  const byTerm = new Map(nodes.map(node => [node.id,node]));
-  const choice = content.querySelector("#selection-term-choice");
-  function selectDraftTerm(id) {
-    const term = byTerm.get(id);
-    if (!term) return;
-    view.selectedDraftTerm = id;
-    choice.value = id;
-    const sources = [...term.sources].sort((a,b) => b.priority - a.priority);
-    content.querySelector("#selection-term-inspector").innerHTML = `${conceptText(term,"h2")}
-      <h3>${esc(t("termSources"))} · ${sources.length}</h3>${sources.map(source => `<div class="source-card">
-      ${button(byId(source.paper).title,"","paper","small term-source",`data-id="${esc(source.paper)}"`)}
-      <small>${esc(t(source.kind === "title" ? "termTitleSource" : "abstract"))}</small>
-      ${source.kind === "abstract" ? `<blockquote>${esc(source.quote)}</blockquote>` : ""}</div>`).join("")}`;
-    drawTermMap(nodes,shownEdges,"terms",id,selectDraftTerm);
-  }
-  choice.addEventListener("change",() => selectDraftTerm(choice.value));
-  const connected = new Set(edges.flatMap(e=>[e.source,e.target]));
-  selectDraftTerm(byTerm.has(view.selectedDraftTerm) ? view.selectedDraftTerm : nodes.find(n=>connected.has(n.id))?.id ?? nodes[0].id);
+function mentionInspector(term) {
+  const sources = [...term.sources].sort((a,b)=>b.priority-a.priority);
+  return `<div id="selection-term-inspector">${term.definition?"":conceptText(term,"h3")}
+    <h3>${esc(t("termSources"))} · ${sources.length}</h3>${sources.map(source=>`<div class="source-card">
+    ${button(byId(source.paper).title,"","paper","small term-source",`data-id="${esc(source.paper)}"`)}
+    <small>${esc(t(source.kind==="title" ? "termTitleSource" : "abstract"))}</small>
+    ${source.kind==="abstract"?`<blockquote>${esc(source.quote)}</blockquote>`:""}</div>`).join("")}</div>`;
 }
 function renderKnowledge() {
   const concepts = activeConcepts();
-  const known = new Set(concepts.map(c => c.id));
-  const stage = concepts.length ? "" : drawGraph([],[],"concepts",translations[view.language]);
-  const selector = concepts.length ? `<label class="form-label">${esc(t("termChoice"))}
-    <select id="concept-choice">${concepts.map(c=>`<option value="${esc(c.id)}">${esc(c.title)}</option>`).join("")}</select></label>` : "";
-  const controls = `<a class="btn" href="#terms">${icon("graph",16)}${esc(t("termGraph"))}</a>` +
-    button(t("browseIndex"),"file","open-concept");
-  content.innerHTML = `${sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title())}
-  ${reviewNotice(state.review)}
-  ${searchPanel()}${ontologyPanel()}
-  <section class="panel graph-shell"><div class="graph-stage">${stage}</div><aside class="graph-side">${selector}<div id="concept-inspector">${concepts.length ? "" : counts("include") ? button(t("build"),"spark","build") : '<a href="#board">'+esc(tr("Вернуться к отбору","Return to triage"))+'</a>'}</div></aside></section>${jump("index","prev")}`;
-  content.querySelector("#concept-choice")?.addEventListener("change",e=>selectConcept(e.target.value));
-  if (concepts.length) {
-    const connected = new Set(knowledgeEdges(concepts).flatMap(e=>[e.source,e.target]));
-    selectConcept(known.has(view.selectedTerm) ? view.selectedTerm : concepts.find(c=>connected.has(c.id))?.id ?? concepts[0].id);
+  const relations = knowledgeEdges(concepts);
+  const terms = selectionTermGraph(papers(),view.language);
+  const layer = !concepts.length ? "mentions" : !terms.nodes.length ? "review" : view.mapLayer;
+  const {nodes,edges,ids} = conceptMap(concepts,relations,terms,layer);
+  const byTerm = new Map(nodes.map(node=>[node.id,node]));
+  const shown = edges.map(e=>e.kind==="related" ? {...e,label:`${t("termCooccurrence")} · ${paperCount(e.count)}`} : e);
+  const controls = graphHelp()+`<a class="btn back-to-review" href="#index">${icon("up",16)}${esc(t("toReview"))}</a>`;
+  const heading = sectionHead(t("knowledge"),t("knowledgeDesc"),controls,title());
+  if (!nodes.length) {
+    content.innerHTML = heading+`<p class="state-note">${esc(t(counts("include")?"noTermMetadata":"noIncludedTerms"))}</p>`;
+    return;
   }
+  const filters = [
+    ["all",tr("Вместе","Together")],["review",t("reviewedLinks")],["mentions",t("mentionLinks")],
+  ];
+  const layerInputs = filters.map(([id,text])=>`<button type="button" class="map-filter" data-layer="${id}" aria-pressed="${id===layer}">
+    ${id==="all" ? icon("layers",16) : `<i class="map-key ${id}" aria-hidden="true"></i>`}${esc(text)}</button>`).join("");
+  const choiceLabel = layer==="mentions" ? t("termChoice") : tr("Выбрать понятие","Choose a concept");
+  content.innerHTML = `${heading}${reviewNotice(state.review)}
+    ${searchPanel()}${ontologyPanel()}
+    <div class="map-toolbar">
+      ${concepts.length && terms.nodes.length ? `<div class="map-filters" role="group" aria-label="${tr("Связи на карте","Map layers")}">${layerInputs}</div>` :
+        `<span class="map-layer-label"><i class="map-key ${layer}"></i>${esc(layer==="review"?t("reviewedLinks"):t("mentionLinks"))}</span>`}
+      <button type="button" class="btn small map-index-link">${esc(t("conceptIndex"))} · ${nodes.length}${icon("down",15)}</button>
+    </div>
+    <section class="panel graph-shell map-shell"><div class="graph-stage"></div>
+      <aside class="graph-side"><label class="form-label">${esc(choiceLabel)}
+        <select class="concept-choice" id="${layer==="mentions"?"selection-term-choice":"concept-choice"}">${nodes.map(term=>
+          `<option value="${esc(term.id)}">${esc(term.title)}${term.sources.length && (!term.definition || layer==="mentions")?" ("+term.sources.length+")":""}</option>`).join("")}</select></label>
+        <div id="concept-inspector"></div>
+      </aside></section>${conceptIndex(nodes,true)}`;
   bindSearch();
+  const choice = content.querySelector(".concept-choice");
+  function inspect(id) {
+    const term = byTerm.get(id);
+    if (!term) return;
+    view.selectedTerm = id;
+    if (term.termId) view.selectedDraftTerm = term.termId;
+    choice.value = id;
+    const inspector = content.querySelector("#concept-inspector");
+    inspector.innerHTML = (term.definition ? conceptInspector(term,relations) : "") +
+      (term.sources.length && layer!=="review" ? mentionInspector(term) : "");
+    drawTermMap(nodes,shown,"concepts",id,inspect);
+    content.querySelectorAll(".index-entry button").forEach(control=>control.setAttribute("aria-current",String(control.dataset.id===id)));
+  }
+  choice.addEventListener("change",()=>inspect(choice.value));
+  content.querySelectorAll(".map-filter").forEach(control=>control.addEventListener("click",()=>{
+    if (view.mapLayer===control.dataset.layer) return;
+    view.mapLayer = control.dataset.layer;
+    renderKnowledge();
+    content.querySelector(".map-filter[aria-pressed=true]")?.focus({preventScroll:true});
+  }));
+  content.querySelector(".map-index-link").addEventListener("click",()=>{
+    const index = content.querySelector(".concept-index");
+    index.focus({preventScroll:true});
+    index.scrollIntoView({block:"start"});
+  });
+  const selected = layer==="mentions" ? ids.get(view.selectedDraftTerm) : view.selectedTerm;
+  const connected = new Set(shown.flatMap(e=>[e.source,e.target]));
+  const initial = nodes.find(n=>n.definition && connected.has(n.id)) || nodes.find(n=>connected.has(n.id)) || nodes[0];
+  inspect(byTerm.has(selected) ? selected : initial.id);
 }
 function ontologyPanel() {
   const ontology = state.review?.ontology;
@@ -982,7 +1093,7 @@ function openPaper(id, back=false) {
     <form id="paper-form" class="modal-actions" data-paper="${esc(p.id)}">
     ${labeled("notes","note",'maxlength="2500"',draft,"textarea")}
     <button class="btn" type="submit">${esc(t("save"))}</button></form>
-    <h3>${esc(t("decision"))}</h3><div class="choice-list">${[...buckets,{status:"inbox",icon:"layers"}].map(b =>
+    <h3>${esc(t("decision"))}</h3><p class="field-hint">${esc(t("externalSearch"))} ${esc(t("searchCost"))}</p><div class="choice-list">${[...buckets,{status:"inbox",icon:"layers"}].map(b =>
       button(t(b.status),b.icon,"move", b.status === p.status ? "small current" : "small",
       `data-status="${b.status}" data-id="${esc(p.id)}" ${b.status === p.status ? 'aria-pressed="true"' : ""}`)).join("")}</div>`);
   const guide=modal.querySelector(".saved-guide");
@@ -992,7 +1103,7 @@ function openPaper(id, back=false) {
     article.className="saved-card";
     article.innerHTML=gallery(p,view.language,"",external(p.url),false,false,p.status!=="exclude" && canMakeCards(),"saved-details");
     guide.append(article);
-    bindGallery(article,p,view.language,view.project,api,announce);
+    bindGallery(article,p,view.language,view.project,api,announce,state.capabilities?.agentCards);
   };
   bindForm("#paper-form", data => decide(p.id,p.status,data.note));
 }
@@ -1048,15 +1159,27 @@ function openJournal() {
     `<p>${esc(t("noJournal"))}</p>`}</div>${button(undoLabel(),"undo","undo","",records.length ? "" : "disabled")}`);
 }
 function openDiscovery(seed) {
-  dialog(t("find"), `<form id="discover-form"><p>${esc(t("aboutSearch"))}</p>
-    <p class="field-hint">${esc(t("searchRoute"))} · ${esc(routeLabel(config().search))}</p>
-    ${labeled("searchLabel","query",`maxlength="350" placeholder="${esc(t("searchPlaceholder"))}"`)}
-    <label class="form-label">${esc(t("seed"))}<select name="seed"><option value="">${esc(t("automatic"))}</option>
-    ${papers().map(p => `<option value="${esc(p.id)}" ${p.id === seed ? "selected" : ""}>${esc(p.title)}</option>`).join("")}</select></label>
-    <label class="inline-choice"><input type="checkbox" name="expand" ${seed ? "" : "checked"}>${esc(t("followReferences"))}</label>
-    ${formFooter(t("startSearch"))}</form>`);
+  const search = config().search;
+  const choose = !seed && !hosted() && (search?.provider !== "opencode" || !search.model);
+  const openCode = {provider:"opencode"};
+  dialog(t(seed?"related":"find"), `<form id="discover-form">
+    ${seed ? `<p>${esc(t("seed"))} · ${esc(byId(seed).title)}</p><p>${esc(t("externalHelp"))}</p>` :
+      `<p>${esc(t("titleLookup"))}</p>${labeled("searchLabel","query",`required maxlength="350" placeholder="${esc(t("searchPlaceholder"))}"`)}`}
+    ${choose ? `<p class="field-hint">${esc(t("titleRouteHint"))}</p>${routePanel("search",openCode)}` :
+      `<p class="field-hint">${esc(t("searchRoute"))} · ${esc(routeLabel(search))}</p>`}
+    <p class="field-hint">${esc(t("searchCost"))}</p>
+    ${formFooter(t("startSearch"),seed?"":button(t("manual"),"file","manual","small"))}</form>`);
+  const panel = choose ? bindRoutePanels({search:openCode})[0] : null;
+  if (panel) panel.querySelector(".provider").disabled = true;
   bindForm("#discover-form", async data => {
-    await startJob(data.expand ? "research" : "discover",data,true);
+    if (topicJobs(view.project).active) throw new Error(t("searchBusy"));
+    if (!seed && !data.query.trim()) throw new Error(t("searchLabel"));
+    const request = seed ? {intent:"similar",seed} : {intent:"title",query:data.query.trim()};
+    if (panel) {
+      request.openCode = getRoute(panel);
+      requireLaunchable(request.openCode,panel);
+    }
+    await startJob("discover",request,true);
     modal.close();
     go("board");
   });
@@ -1230,6 +1353,7 @@ function refreshRouteView(panel, effort) {
   panel.querySelector(".opencode-auth").hidden = provider !== "opencode";
   panel.querySelector(".auth-hint").textContent = t(auth === "configured" ? "openCodeConfiguredHint" : "openCodeAccountHint");
   const modelLine = panel.querySelector(".model-line");
+  if (provider!=="codex") modelLine.after(panel.querySelector(".model-choice"));
   panel.querySelector(".model-choice").hidden = true;
   panel.querySelector(".catalog-models").replaceChildren();
   modelLine.hidden = provider === "builtin";
@@ -1278,6 +1402,9 @@ function connectionStatus(panel, route, result) {
       button(t("cliLogin"),"external","agent-login","small",`data-provider="${route.provider}"`) :
       `<code title="${esc(t("terminalLogin"))}">${esc(command)}</code>`}`;
 }
+// Codex serves the same catalog for search, verification and slides. One CLI refresh
+// is enough even if all three selectors open together or refresh is pressed again.
+let codexRefresh;
 async function fetchModels(panel) {
   const route = getRoute(panel);
   if (route.provider === "builtin" || (route.provider === "api" && !route.baseUrl)) return;
@@ -1287,16 +1414,17 @@ async function fetchModels(panel) {
   status.textContent = t("loadingModels");
   const fingerprint = JSON.stringify(route);
   const current = () => panel.isConnected && catalogRequests.get(panel) === request;
-  try {
-    const result = await api("catalog",null,{...route,role:panel.dataset.role});
-    if (!current()) return;
+  const codex=route.provider==="codex";
+  const select=panel.querySelector(".catalog-models");
+  function display(result) {
     const labels = new Map(result.models.map(model => [model,result.modelLabels?.[model] || model]));
     panel.querySelector("datalist").replaceChildren(...result.models.map(model => new Option(labels.get(model),model)));
     if (result.models.length && JSON.stringify(getRoute(panel)) === fingerprint && !route.model &&
         (route.provider === "api" || localProviders.has(route.provider))) panel.querySelector(".model").value = result.models[0];
-    const select = panel.querySelector(".catalog-models");
-    select.replaceChildren(new Option(t("pickListedModel"),""),
-      ...result.models.map(model => new Option(labels.get(model) === model ? model : `${labels.get(model)} · ${model}`,model)));
+    const defaultLabel=labels.get(result.defaultModel);
+    const first=codex?t("modelDefault")+(defaultLabel?" · "+defaultLabel:""):t("pickListedModel");
+    select.replaceChildren(new Option(first,""),
+      ...result.models.map(model => new Option(codex || labels.get(model) === model ? labels.get(model) : `${labels.get(model)} · ${model}`,model)));
     if (route.model && route.modelLabel && !labels.has(route.model)) labels.set(route.model,route.modelLabel);
     catalogLabels.set(panel,labels);
     if (result.defaultModel && !getRoute(panel).model) panel.querySelector(".model").placeholder = labels.get(result.defaultModel) || t("modelDefault");
@@ -1304,7 +1432,25 @@ async function fetchModels(panel) {
       legacyOpenCode:route.provider === "opencode" && /^v?[01]\./.test(result.version)});
     renderModelSelection(panel);
     panel.querySelector(".model-choice").hidden = result.models.length === 0;
+    if (codex) panel.querySelector(".model-line").before(panel.querySelector(".model-choice"));
+  }
+  const lookup=()=>api("catalog",null,{...route,role:panel.dataset.role});
+  try {
+    if (codex && !select.options.length) {
+      const preview=await api("catalog",null,{provider:"codex",cached:1,role:panel.dataset.role}).catch(()=>null);
+      if (!current()) return;
+      if (preview?.models?.length) {
+        display(preview);
+        status.textContent=tr("Модели из Codex · обновляем список…","Codex models · refreshing…");
+      }
+    }
+    const result=await (codex ? codexRefresh ??= lookup().finally(()=>{codexRefresh=null;}) : lookup());
+    if (!current()) return;
+    const keep=codex && !result.models.length && select.options.length>1;
+    if (!keep) display(result);
     connectionStatus(panel,route,result);
+    if (keep) status.textContent=[connectionText[result.auth] && t(connectionText[result.auth]),
+      tr("Показан сохранённый список Codex. Доступность не подтверждена.","Showing cached Codex models. Availability unconfirmed.")].filter(Boolean).join(" · ");
   } catch (error) {
     if (current()) status.textContent = error.message;
   }
@@ -1318,7 +1464,7 @@ function bindRoutePanels(current) {
     const select = panel.querySelector(".catalog-models");
     const model = panel.querySelector(".model");
     select.addEventListener("change", () => {
-      if (select.value) model.value = select.value;
+      if (select.value || getRoute(panel).provider==="codex") model.value = select.value;
       renderModelSelection(panel);
     });
     model.addEventListener("input", () => renderModelSelection(panel));
@@ -1418,11 +1564,28 @@ function topicJobs(project) {
   if (!topics.has(project)) topics.set(project,{active:null,seen:null,shown:0,links:0,reload:false});
   return topics.get(project);
 }
+function confirmReview() {
+  if (!counts("include")) return announce(tr("Сначала включите хотя бы одну статью.","Include at least one paper first."));
+  if (!canVerify()) { announce(t("emptyReviewHelp")); return openSettings(); }
+  const project = view.project;
+  const n = papers().filter(kept).length;
+  const search = config().search;
+  const names = [search?.provider !== "builtin" && search?.model, config().verify?.model].filter(Boolean);
+  dialog(t("build"),`<form id="review-form"><p><strong>${esc(paperCount(n))}</strong> · ${esc([...new Set(names)].join(" / "))}</p>
+    <p>${esc(t("reviewCosts"))}</p>
+    ${hosted() ? "" : `<label class="review-cache"><input type="checkbox" name="fresh"> ${esc(t("reviewFresh"))}</label>`}
+    ${formFooter(t("build"))}</form>`);
+  bindForm("#review-form",async data=>{
+    await startJob("build",data.fresh ? {fresh:true} : {},true,project);
+    modal.close();
+    if (view.project === project && view.page !== "index") go("index");
+  });
+}
 async function startJob(kind,data={},propagate=false,project=view.project) {
   try {
     const job = await api("jobs",{kind,...data,project},{project});
     const topic = topicJobs(project);
-    topic.active = {id:job.id,kind,state:"queued",data:{stage:"queued",progress:0}};
+    topic.active = {id:job.id,kind,state:"queued",data:{stage:"queued",progress:0,intent:data.intent}};
     topic.seen = job.id - 1;
     topic.shown = 0;
     topic.links = 0;
@@ -1472,7 +1635,10 @@ function renderResearch(arena, job) {
   const running = Boolean(job && isDiscovery(job.kind));
   moveResearchPanel(arena,motion,running ? (arena.querySelector(".top-card") ? "dock" : "center") : "idle");
   motion.setAttribute("aria-hidden",String(!running));
-  for (const control of arena.querySelectorAll('[data-action="find"]')) control.disabled = running;
+  for (const control of arena.querySelectorAll('[data-action="find"],[data-action="add"]')) control.disabled = Boolean(job);
+  const cancel = motion.querySelector('[data-action="cancel-search"]');
+  cancel.hidden = !running || !job.data.intent || job.data.stage==="saveResults";
+  cancel.dataset.job = job?.id || "";
   if (!running) return;
   const data = job.data, stage = data.stage || "queued";
   const progress = Math.max(0,Math.min(100,data.progress ?? 0));
@@ -1488,7 +1654,7 @@ function renderResearch(arena, job) {
     motion.querySelector(".research-head h2").animate([{opacity:0,translate:"0 6px"},{opacity:1,translate:"0 0"}],
       {duration:matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : 230});
   }
-  text(".research-head h2",t(stage));
+  text(".research-head h2",job.data.intent==="similar"?t("lookingSimilar"):t(stage));
   text(".research-percent",progress + "%");
   const track = motion.querySelector(".research-track");
   track.style.setProperty("--progress",progress / 100);
@@ -1500,6 +1666,14 @@ function renderResearch(arena, job) {
   const markup = stages.length > 1 ? stages.map(step => `<li ${step === stage ? 'aria-current="step"' : ""}>${esc(t(step))}</li>`).join("") : "";
   if (list.innerHTML !== markup) list.innerHTML = markup;
 }
+function buildProgress(data) {
+  const {stage,checked,total,activity}=data;
+  const counted = total>0 && Number.isInteger(checked);
+  const unit = ["extract","import"].includes(stage) ? t("reviewSourcesDone") : t("reviewGroupsDone");
+  const count = counted ? `${unit} ${checked} / ${total}` : "";
+  const subject = counted && checked<total ? activity : "";
+  return {count,subject};
+}
 function renderJob(job) {
   const arena = content.querySelector(".arena");
   const buildButton=content.querySelector('[data-action="build"]');
@@ -1507,18 +1681,44 @@ function renderJob(job) {
   const busy = content.querySelector(".review-busy");
   if (busy) {
     busy.hidden=job?.kind!=="build";
-    content.querySelector(".review-empty").hidden=!busy.hidden;
+    const empty = content.querySelector(".review-empty");
+    busy.classList.toggle("initial",Boolean(empty));
+    if (empty) empty.closest(".index-layout").hidden=!busy.hidden;
+    if (!busy.hidden) {
+      const {count,subject}=buildProgress(job.data);
+      const heading = [t(job.data.stage || "queued"),count].filter(Boolean).join(" · ");
+      const title=busy.querySelector("h2"), detail=busy.querySelector("p"), bar=busy.querySelector("progress");
+      if (title.textContent!==heading) title.textContent=heading;
+      if (detail.textContent!==(subject || "")) detail.textContent=subject || "";
+      bar.setAttribute("aria-label",heading);
+      bar.max=job.data.total || 1;
+      if (count) bar.value=job.data.checked;
+      else bar.removeAttribute("value");
+      const steps=busy.querySelector("ol");
+      const stages=(job.data.stages || [job.data.stage]).filter(key=>["import","extract","verify","synthesize","audit"].includes(key));
+      const markup=stages.length>1 ? stages.map(key=>
+        `<li ${key===job.data.stage ? 'aria-current="step"' : ""}>${esc(t(key))}</li>`).join("") : "";
+      if (steps.innerHTML!==markup) steps.innerHTML=markup;
+    }
   }
   if (arena) renderResearch(arena,job);
-  if (!job || (arena && isDiscovery(job.kind))) { jobBox.hidden = true; return; }
+  if (!job || (arena && isDiscovery(job.kind)) || (busy && !busy.hidden)) { jobBox.hidden = true; return; }
   jobBox.hidden = false;
   const stage = job.data.stage || job.kind;
   jobBox.classList.toggle("assembling",job.kind==="build");
+  if (job.kind==="build") {
+    const {count,subject}=buildProgress(job.data);
+    jobBox.innerHTML=`<div class="job-line"><strong>${esc(t(stage))}</strong></div>
+      ${count ? `<small>${esc(count)}</small>` : ""}
+      ${subject ? `<p>${esc(subject)}</p>` : ""}`;
+    return;
+  }
   jobBox.innerHTML = `<div class="job-line"><strong>${esc(t(stage))}</strong>
     <span>${job.data.progress ?? 0}%</span></div><progress max="100" value="${job.data.progress ?? 0}"></progress>`;
 }
 function jobMessage(job) {
   const data = job.data;
+  if (job.state === "cancelled") return t("searchStopped");
   if (job.state === "failed") {
     const label = connectionText[data.code] || (data.code === "model_required" ? "pickModelFirst" : "");
     return [label ? t(label) : (data.message || t("failed")),modelIssueText(data.modelIssue)].filter(Boolean).join(" · ");
@@ -1530,7 +1730,7 @@ function jobMessage(job) {
       else others.push(warning);
     }
     return [
-      t("added") + " " + (data.added ?? 0),modelIssueText(data.modelIssue),
+      data.intent && !data.added ? t("noNewPapers") : t("added") + " " + (data.added ?? 0),modelIssueText(data.modelIssue),
       data.skipped && tr("Сверх лимита 15 работ","Beyond the 15-paper limit")+" · "+data.skipped,
       limited.length && t("catalogLimited") + " · " + limited.join(", "),
       others.length && t("catalogWarnings") + " · " + others.join(", "),
@@ -1538,6 +1738,7 @@ function jobMessage(job) {
   }
   if (job.kind === "build") return [
     `${t("addedConcepts")} ${data.concepts}`,
+    data.reused && `${t("reviewReused")} ${data.reused}`,
     data.omitted && `${t("omitted")} ${data.omitted}`,
     data.sourceWarnings?.length && `${t("partialText")} ${data.sourceWarnings.length}`,
     data.typedRelations === 0 && t("noTypedRelations"),
@@ -1553,8 +1754,13 @@ async function pollTopic(project) {
   try {
     const jobs = await api("jobs",null,{project});
     const latest = jobs[0], wanted = topic.active?.id;
-    const active = jobs.find(j => ["queued","running"].includes(j.state));
+    const active = jobs.find(j=>j.state==="running") || jobs.filter(j=>j.state==="queued").at(-1);
     if (wanted && (!latest || latest.id < wanted)) return;
+    const finished = jobs.find(j=>j.id===wanted && !["running","queued"].includes(j.state));
+    if (finished && active && active.id!==wanted) {
+      topic.reload = true;
+      if (project===view.project) announce(jobMessage(finished));
+    }
     if (active && topic.active?.id !== active.id) {
       topic.shown = 0;
       topic.links = 0;
@@ -1584,7 +1790,7 @@ async function pollTopic(project) {
     topic.completion = null;
     if (job.state === "done" && job.kind === "answer" && job.data.language === view.language && job.data.q === view.searchQuery) {
       view.answer = state.lastAnswer?.corpusDigest===job.data.corpusDigest ? job.data : null;
-      if (view.page === "knowledge") renderSearchResults();
+      if (["terms","knowledge"].includes(view.page)) renderSearchResults();
     }
     if (job.state === "done" && job.kind === "build" && !modal.open) { cue(784); go("index"); }
     const message = jobMessage(job) + (job.data.workspaceWarning ? " · " + t("workspaceWarning") : "");
@@ -1626,7 +1832,19 @@ function moveHistory(step) {
   scroller.scrollBy(horizontal ? {left:step * 153,behavior:"smooth"} : {top:step * 91,behavior:"smooth"});
 }
 const actions = {
-  settings:openSettings, theme, journal:openJournal, add:openManual, find:() => openDiscovery(null), undo,
+  settings:openSettings, theme, journal:openJournal, manual:openManual, find:() => openDiscovery(null), undo,
+  add:button => {
+    if (topicJobs(view.project).active) return announce(t("searchBusy"));
+    button.disabled = true;
+    return startJob("discover",{intent:"topic"}).finally(()=>{ if (!topicJobs(view.project).active) button.disabled=false; });
+  },
+  "cancel-search":async button => {
+    button.disabled=true;
+    try {
+      await api("cancel-search",{job:Number(button.dataset.job)});
+      await pollTopic(view.project);
+    } finally { button.disabled=false; }
+  },
   "new-project":openNewProject,
   "open-project":openProjectList,
   "welcome-language":() => {
@@ -1679,13 +1897,20 @@ const actions = {
   "saved-source":button => openSavedSource(button.dataset.id,button.dataset.block,button.dataset.version), paste:button => openExcerpt(button.dataset.id),
   "source-page":button => openSavedSource(button.dataset.id,null,button.dataset.version,Number(button.dataset.offset),button),
   import:async button => { await startJob("import",{paper:button.dataset.id},true); modal.close(); },
+  "graph-help":explainGraphs,
+  "focus-concept":control=>{
+    selectConcept(control.dataset.id);
+    content.querySelector(".graph-node.selected")?.focus({preventScroll:true});
+    content.querySelector(".map-toolbar")?.scrollIntoView({block:"start"});
+  },
   "open-concept":button => go("index",button.dataset.id),
   "paper-node":button => selectPaper(button.dataset.id),
   "copy-term":copyTerm,
   "term-node":button => view.page === "index" ? go("index",button.dataset.id) : selectConcept(button.dataset.id),
-  build:() => {
-    if (!canVerify()) { announce(t("emptyReviewHelp")); return openSettings(); }
-    return startJob("build");
+  build:confirmReview,
+  "term-evidence":control=>{
+    const name=control.dataset.term, refs=termEvidence(state.review).get(name);
+    if (refs) dialog(t("evidenceTerms"),conceptText({title:name},"h3")+refs.map(evidenceCard).join(""));
   },
   models:button => fetchModels(modal.querySelector(`[data-role="${button.dataset.role}"]`)),
   answer:() => runSearch(true),
@@ -1701,7 +1926,10 @@ document.addEventListener("click", async event => {
     }
     const review = next.hash === "#index";
     cue(review ? 659 : 523);
-    if (review && needsReview() && !topicJobs(view.project).active) void startJob("build");
+    if (review && needsReview() && !topicJobs(view.project).active) {
+      event.preventDefault();
+      confirmReview();
+    }
   }
   const menu = top.querySelector(".topic-overflow[open]");
   if (menu && !menu.contains(event.target)) menu.open = false;

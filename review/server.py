@@ -8,7 +8,7 @@ import re
 import socket
 import subprocess
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
 from copy import deepcopy
 from hashlib import sha256
@@ -18,13 +18,20 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import agents, cards, embeddings, knowledge, literature, providers, sources, workspaces
+from . import agents, cards, embeddings, figures, knowledge, literature, providers, sources, workspaces
 from .store import LANGUAGES, Store, dumps, source_blocks
 
 WEB = Path(__file__).resolve().parents[1] / "web"
 LOG = logging.getLogger("review")
 MAX_BODY = 600_000
 JOB_NAMES = {"discover", "research", "build", "import", "answer"}
+SEARCH_COUNTS = {"topic": 5, "title": 3, "similar": 1}
+
+
+class SearchCancelled(ValueError):
+    """A search was cancelled before it could publish its results."""
+
+
 STATIC_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -201,6 +208,10 @@ class App:
 
     def get(self, route, query):
         project = int(query.get("project", ["1"])[0])
+        if route == "/api/figures":
+            with self.store.db() as db:
+                paper = self.store.paper(db, project, query.get("paper", [""])[0])
+            return figures.for_card(paper.get("arxiv"))
         with self.store.db() as db:
             if route == "/api/card":
                 return self.cards.get(project, query.get("paper", [""])[0])
@@ -243,6 +254,8 @@ class App:
                     "activeJobProjects": [row["project"] for row in active],
                 }
             if route == "/api/catalog":
+                if query.get("provider") == ["codex"] and query.get("cached") == ["1"]:
+                    return agents.cached_codex_models()
                 role = query.get("role", ["search"])[0]
                 if role not in ("search", "verify", "cards"):
                     raise ValueError("Invalid role")
@@ -273,8 +286,11 @@ class App:
             if route == "/api/jobs":
                 self.store.project(db, project)
                 rows = db.execute(
-                    "SELECT id,kind,state,data FROM jobs WHERE project=? ORDER BY id DESC LIMIT 20",
-                    (project,),
+                    """SELECT id,kind,state,data FROM jobs WHERE project=? AND (
+                       state IN ('queued','running') OR id IN (
+                       SELECT id FROM jobs WHERE project=? ORDER BY id DESC LIMIT 20))
+                       ORDER BY id DESC""",
+                    (project, project),
                 )
                 return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
             db.execute("BEGIN")
@@ -409,11 +425,35 @@ class App:
                     (language, dumps(settings), project),
                 )
             elif route == "/api/decision":
-                self.store.decide(
-                    db, project, line(body, "paper", 300), body.get("status"), line(body, "note", 2500)
-                )
+                seed, status = line(body, "paper", 300), body.get("status")
+                prior = self.store.paper(db, project, seed)["status"]
+                self.store.decide(db, project, seed, status, line(body, "note", 2500))
+                if (
+                    prior != status
+                    and status == "external"
+                    and (
+                        config["settings"].get("search", {}).get("provider", "builtin") != "builtin"
+                        or body.get("findSimilar") is True
+                    )
+                ):
+                    data = {"intent": "similar", "seed": seed, "automatic": True}
+                    reply["searchJob"] = db.execute(
+                        "INSERT INTO jobs(project,kind,data) VALUES(?,'discover',?)",
+                        (project, dumps(data)),
+                    ).lastrowid
             elif route == "/api/undo":
                 self.store.undo(db, project)
+            elif route == "/api/cancel-search":
+                if type(body.get("job")) is not int:
+                    raise ValueError("Search ID required")
+                reply["cancelled"] = bool(
+                    db.execute(
+                        """UPDATE jobs SET state='cancelled' WHERE id=? AND project=? AND kind='discover'
+                       AND state IN ('queued','running') AND json_extract(data,'$.intent') IS NOT NULL
+                       AND COALESCE(json_extract(data,'$.stage'),'')!='saveResults'""",
+                        (body["job"], project),
+                    ).rowcount
+                )
             elif route == "/api/papers":
                 ident = self.store.put_paper(db, project, paper, confirm=body.get("confirmUpdate", False))
                 if not ident:
@@ -444,14 +484,34 @@ class App:
                 kind = body.get("kind")
                 if kind not in JOB_NAMES:
                     raise ValueError("Unknown job")
+                intent = line(body, "intent", 30)
+                if intent and (kind != "discover" or intent not in SEARCH_COUNTS):
+                    raise ValueError("Unknown search intent")
+                if intent == "title" and not line(body, "query", 350):
+                    raise ValueError("Enter a paper title")
+                if intent == "similar":
+                    self.store.paper(db, project, line(body, "seed", 300))
                 active = db.execute(
                     "SELECT id FROM jobs WHERE project=? AND state IN ('queued','running')", (project,)
                 ).fetchone()
                 if active:
                     raise ValueError("A job is already active for this project")
-                job = db.execute("INSERT INTO jobs(project,kind) VALUES(?,?)", (project, kind)).lastrowid
+                job = db.execute(
+                    "INSERT INTO jobs(project,kind,data) VALUES(?,?,?)",
+                    (project, kind, dumps({"intent": intent} if intent else {})),
+                ).lastrowid
             else:
                 raise LookupError("Unknown route")
+            if route in ("/api/decision", "/api/undo"):
+                db.execute(
+                    """UPDATE jobs SET state='cancelled' WHERE project=? AND state IN ('queued','running')
+                       AND json_extract(data,'$.automatic')=1 AND NOT EXISTS (
+                       SELECT 1 FROM papers WHERE project=jobs.project AND id=json_extract(jobs.data,'$.seed')
+                       AND status='external')""",
+                    (project,),
+                )
+        if route in ("/api/decision", "/api/undo", "/api/cancel-search"):
+            self.start_similar(project)
         if route == "/api/source" and refresh_guide and paper["status"] == "inbox":
             self.cards.enqueue(project, [paper["id"]], config["settings"])
         if route == "/api/jobs":
@@ -459,12 +519,39 @@ class App:
             return {"id": job}
         return {**reply, "workspaceWarning": not self.sync_workspace(project)}
 
+    def start_similar(self, project):
+        # A swipe should not fail or lose its search when a previous agent is still running.
+        with self.store.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT id,data FROM jobs WHERE project=? AND state IN ('queued','running')
+                   ORDER BY state='running' DESC,id LIMIT 1""",
+                (project,),
+            ).fetchone()
+            if not row or not (body := json.loads(row["data"])).get("automatic"):
+                return
+            if not db.execute(
+                "UPDATE jobs SET state='running' WHERE id=? AND state='queued'", (row["id"],)
+            ).rowcount:
+                return
+            config = self.store.project(db, project)
+        self.pool.submit(self.job, row["id"], project, "discover", body, config)
+
     def update_job(self, job, state, data):
         with self.store.db() as db:
-            db.execute("UPDATE jobs SET state=?,data=? WHERE id=?", (state, dumps(data), job))
+            changed = db.execute(
+                "UPDATE jobs SET state=?,data=? WHERE id=? AND state!='cancelled'",
+                (state, dumps(data), job),
+            ).rowcount
+        if not changed and state == "running":
+            raise SearchCancelled
 
     def job(self, job, project, kind, body, config):
         snapshot = {"stages": []}
+        if kind == "discover" and body.get("intent"):
+            snapshot.update(intent=body["intent"], seed=body.get("seed"))
+            if body.get("automatic"):
+                snapshot["automatic"] = True
 
         def progress(stage, percent, **details):
             if stage != snapshot.get("stage"):
@@ -479,7 +566,7 @@ class App:
             if location:
                 workspaces.check_owner(location, config)
             if kind in ("discover", "research"):
-                data = self.discover(project, config, body, progress, expand=kind == "research")
+                data = self.discover(project, config, body, progress, expand=kind == "research", job=job)
             elif kind == "build":
                 progress(kind, 3)
                 with self.store.db() as db:
@@ -493,30 +580,53 @@ class App:
                 if body.get("importSources", True):
                     missing = [
                         (p, src)
-                        for p, src in pairs[: knowledge.REVIEW_LIMIT]
+                        for p, src in pairs
                         if p.get("arxiv") and src["kind"] not in ("fulltext", "excerpt")
                     ]
                     if missing:
-                        progress("import", 5)
-                        pairs, revision, warnings = self.import_missing(project, pairs, missing, revision)
+                        pairs, revision, warnings = self.import_missing(
+                            project, pairs, missing, revision, progress
+                        )
                     else:
                         warnings = []
                 else:
                     warnings = []
-                # Reuse completed calls only on a retry of the same timed-out build.
-                fingerprint = sha256(dumps([config, pairs]).encode()).digest()
+                # Retry an interrupted build only on the exact same corpus. After a successful
+                # build keep just extraction/verification responses, keyed by complete model
+                # request (including route, instructions, language, workspace and evidence).
+                fingerprint = sha256(
+                    dumps([config, [(p, src["version"]) for p, src in pairs]]).encode()
+                ).digest()
                 with self.workspace_lock:
-                    previous, completed = self.resume.pop(project, (None, {}))
-                if previous != fingerprint:
-                    completed = {}
+                    previous, cached = self.resume.pop(project, (None, {}))
+                if body.get("fresh") or previous not in (None, fingerprint):
+                    cached = {}
+                request_locks, completed, reusable, hits = {}, {}, {}, set()
 
-                request_locks = {}
+                def remember(key, calls):
+                    with self.workspace_lock:
+                        if len(self.resume) >= 4:
+                            self.resume.pop(next(iter(self.resume)), None)
+                        self.resume[project] = (key, calls)
 
                 def generate(*args, **kwargs):
                     key = sha256(dumps([args, kwargs]).encode()).digest()
                     with request_locks.setdefault(key, Lock()):
                         if key not in completed:
-                            completed[key] = providers.generate(*args, **kwargs)
+                            if key in cached:
+                                hits.add(key)
+                                completed[key] = cached[key]
+                            else:
+                                completed[key] = providers.generate(*args, **kwargs)
+                            result = completed[key]
+                            if (
+                                args[1].startswith(knowledge.PROMPTS["extract"])
+                                and knowledge.rows(result, "claims")
+                            ) or (
+                                args[1].startswith(knowledge.PROMPTS["verify"])
+                                and knowledge.rows(result, "verdicts")
+                            ):
+                                reusable[key] = result
                         return deepcopy(completed[key])
 
                 try:
@@ -530,10 +640,7 @@ class App:
                     )
                 except providers.ProviderError as error:
                     if error.code == "timeout":
-                        with self.workspace_lock:
-                            if len(self.resume) >= 4:
-                                self.resume.pop(next(iter(self.resume)), None)
-                            self.resume[project] = (fingerprint, completed)
+                        remember(fingerprint, completed)
                     raise
                 with self.store.db() as db:
                     db.execute("BEGIN IMMEDIATE")
@@ -545,8 +652,11 @@ class App:
                         "INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
                         (project, config["language"], dumps(review)),
                     )
+                remember(None, reusable)
                 data = {
                     "concepts": len(review["concepts"]),
+                    "coverage": review.get("coverage"),
+                    "reused": len(hits),
                     "typedRelations": sum(bool(edge.get("predicate")) for edge in review["edges"]),
                     "omitted": len(review["omitted"]),
                     "language": config["language"],
@@ -586,6 +696,8 @@ class App:
             if kind != "answer" and not self.sync_workspace(project):
                 data["workspaceWarning"] = True
             self.update_job(job, "done", {**snapshot, **data, "progress": 100})
+        except SearchCancelled:
+            pass
         except providers.ProviderError as exc:
             self.update_job(job, "failed", {**snapshot, "message": str(exc), "code": exc.code})
         except (ValueError, LookupError) as exc:
@@ -602,8 +714,10 @@ class App:
         except Exception:
             LOG.exception("Unhandled job error")
             self.update_job(job, "failed", {**snapshot, "code": "internal"})
+        finally:
+            self.start_similar(project)
 
-    def import_missing(self, project, pairs, missing, revision):
+    def import_missing(self, project, pairs, missing, revision, progress=None):
         def acquire(item):
             paper, _ = item
             try:
@@ -613,7 +727,21 @@ class App:
 
         imported, warnings = {}, []
         with ThreadPoolExecutor(max_workers=3) as pool:
-            result = list(pool.map(acquire, missing))
+            tasks = {pool.submit(acquire, item): item[0]["title"] for item in missing}
+            result = []
+            if progress:
+                progress("import", 4, checked=0, total=len(missing), activity=next(iter(tasks.values())))
+            for task in as_completed(tasks):
+                result.append(task.result())
+                title = tasks.pop(task)
+                if progress:
+                    progress(
+                        "import",
+                        4 + 3 * len(result) // len(missing),
+                        checked=len(result),
+                        total=len(missing),
+                        activity=next(iter(tasks.values()), title),
+                    )
         with self.store.db() as db:
             db.execute("BEGIN IMMEDIATE")
             if self.store.revision(db, project) != revision:
@@ -627,8 +755,18 @@ class App:
             revision = self.store.revision(db, project)
         return [(p, imported.get(p["id"], src)) for p, src in pairs], revision, warnings
 
-    def discover(self, project, config, body, progress, expand=False):
+    def discover(self, project, config, body, progress, expand=False, job=None):
+        intent = line(body, "intent", 30)
+        cap = SEARCH_COUNTS.get(intent)
         query, seed_id = line(body, "query", 350), line(body, "seed", 300)
+        if intent == "topic":
+            query, seed_id = "", ""
+        if intent == "title":
+            if not query:
+                raise ValueError("Enter a paper title")
+            seed_id = ""
+        if intent == "similar" and not seed_id:
+            raise ValueError("Select a seed paper")
         with self.store.db() as db:
             existing = self.store.papers(db, project)
             seeds = (
@@ -637,6 +775,18 @@ class App:
                 else [p for p in existing if p["status"] == "include"][:2]
             )
         route = config["settings"].get("search", {})
+        if intent == "title":
+            seeds = []
+            if "openCode" in body:
+                route = providers.validate_route(object_field(body, "openCode"))
+            if route.get("provider") != "opencode" or not route.get("model"):
+                raise providers.ProviderError("Choose an OpenCode model", "model_required")
+        elif intent == "similar":
+            query = seeds[0]["title"][:350]
+        excluded = set()
+        if cap:
+            for paper in existing:
+                excluded.update(sources.discovery_keys(paper))
         route_view = {
             key: route[key]
             for key in ("provider", "model", "modelLabel", "reasoningEffort")
@@ -652,6 +802,10 @@ class App:
         edges, warnings, added = [], set(), set()
 
         def ordered(papers):
+            if intent == "title":
+                return knowledge.title_matches(papers, query)
+            if intent == "similar":
+                return knowledge.nearest_papers(papers, seeds[0])
             ranked = knowledge.rank_discovery(papers, config, {}, query or question)
             if seed_id:
                 linked = {edge[key] for edge in edges for key in ("source", "target")} - {seed_id}
@@ -663,11 +817,30 @@ class App:
             remapped = aliases.copy()
             with self.store.db() as db:
                 db.execute("BEGIN IMMEDIATE")
+                if (
+                    intent
+                    and job
+                    and not db.execute(
+                        "SELECT 1 FROM jobs WHERE id=? AND project=? AND state='running'", (job, project)
+                    ).fetchone()
+                ):
+                    raise SearchCancelled
+                if intent:
+                    # Check again under the write lock: a manual import may have raced the agent.
+                    for saved in self.store.papers(db, project):
+                        excluded.update(sources.discovery_keys(saved))
                 known = {
                     row["id"] for row in db.execute("SELECT id FROM papers WHERE project=?", (project,))
                 }
                 for paper in papers:
                     ident = paper["id"]
+                    if intent:
+                        if len(new_ids) >= cap:
+                            break
+                        keys = sources.discovery_keys(paper)
+                        if excluded.intersection(keys):
+                            continue
+                        excluded.update(keys)
                     if len(added) + len(new_ids) >= cap and ident not in remapped and ident not in known:
                         continue
                     target = self.store.put_paper(db, project, paper)
@@ -686,16 +859,16 @@ class App:
             added.update(new_ids)
             return registered
 
-        def collect(stage, first, last, searches, anchors, cap):
+        def collect(stage, first, last, searches, anchors, cap, **options):
             if len(candidates) >= sources.SEARCH_LIMIT:
                 return
             progress(stage, first, added=len(added), route=route_view)
 
             # Keep room for subsequent citation searches even when the first catalog is large.
             limit = sources.SEARCH_LIMIT
-            if stage == "references" and seed_id:
+            if stage == "references" and seed_id and not intent:
                 limit = 15
-            elif stage == "catalogs" and (expand or (seeds and not seed_id)):
+            elif stage == "catalogs" and (expand or (seeds and (not seed_id or intent))):
                 limit -= 15
             elif stage == "references" and expand:
                 limit -= 8
@@ -704,18 +877,20 @@ class App:
             def register(batch):
                 hits = []
                 for paper in batch:
+                    if intent and excluded.intersection(sources.discovery_keys(paper)):
+                        continue
                     if hit := sources.merge_hit(candidates, paper, limit):
                         remapped[paper["id"]] = hit["id"]
                         hits.append(hit)
                 return hits
 
             def batch_progress(percent, batch=(), **details):
-                hits = register(batch)
+                hits = [] if intent else register(batch)
                 if hits and len(added) < cap:
                     publish(ordered(hits)[:3], cap)
                 progress(stage, first + int(percent / 65 * (last - first)), added=len(added), **details)
 
-            papers, links, issues = sources.discover(searches, anchors, batch_progress)
+            papers, links, issues = sources.discover(searches, anchors, batch_progress, **options)
             register(papers)
             sources.remap_links(links, remapped)
             edges.extend(links)
@@ -731,6 +906,37 @@ class App:
             }
             progress(stage, percent, modelIssue=model_issue)
 
+        def save_focused(ranked):
+            if intent == "title":
+                # The fast title index often has neither an abstract nor authors.
+                bare = {
+                    paper["id"]: paper
+                    for paper in ranked[:cap]
+                    if paper.get("origin") == "alphaXiv Title" and not paper.get("abstract")
+                }
+                if bare:
+                    progress("catalogs", 94, source="arXiv")
+                    try:
+                        records = sources.arxiv_query(
+                            {"id_list": ",".join(p["arxiv"] for p in bare.values())}
+                        )
+                        for item in records:
+                            if item["id"] in bare:
+                                bare[item["id"]].update(item)
+                    except (ValueError, OSError):
+                        warnings.add("arXiv: unavailable")
+            progress("saveResults", 96, added=0)
+            registered = publish(ranked, cap, include_links=True)
+            if added:
+                self.cards.enqueue(project, list(added), config["settings"])
+            return {
+                "added": len(added),
+                "requested": cap,
+                "links": registered,
+                "warnings": sorted(warnings),
+                "modelIssue": model_issue,
+            }
+
         if native_search:
             topic = {
                 "language": {"ru": "Russian", "en": "English"}[config["language"]],
@@ -740,6 +946,12 @@ class App:
                 "anchors": [{"id": p["id"], "title": p["title"]} for p in seeds],
                 "traceReferences": bool(expand or seed_id),
             }
+            if intent:
+                topic.update(intent=intent, count=cap, _exclude=excluded)
+                if intent == "similar":
+                    topic["anchors"][0]["abstract"] = seeds[0].get("abstract", "")[:1200]
+                elif intent == "title":
+                    topic["question"] = query
 
             phase = "agentConnect"
 
@@ -761,6 +973,19 @@ class App:
                     for row in knowledge.rows(screening, "papers")
                     if (ident := knowledge.string(row.get("id"), 240)) in candidates
                 ]
+                if intent:
+                    if intent == "title":
+                        # The exact title wins even if a model listed a near match first.
+                        ranked = ordered(
+                            knowledge.screened_papers(
+                                screening, list(candidates.values()), config["language"]
+                            )
+                        )
+                    elif error:
+                        ranked = ordered(candidates.values())
+                    else:
+                        ranked = knowledge.screened_papers(screening, selected, config["language"])
+                    return save_focused(ranked)
                 progress("agentScreen", 92, skipped=max(0, len({p["id"] for p in selected}) - 15))
                 ranked = knowledge.screened_papers(
                     screening, selected or ordered(candidates.values()), config["language"]
@@ -784,7 +1009,11 @@ class App:
                 planned = providers.generate(
                     route,
                     knowledge.PROMPTS["plan"],
-                    {"question": question, "query": query, "seeds": [p["title"] for p in seeds]},
+                    {
+                        "question": query if intent == "similar" else question,
+                        "query": query,
+                        "seeds": [p["title"] for p in seeds],
+                    },
                     config["language"],
                     cwd=config.get("workspace"),
                     timeout=120,
@@ -794,8 +1023,33 @@ class App:
             except providers.ProviderError as exc:
                 model_failed("plan", 5, exc)
         queries = list(dict.fromkeys(q for q in queries if q)) or [
-            seeds[0]["title"] if seeds else question[:260]
+            seeds[0]["title"] if seeds and intent != "topic" else question[:260]
         ]
+        if intent:
+            if intent == "title":
+                collect("catalogs", 12, 24, queries, [], 0, catalog="alphaXiv Title")
+            collect("catalogs", 25, 55, queries, [], 0)
+            if seeds:
+                collect("references", 56, 80, [], seeds, 0)
+            if not candidates and warnings:
+                raise ValueError(
+                    "No scholarly catalog returned candidates. " + " · ".join(sorted(warnings))
+                )
+            progress("rank", 84, added=0)
+            ranked = ordered(candidates.values())
+            if not native_search and not model_issue and route.get("provider", "builtin") != "builtin":
+                try:
+                    if candidates:
+                        ranked = knowledge.rank_discovery(
+                            list(candidates.values()),
+                            config,
+                            route,
+                            query or question,
+                            seed=seeds[0] if intent == "similar" else None,
+                        )
+                except providers.ProviderError as exc:
+                    model_failed("rank", 84, exc)
+            return save_focused(ranked)
         if seed_id:
             collect("references", 12, 27, [], seeds, 6)
             publish(ordered(candidates.values()), 6)

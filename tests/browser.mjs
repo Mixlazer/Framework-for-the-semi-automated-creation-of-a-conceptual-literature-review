@@ -26,6 +26,7 @@ try {
   });
   browser = await chromium.launch({executablePath:process.env.REVIEW_CHROME || undefined, args:["--no-sandbox"]});
   const page = await browser.newPage({viewport:{width:1440,height:940}});
+  await page.route("**/api/figures?*",r=>r.fulfill({json:{figures:[]}}));
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.goto(local);
@@ -105,6 +106,7 @@ with store.db() as db:
     const data=await (await route.fetch()).json();
     data.capabilities.agentCards=true;
     data.project.settings.cards={provider:"codex"};
+    data.papers.find(p=>p.status==="inbox").arxiv="1234.56789";
     await route.fulfill({json:data});
   });
   const sequence=Array.from({length:5},(_,i)=>({
@@ -113,6 +115,11 @@ with store.db() as db:
     section:i===1?"result":"method",diagram:"flow",labels:{ru:["Вход","Выход"],en:["Input","Output"]},
     details:{ru:["Данные","Результат"],en:["Data","Result"]},
   }));
+  sequence[3].figure=1;
+  await retry.route("**/api/figures?*",r=>r.fulfill({json:{figures:[{
+    number:1,url:"https://arxiv.org/html/1234.56789#F1",caption:"Source 3 <b>original</b>",
+    images:["data:image/svg+xml;base64,"+Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50"/></svg>').toString("base64")]
+  }]}}));
   const requests=[];
   await retry.route("**/api/card?*",route=>{
     if(route.request().method()==="GET") return route.fulfill({json:{state:"failed",slides:sequence.slice(0,2),error:"unmatched_quote"}});
@@ -127,7 +134,21 @@ with store.db() as db:
   await articleCard.locator(".slide-count").getByText("1 / 5",{exact:true}).waitFor();
   await articleCard.locator(".frames button").nth(1).click();
   assert.equal(await articleCard.locator(".diagram").textContent(),"28,4 BLEU");
-  await articleCard.locator(".frames button").nth(2).click();
+  await articleCard.locator(".frames button").nth(3).click();
+  await articleCard.locator(".original-art").click();
+  await retry.locator(".paper-zoom img").waitFor();
+  assert.equal(await retry.locator(".paper-zoom figcaption b").count(),0);
+  assert.match(await retry.locator(".paper-zoom figcaption").innerText(),/Source 3 <b>/);
+  await retry.keyboard.press("Escape");
+  assert.equal(await articleCard.locator(".slide-count").textContent(),"4 / 5");
+  const artBox=await articleCard.locator(".original-art").boundingBox();
+  await retry.mouse.move(artBox.x+20,artBox.y+15);
+  await retry.mouse.down();
+  await retry.mouse.move(artBox.x+85,artBox.y+15,{steps:4});
+  await retry.mouse.up();
+  assert.equal(await articleCard.locator(".slide-count").textContent(),"3 / 5");
+  assert.equal(await retry.locator(".paper-zoom").count(),0);
+  assert.ok(await articleCard.locator(".original-art").isHidden());
   await articleCard.locator(".diagram.annotated small").first().waitFor();
   await articleCard.locator(".more").click();
   retry.once("dialog",dialog=>dialog.accept());
@@ -254,6 +275,24 @@ with store.db() as db:
   assert.notEqual(await page.locator("#network").getAttribute("viewBox"),oldBox);
   assert.ok(await page.locator(".graph-line:not(.related)[marker-end]").count());
   assert.ok(await page.locator(".graph-line.adjacent").count());
+  async function checkBubbles(target) {
+    const collisions = await target.locator(".publication-graph .node-dot").evaluateAll(dots=>{
+      const circles = dots.map(dot=>{
+        const {x,y,width,height} = dot.getBoundingClientRect();
+        return {x:x+width/2,y:y+height/2,r:width/2};
+      });
+      return circles.some((a,i)=>circles.slice(i+1).some(b=>Math.hypot(a.x-b.x,a.y-b.y)<a.r+b.r));
+    });
+    assert.equal(collisions,false);
+  }
+  await checkBubbles(page);
+  const selectedNode = page.locator(".publication-graph .graph-node.selected");
+  assert.equal(await selectedNode.locator(".paper-author").textContent(),"Wynn");
+  assert.equal(await selectedNode.locator(".paper-year").textContent(),"2025");
+  assert.equal(await selectedNode.getAttribute("data-neighbors"),"4");
+  await page.getByRole("button",{name:"Reading the review and maps"}).click();
+  assert.equal(await page.locator("dialog .graph-guide section").count(),4);
+  await page.getByRole("dialog").getByRole("button",{name:"Close",exact:true}).click();
   await page.getByRole("button",{name:"Reset zoom",exact:true}).click();
   if (process.env.REVIEW_SCREEN_OUT) await page.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"publications.png")});
 
@@ -285,9 +324,18 @@ with store.db() as db:
   await page.getByRole("searchbox",{name:"Search concepts and sources"}).fill("unanimously wrong");
   await page.getByRole("button",{name:"Search",exact:true}).click();
   await page.locator(".result-list button").first().waitFor();
-  await page.getByRole("link",{name:"Show the knowledge graph"}).click();
-  await page.getByRole("heading",{name:"Knowledge graph",exact:true}).waitFor();
+  await page.getByRole("link",{name:"Open concept map"}).click();
+  await page.getByRole("heading",{name:"Concept map",exact:true}).waitFor();
   await page.locator(".graph-node").first().waitFor();
+  assert.equal(await page.locator(".jump.prev").count(),0);
+  assert.equal(await page.locator(".back-to-review").getAttribute("href"),"#index");
+  await page.locator(".map-index-link").click();
+  await page.locator(".index-entry button").filter({hasText:"Error propagation"}).first().click();
+  await page.locator("#concept-inspector .term-text").getByRole("heading",{name:"Error propagation",exact:true}).waitFor();
+  await page.locator(".map-filter[data-layer=mentions]").click();
+  assert.equal(await page.locator(".graph-line:not(.related)").count(),0);
+  assert.ok(await page.locator(".graph-line.related").count());
+  await page.locator(".map-filter[data-layer=all]").click();
   const typedState = (withRelation) => async route => {
     const response = await route.fetch();
     const data = await response.json();
@@ -313,6 +361,7 @@ with store.db() as db:
   await page.locator(".ontology-panel summary").click();
   await page.getByText(/measures · Method → Metric/).waitFor();
   assert.equal(await warning.count(),0);
+  await page.locator(".map-filter[data-layer=review]").click();
   await page.locator("#concept-inspector").getByText("Class · Method",{exact:true}).waitFor();
   assert.equal(await page.locator("#network.local-graph .graph-node").count(),2);
   assert.ok(await page.locator(".focus-caption").evaluate(e=>e.getBBox().width>e.nextElementSibling.getBBox().width));
@@ -380,9 +429,34 @@ with store.db() as db:
   assert.equal(await searchRoute.getByLabel("Reasoning effort").inputValue(),"high");
   assert.equal(await cardsRoute.locator("input.model").inputValue(),"fixture/model-v1#max");
   await page.getByRole("dialog").getByRole("button",{name:"Close",exact:true}).click();
-  await page.locator(".board-toolbar").getByRole("button",{name:"Discover papers"}).click();
-  await page.getByText("Search model · Codex CLI · Codex Research Model · high",{exact:true}).waitFor();
-  await page.keyboard.press("Escape");
+  await page.locator(".board-toolbar").getByRole("button",{name:"Find papers"}).click();
+  const lookup = page.locator("#discover-form");
+  await lookup.getByText(/Up to three new matches/).waitFor();
+  assert.equal(await lookup.locator(".provider").inputValue(),"opencode");
+  assert.ok(await lookup.locator(".provider").isDisabled());
+  await lookup.getByLabel("Paper title").fill("Attention Is All You Need");
+  await lookup.locator(".catalog-models").selectOption("fixture/model-v1");
+  const focused=[];
+  await page.route("**/api/jobs?*", route=>{
+    if(route.request().method()==="POST"){
+      const request=route.request().postDataJSON();
+      focused.push(request);
+      return route.fulfill({json:{id:focused.length+100}});
+    }
+    return route.fulfill({json:focused.length?[{id:focused.length+100,kind:"discover",state:"done",
+      data:{intent:focused.at(-1).intent,added:0}}]:[]});
+  });
+  await lookup.getByRole("button",{name:"Start search"}).click();
+  await lookup.waitFor({state:"hidden"});
+  const addPapers=page.locator('.board-toolbar [data-action="add"]');
+  await addPapers.click();
+  await page.locator('#toast').getByText(/No new matches/).waitFor();
+  await page.waitForFunction(()=>!document.querySelector('.board-toolbar [data-action="add"]').disabled);
+  assert.deepEqual(focused.map(r=>r.intent),["title","topic"]);
+  assert.equal(focused[0].query,"Attention Is All You Need");
+  assert.equal(focused[0].openCode.model,"fixture/model-v1");
+  assert.equal(focused[1].query,undefined);
+  await page.unroute("**/api/jobs?*");
   await page.route("**/api/jobs?*", route => {
     if(route.request().method() !== "POST") {
       const project=Number(new URL(route.request().url()).searchParams.get("project"));
@@ -427,9 +501,22 @@ with store.db() as db:
   await variant.selectOption("high");
   assert.equal(await newSearch.locator("select.catalog-models").inputValue(),"fixture/model-v1");
   await newSearch.getByText("OpenCode variant · #high",{exact:true}).waitFor();
+  // The account check can take seconds. A user can select the cached entry immediately.
+  let finishRefresh;
+  const refreshGate=new Promise(resolve=>{finishRefresh=resolve;});
+  await page.route(url=>url.pathname==="/api/catalog" && url.searchParams.get("role")==="cards" &&
+    url.searchParams.get("provider")==="codex" && !url.searchParams.has("cached"),async r=>{
+      await refreshGate;
+      await r.fulfill({json:{available:true,mode:"catalog",auth:"account",models:[]}});
+    });
   await newCards.locator(".provider").selectOption("codex");
   await newCards.locator(".catalog-models").selectOption("codex-second");
   await newCards.locator(".reasoning-effort").selectOption("low");
+  assert.equal(await newCards.locator(".catalog-models option:checked").textContent(),"Codex Research Model");
+  finishRefresh();
+  await newCards.locator(".catalog-state").getByText(/Showing cached Codex models/).waitFor();
+  assert.equal(await newCards.locator(".catalog-models").inputValue(),"codex-second");
+  assert.equal(await newCards.locator(".reasoning-effort").inputValue(),"low");
   await page.getByRole("button",{name:"Create and start research"}).click();
   await page.locator('[data-search="center"] .research-motion h2').getByText("Planning queries",{exact:true}).waitFor();
   const arriving=await page.request.post(local+"/api/papers",{headers:{"X-Review-Request":"1"},
@@ -439,7 +526,8 @@ with store.db() as db:
   await page.locator('[data-search="dock"] .top-card .headline').getByText("An arriving publication",{exact:true}).waitFor();
   await page.locator(".research-motion .research-detail").getByText(/diffusion benchmarks.*arXiv/).waitFor();
   await page.locator("#content").focus();
-  await page.keyboard.press("Shift+ArrowUp");
+  // The external bucket launches a real model search. Keep this layout fixture offline.
+  await page.keyboard.press("Shift+ArrowDown");
   await page.locator('[data-search="center"] .research-motion h2').getByText("Agent searches papers",{exact:true}).waitFor();
   await page.waitForFunction(() => localStorage.getItem("review-project")==="2");
   assert.equal(submitted.kind,"research");
@@ -500,6 +588,16 @@ with store.db() as db:
   }));
   let dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
+  for (const width of [390,420,320]) {
+    await phone.setViewportSize({width,height:740});
+    assert.ok(await phone.evaluate(()=>{
+      const box=selector=>document.querySelector(selector).getBoundingClientRect();
+      const bottom=Math.max(...["left","right","up"].map(dir=>box(`.bucket[data-direction="${dir}"]`).bottom));
+      return box(".jump.next").bottom<=box("#search-hint").top &&
+        box("#search-hint").bottom<=box('.bucket[data-direction="up"]').top &&
+        bottom<box(".remaining").top && document.documentElement.scrollWidth<=window.innerWidth;
+    }),`Overlapping search controls at ${width}px`);
+  }
   await assertOutlines(phone, boardOutlines);
   const hits = await phone.locator(".arena .jump.next").evaluate(element => {
     const {x,y,width,height} = element.getBoundingClientRect();
@@ -554,15 +652,15 @@ with store.db() as db:
   assert.ok(dimensions.outer<=dimensions.viewport);
   await phone.getByRole("link",{name:"Review",exact:true}).last().tap();
   await phone.getByRole("heading",{name:"Conceptual review"}).waitFor();
-  await phone.getByRole("link",{name:"Show the knowledge graph"}).tap();
-  await phone.getByRole("heading",{name:"Knowledge graph",exact:true}).waitFor();
+  await phone.getByRole("link",{name:"Open concept map"}).tap();
+  await phone.getByRole("heading",{name:"Concept map",exact:true}).waitFor();
   await phone.getByRole("searchbox",{name:"Search concepts and sources"}).fill("unanimously wrong");
   await phone.getByRole("button",{name:"Search",exact:true}).tap();
   await phone.locator(".result-list button").first().waitFor();
   dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
-  await phone.locator('a[href="#terms"]').tap();
-  await phone.getByRole("heading",{name:"Term graph",exact:true}).waitFor();
+  await phone.getByRole("button",{name:"Co-occurrences",exact:true}).tap();
+  await phone.getByRole("heading",{name:"Concept map",exact:true}).waitFor();
   await phone.getByRole("combobox",{name:"Choose a term"}).waitFor();
   dimensions=await fits();
   assert.ok(dimensions.outer<=dimensions.viewport);
@@ -640,6 +738,7 @@ with store.db() as db:
   await editor.reload();
   await editor.locator('.top-tabs a[href="#library"]').click();
   await editor.getByText("Shown on the graph 125 / 126").waitFor();
+  await checkBubbles(editor);
   const listLast=editor.locator("#paper-list button").last();
   const selected=await listLast.getAttribute("data-id");
   assert.equal(await editor.locator(`.graph-node[data-node="${selected}"]`).count(),0);
@@ -654,12 +753,18 @@ with store.db() as db:
       builds.push(route.request().postDataJSON());
       return route.fulfill({json:{id:99}});
     }
-    return route.fulfill({json:builds.length?[{id:99,kind:"build",state:"running",data:{stage:"import",progress:5}}]:[]});
+    return route.fulfill({json:builds.length?[{id:99,kind:"build",state:"running",
+      data:{stage:"import",progress:5,checked:4,total:126,activity:"Benchmark entry 124"}}]:[]});
   });
   await editor.locator(".jump.next").click();
-  await editor.locator("#job.assembling:visible").waitFor();
-  assert.deepEqual(builds,[{kind:"build",project:2}]);
+  await editor.locator("#review-form").getByText(/126 papers/).waitFor();
+  assert.equal(builds.length,0);
+  await editor.locator("#review-form [type=submit]").click();
   await editor.locator(".review-busy:visible").waitFor();
+  assert.deepEqual(builds,[{kind:"build",project:2}]);
+  assert.equal(await editor.locator("#job").isVisible(),false);
+  await editor.locator(".review-busy").getByText("Benchmark entry 124").waitFor();
+  assert.match(await editor.locator(".review-busy h2").textContent(),/4 \/ 126/);
   assert.equal(await editor.locator(".review-empty").isVisible(),false);
   await editor.unroute("**/api/jobs?*");
   await editor.goto(`${local}/?project=1#board`);
@@ -668,7 +773,7 @@ with store.db() as db:
   await editor.locator('select[name="language"]').selectOption("ru");
   await editor.getByRole("dialog").getByRole("button",{name:"Save",exact:true}).click();
   await editor.waitForFunction(()=>localStorage.getItem("review-sound")==="off");
-  await editor.getByRole("button",{name:"Добавить статью",exact:true}).click();
+  await editor.getByRole("button",{name:/Добавить вручную/}).click();
   await editor.locator('[name="identifier"]').fill("invalid publication identifier");
   await editor.locator('[name="title"]').fill("Invalid citation");
   await editor.getByRole("dialog").getByRole("button",{name:"Добавить статью",exact:true}).click();

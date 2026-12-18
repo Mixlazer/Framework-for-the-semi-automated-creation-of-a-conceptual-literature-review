@@ -1,14 +1,26 @@
-import {Problem,corpus,locate,localized,putLinks,putPaper,readProject,saveSource,sourceOf,string,updateProject} from "./data.mjs";
-import {auditReview,claimsFrom,groundedAnswer,items,modelRank,rank,retrieval,reviewFrom,selectBlocks} from "./knowledge.mjs";
+import {Problem,corpus,ids,locate,localized,putLinks,putPaper,readProject,saveSource,sourceOf,string,updateProject} from "./data.mjs";
+import {auditReview,claimsFrom,groundedAnswer,items,modelRank,rank,retrieval,reviewFrom,selectBlocks,tokens} from "./knowledge.mjs";
+import {auditPayload,conciseClaim,mergeReviews,synthesisGroups,termIndex,termLabels} from "./knowledge.mjs";
 import {argumentProfiles} from "./ontology.mjs";
 import {generate} from "./model.mjs";
 import {importHtml,lookup,neighbors} from "./scholar.mjs";
 
 const SUPPORTED = new Set(["discover","research","build","answer","import"]);
-const REVIEW_LIMIT = 12;
+const targets = {title:3,topic:5,similar:1};
+const titleKey = title => title.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
+const discoveryKeys = paper => [...ids(paper),"title:"+titleKey(paper.title)];
+function titleMatches(papers,query) {
+  const name=titleKey(query), words=[...new Set(tokens(name))];
+  const exact=name && papers.find(p=>titleKey(p.title)===name);
+  if (exact) return [exact];
+  return papers.filter(p=>{
+    const title=titleKey(p.title), terms=new Set(tokens(title));
+    return name && (` ${title} `.includes(` ${name} `) ||
+      (words.length && words.filter(word=>terms.has(word)).length/words.length>=.75));
+  });
+}
 const STEP_LEASE_MS = 44_000;
 const emptyRoute = {provider:"builtin"};
-const show = (step,stage,progress) => ({step,public:{stage,progress}});
 
 export async function enqueue(env,owner,id,kind,body) {
   if (!SUPPORTED.has(kind)) throw new Problem("Unknown job");
@@ -17,6 +29,16 @@ export async function enqueue(env,owner,id,kind,body) {
   const search = config.settings.search||emptyRoute, verify = config.settings.verify||emptyRoute;
   const initialStage=["research","discover"].includes(kind)&&search.provider!=="builtin"?"plan":"queued";
   const work = {stage:"init",config,query:string(body.query||body.q,400),seed:string(body.seed,300),paper:string(body.paper,300)};
+  if (body.intent) {
+    if (kind!=="discover" || !Object.hasOwn(targets,body.intent)) throw new Problem("Invalid search");
+    work.intent=body.intent;
+    if (work.intent==="title" && !work.query) throw new Problem("Enter a paper title");
+    if (work.intent==="similar") {
+      work.query=locate(state,work.seed).title;
+      work.automatic=body.automatic===true;
+    } else work.seed="";
+    if (work.intent==="topic") work.query="";
+  }
   if (work.seed) locate(state,work.seed);
   if (kind==="import") locate(state,work.paper);
   if (["build","answer"].includes(kind) && (verify.provider==="builtin"||!verify.model)) {
@@ -26,14 +48,34 @@ export async function enqueue(env,owner,id,kind,body) {
   if (kind==="answer"&&!work.query) throw new Problem("Enter a question");
   const row=await env.DB.prepare(
     "INSERT OR IGNORE INTO workspace_job(project,kind,status,data,work) VALUES(?,?,'queued',?,?) RETURNING id"
-  ).bind(config.id,kind,JSON.stringify({stage:initialStage,progress:0}),JSON.stringify(work)).first();
+  ).bind(config.id,kind,JSON.stringify({stage:initialStage,progress:0,intent:work.intent}),JSON.stringify(work)).first();
   if (!row) throw new Problem("A job is already active for this project",409);
   return row.id;
 }
 
 export async function listJobs(db,id) {
   const result=await db.prepare("SELECT id,kind,status AS state,data FROM workspace_job WHERE project=? ORDER BY id DESC LIMIT 20").bind(id).all();
-  return result.results.map(row=>({...row,data:JSON.parse(row.data)}));
+  return result.results.map(row=>{
+    const data=JSON.parse(row.data);
+    return {...row,data,state:data.cancelled?"cancelled":row.state};
+  });
+}
+
+export async function scheduleSimilar(env,owner,id) {
+  const {state}=await readProject(env.DB,owner,id);
+  const seed=state.pendingSimilar?.find(key=>locate(state,key).status==="external");
+  if (!seed) return;
+  let job;
+  try {
+    job=await enqueue(env,owner,id,"discover",{intent:"similar",seed,automatic:true});
+  } catch (error) {
+    if (error.status===409) return; // Finish the active job before processing another swipe.
+    throw error;
+  }
+  await updateProject(env.DB,owner,id,draft=>{
+    draft.pendingSimilar=draft.pendingSimilar.filter(key=>key!==seed);
+  });
+  return job;
 }
 
 function metadata(candidates) {
@@ -41,7 +83,11 @@ function metadata(candidates) {
 }
 
 async function discovery(env,owner,id,kind,work) {
-  const {config,stage,query} = work, lang=config.language, question=localized(config,"question");
+  const {config,stage,query,intent} = work, lang=config.language;
+  const question=intent==="similar" || intent==="title"?query:localized(config,"question");
+  if (work.automatic && locate((await readProject(env.DB,owner,id)).state,work.seed).status!=="external") {
+    return {done:true,public:{cancelled:true}};
+  }
   const search=config.settings.search||emptyRoute;
   const output=(step,stage,progress)=>({step,public:{stage,progress,added:work.added||0,modelIssue:work.modelIssue}});
   const modelFailure=(stage,error)=>{
@@ -52,6 +98,8 @@ async function discovery(env,owner,id,kind,work) {
   if (stage==="init") {
     const {state}=await readProject(env.DB,owner,id);
     work.seeds=work.seed?[locate(state,work.seed)]:state.papers.filter(p=>p.status==="include").slice(0,2);
+    if (intent==="title") work.seeds=[];
+    if (intent) work.exclude=state.papers.flatMap(discoveryKeys);
     work.baseline=state.papers.map(p=>p.id);
     work.published=[];
     let planned=[];
@@ -62,15 +110,30 @@ async function discovery(env,owner,id,kind,work) {
       } catch (error) { modelFailure("plan",error); }
     }
     work.queries=[...new Set([query,...planned].filter(Boolean))].slice(0,3);
-    if (!work.queries.length) work.queries=[work.seeds[0]?.title||question];
+    if (!work.queries.length) work.queries=[intent==="topic"?question:work.seeds[0]?.title||question];
     return output("metadata","catalogs",18);
   }
   const keywords=question+" "+work.queries.join(" ");
+  const rankHits=(papers,linked=[])=>{
+    if (!intent) return rank(papers,keywords,linked);
+    const excluded=new Set(work.exclude);
+    const candidates=papers.filter(p=>!discoveryKeys(p).some(key=>excluded.has(key)));
+    if (intent==="title") return titleMatches(candidates,query);
+    return rank(candidates,keywords);
+  };
   const publish=async (cap,withLinks=false)=>{
     const published=new Set(work.published||[]), baseline=new Set(work.baseline||[]);
     const {added,links}=await updateProject(env.DB,owner,id,state=>{
       const added=new Set(published), aliases=new Map(state.papers.map(p=>[p.id,p.id]));
+      if (work.automatic && locate(state,work.seed).status!=="external") return {added:[],links:0};
+      const excluded=new Set(intent?state.papers.flatMap(discoveryKeys):[]);
       for (const paper of work.candidates) {
+        if (intent) {
+          if (added.size>=cap) break;
+          const keys=discoveryKeys(paper);
+          if (keys.some(key=>excluded.has(key))) continue;
+          for (const key of keys) excluded.add(key);
+        }
         if (state.papers.length>=400 || (added.size>=cap && !aliases.has(paper.id))) continue;
         const key=putPaper(state,paper);
         aliases.set(paper.id,key);
@@ -86,8 +149,8 @@ async function discovery(env,owner,id,kind,work) {
     const found=await lookup(work.queries,env);
     work.edges=[];
     work.warnings=found.warnings;
-    work.candidates=rank(found.papers,keywords).slice(0,35);
-    await publish(work.seed?0:10);
+    work.candidates=rankHits(found.papers).slice(0,35);
+    if (!intent) await publish(work.seed?0:10);
     if (work.seeds.length) return output("references","references",42);
     if (!work.candidates.length&&work.warnings.length) throw new Problem("No scholarly catalog returned candidates",502);
     return kind==="research"&&work.candidates.length?output("expand","follow",57):output("ranking","rank",82);
@@ -100,9 +163,9 @@ async function discovery(env,owner,id,kind,work) {
     work.warnings=[...new Set([...work.warnings,...more.warnings])];
     const byId=new Map([...more.papers,...work.candidates].map(p=>[p.id,p]));
     const linked=work.seed?work.edges.flatMap(e=>[e.source,e.target]):[];
-    work.candidates=rank([...byId.values()],keywords,linked).slice(0,38);
+    work.candidates=rankHits([...byId.values()],linked).slice(0,38);
     if (!work.candidates.length&&work.warnings.length) throw new Problem("No scholarly catalog returned candidates",502);
-    await publish(stage==="references"?13:16);
+    if (!intent) await publish(stage==="references"?13:16);
     if (stage==="references"&&kind==="research"&&work.candidates.length) return output("expand","follow",57);
     return output("ranking","rank",82);
   }
@@ -116,7 +179,8 @@ async function discovery(env,owner,id,kind,work) {
     }
     return output("save","saveResults",95);
   }
-  const links=await publish(30,true);
+  if (intent==="title") work.candidates=titleMatches(work.candidates,query);
+  const links=await publish(targets[intent]||30,true);
   return {public:{added:work.added,links,warnings:work.warnings,modelIssue:work.modelIssue,progress:100},done:true};
 }
 
@@ -124,12 +188,25 @@ async function analysisBuild(env,owner,id,work) {
   const {config,stage}=work, lang=config.language, question=localized(config,"question");
   const verify=config.settings.verify, search=config.settings.search?.provider==="api"?config.settings.search:verify;
   const read=await readProject(env.DB,owner,id);
+  const detail=(step,stage,progress,checked,total,activity="")=>({step,public:{stage,progress,checked,total,activity}});
+  const title=paper=>read.state.papers.find(p=>p.id===paper)?.title;
+  const reading=()=>detail("reading","extract",5+Math.round(work.cursor/work.ids.length*44),
+    work.cursor,work.ids.length,title(work.ids[work.cursor]));
+  const verifying=()=>detail("verify","verify",50+Math.round(work.cursor/work.claims.length*17),
+    Math.ceil(work.cursor/7),Math.ceil(work.claims.length/7),title(work.claims[work.cursor]?.paper));
+  const writing=()=>{
+    const batch=work.groups[work.cursor]||[];
+    return detail("synthesize","synthesize",68+Math.round(work.cursor/work.groups.length*19),
+      work.cursor,work.groups.length,termIndex(batch).keys().next().value||title(batch[0]?.paper));
+  };
+  const checking=()=>detail("audit","audit",88+Math.round(work.cursor/work.drafts.length*10),
+    work.cursor,work.drafts.length,work.drafts[work.cursor]?.concepts[0]?.title);
   if (stage==="init") {
     const eligible=read.state.papers.filter(p=>corpus.has(p.status)).sort((a,b)=>Number(a.status==="external")-Number(b.status==="external"));
     if (!eligible.some(p=>p.status==="include")) throw new Problem("Include at least one paper before building a review");
-    Object.assign(work,{ids:eligible.slice(0,REVIEW_LIMIT).map(p=>p.id),revision:read.state.project.revision,
-      cursor:0,claims:[],notes:[],omitted:eligible.slice(REVIEW_LIMIT).map(p=>p.id),warnings:[],inspected:[]});
-    return show("reading","extract",5);
+    Object.assign(work,{ids:eligible.map(p=>p.id),revision:read.state.project.revision,
+      cursor:0,claims:[],notes:[],omitted:[],warnings:[],inspected:[]});
+    return reading();
   }
   if (read.state.project.revision!==work.revision) throw new Problem("The corpus changed during generation. Build it again.",409);
   if (stage==="reading") {
@@ -137,7 +214,7 @@ async function analysisBuild(env,owner,id,work) {
       if (!work.claims.length) throw new Problem("No claims could be linked to verbatim source text. Import sources or paste excerpts.",409);
       work.cursor=0;
       work.accepted=[];
-      return show("verify","verify",61);
+      return verifying();
     }
     const p=locate(read.state,work.ids[work.cursor++]);
     let source=await sourceOf(env.DB,id,p);
@@ -159,38 +236,59 @@ async function analysisBuild(env,owner,id,work) {
       work.claims.push(...claimsFrom(raw,p,{...source,blocks}));
       work.inspected.push(p.id);
     }
-    return show("reading","extract",5+Math.round(work.cursor/work.ids.length*54));
+    return reading();
   }
   if (stage==="verify") {
     const batch=work.claims.slice(work.cursor,work.cursor+7);
     if (!batch.length) {
       if (!work.accepted.length) throw new Problem("The verification model did not support any extracted claim",502);
+      work.groups=synthesisGroups(work.accepted);
+      work.coverage={extracted:work.claims.length,supported:work.accepted.length,
+        papers:new Set(work.accepted.map(c=>c.paper)).size,proposed:0};
+      work.drafts=[];
+      work.cursor=0;
+      delete work.accepted;
       delete work.claims;
-      return show("synthesize","synthesize",83);
+      return writing();
     }
     const raw=await generate(verify,env,lang,"verify",{claims:batch});
     const verdicts=new Map(items(raw,"verdicts").map(v=>[v.id,v]));
     for (const {sourceText:_,...claim} of batch) {
       const row=verdicts.get(claim.id), status=["supported","uncertain","rejected"].includes(row?.status)?row.status:"uncertain";
+      claim.terms=termLabels(row).filter(t=>claim.terms?.includes(t));
       (status==="supported"?work.accepted:work.notes).push({...claim,status,reason:string(row?.reason,440)});
     }
     work.cursor+=batch.length;
-    return show("verify","verify",61+Math.round(work.cursor/work.claims.length*19));
+    return verifying();
   }
   if (stage==="synthesize") {
-    const raw=await generate(verify,env,lang,"synthesize",{question,claims:work.accepted,argumentProfiles:argumentProfiles(work.accepted)});
-    work.review=reviewFrom(raw,work.accepted,config);
-    delete work.accepted;
-    return show("audit","audit",93);
+    const batch=work.groups[work.cursor++];
+    const raw=await generate(verify,env,lang,"synthesize",{question,claims:batch.map(conciseClaim),
+      termIndex:Object.fromEntries(termIndex(batch)),argumentProfiles:argumentProfiles(batch)});
+    const draft=reviewFrom(raw,batch,config,true);
+    if (draft.concepts.length) {
+      work.coverage.proposed+=draft.concepts.length;
+      work.drafts.push(draft);
+    }
+    if (work.cursor<work.groups.length) return writing();
+    if (!work.drafts.length) throw new Problem("No evidence-linked concepts were returned",502);
+    work.cursor=0;
+    return checking();
   }
-  const raw=await generate(verify,env,lang,"audit",{concepts:work.review.concepts,edges:work.review.edges,
-    types:work.review.types||[],intro:work.review.intro});
-  const result=auditReview(work.review,raw);
+  const draft=work.drafts[work.cursor];
+  const raw=await generate(verify,env,lang,"audit",auditPayload(draft));
+  work.drafts[work.cursor++]=auditReview(draft,raw,true);
+  if (work.cursor<work.drafts.length) return checking();
+  const result=mergeReviews(work.drafts,config);
+  const cited=new Set(result.concepts.flatMap(c=>c.evidence.map(e=>e.id)));
+  result.termIndex=Object.fromEntries(termIndex(work.groups.flat()));
+  result.supporting=work.groups.flat().filter(c=>!cited.has(c.id));
+  result.coverage={...work.coverage,cited:cited.size};
   await updateProject(env.DB,owner,id,state=>{
     if (state.project.revision!==work.revision) throw new Problem("The corpus changed during generation. Build it again.",409);
     state.reviews[lang]={...result,notes:work.notes,origin:"model",revision:work.revision,omitted:work.omitted,inspected:work.inspected};
   });
-  return {done:true,public:{concepts:result.concepts.length,typedRelations:result.edges.filter(edge=>edge.predicate).length,
+  return {done:true,public:{concepts:result.concepts.length,coverage:result.coverage,typedRelations:result.edges.filter(edge=>edge.predicate).length,
     omitted:work.omitted.length,language:lang,sourceWarnings:work.warnings,progress:100}};
 }
 
@@ -228,10 +326,12 @@ export async function tick(env,owner,id) {
     await env.DB.prepare(`UPDATE workspace_job SET status=?,data=?,work=?,lease_until=0,lease_key=NULL
        WHERE id=? AND lease_key=?`).bind(result.done?"done":"running",JSON.stringify(result.public),
       result.done?"{}":JSON.stringify(work),job.id,key).run();
+    if (!result.done) return;
   } catch (error) {
     if (!(error instanceof Problem)) console.error("review-job",job.kind,error);
     const message=error instanceof Problem?error.message:"The research step failed";
     await env.DB.prepare(`UPDATE workspace_job SET status='failed',data=?,work='{}',lease_until=0,lease_key=NULL
         WHERE id=? AND lease_key=?`).bind(JSON.stringify({...prior,message}),job.id,key).run();
   }
+  await scheduleSimilar(env,owner,id);
 }

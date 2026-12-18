@@ -149,7 +149,32 @@ export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-
     </div>`;
 }
 
-export function bindGallery(card,p,lang,project,api,announce) {
+function openFigures(items,selected,tr) {
+  const box=document.createElement("dialog");
+  box.className="paper-zoom";
+  const title=tr("Рисунки из статьи","Original figures");
+  box.setAttribute("aria-label",title);
+  box.innerHTML=`<header><strong>${title}</strong><button class="icon-btn" type="button" aria-label="${tr("Закрыть","Close")}">${icon("cross",20)}</button></header>`;
+  box.querySelector("button").onclick=()=>box.close();
+  box.onclose=()=>box.remove();
+  for (const item of items) {
+    const figure=document.createElement("figure");
+    const link=document.createElement("a");
+    link.href=item.url;
+    link.rel="noopener noreferrer";
+    link.target="_blank";
+    link.textContent=tr("Рис. ","Fig. ")+item.number+" · arXiv ↗";
+    const caption=document.createElement("figcaption");
+    caption.append(link,"  ",item.caption);
+    figure.append(...item.nodes.map(node=>node.cloneNode()),caption);
+    box.append(figure);
+  }
+  document.body.append(box);
+  box.showModal();
+  if (selected) box.children[items.indexOf(selected)+1].scrollIntoView({block:"start"});
+}
+
+export function bindGallery(card,p,lang,project,api,announce,originals=false) {
   const tr=(ru,en)=>lang==="ru"?ru:en;
   const get=selector=>card.querySelector(selector);
   const details=get(".story-details"), more=get(".more"), main=get(".card-main"), photo=get(".photo");
@@ -165,6 +190,46 @@ export function bindGallery(card,p,lang,project,api,announce) {
   let sourceKind="", partial=false, moved=false;
   const image=get(".photo img"), diagram=get(".diagram"), status=get(".guide-status");
   const automatic=get('[data-generate="card"]'), photos=get('[data-generate="photos"]');
+  let figures=[];
+  const browse=document.createElement("button"), art=document.createElement("button");
+  browse.type=art.type="button";
+  browse.hidden=art.hidden=true;
+  art.className="original-art";
+  get(".folio span").after(browse);
+  photo.after(art);
+  browse.onclick=()=>openFigures(figures,null,tr);
+  function showOriginal(figure) {
+    art.hidden=!figure;
+    photo.hidden=!!figure;
+    main.classList.toggle("has-original",!!figure);
+    if (!figure) return;
+    const label=tr("Рис. ","Fig. ")+figure.number;
+    art.setAttribute("aria-label",tr("Увеличить рисунок ","Enlarge figure ")+figure.number);
+    const badge=document.createElement("span");
+    badge.innerHTML=icon("search",16);
+    badge.prepend(label);
+    art.replaceChildren(...figure.nodes,badge);
+    art.onclick=()=>openFigures(figures,figure,tr);
+  }
+  async function loadFigures() {
+    const data=await api("figures",null,{project,paper:p.id});
+    for (const item of data.figures) {
+      if (!card.isConnected) return;
+      const nodes=item.images.map(src=>{
+        const img=new Image();
+        img.alt=item.caption;
+        img.draggable=false;
+        img.src=src;
+        return img;
+      });
+      try { await Promise.all(nodes.map(img=>img.decode())); } catch { continue; }
+      figures.push({...item,nodes});
+    }
+    if (!card.isConnected || !figures.length) return;
+    browse.textContent=tr("Рисунки","Figures")+" · "+figures.length;
+    browse.hidden=false;
+    show(index);
+  }
   function drawLabels(kind,labels,notes) {
     diagram.dataset.kind=kind;
     diagram.classList.toggle("annotated",!!notes);
@@ -187,6 +252,9 @@ export function bindGallery(card,p,lang,project,api,announce) {
     get(".slide-count").textContent=(index+1)+" / "+slides.length;
     for (const [i,line] of [...get(".headline").children].entries()) line.setAttribute("aria-hidden",String(i!==index));
     const plan=plans[index];
+    const original=!custom && index>0 && figures.find(f=>f.number===plan?.figure &&
+      f.caption.toLowerCase().includes(plan.quote.toLowerCase()));
+    showOriginal(original);
     const cover=index===0 && !partial && (!plan?.section || plan.section==="question");
     const section=plan?.section || (index===slides.length-1 ? "takeaway" :
       ({compare:"comparison",flow:"method",cycle:"method",group:"context"}[plan?.diagram] || "result"));
@@ -262,6 +330,7 @@ export function bindGallery(card,p,lang,project,api,announce) {
     show(index);
   }
   update();
+  if (originals && p.arxiv) loadFigures().catch(()=>{}); // Offline reading retains verified diagrams.
   more.onclick=()=>{
     details.hidden=!details.hidden;
     get(".caption").hidden=details.hidden || !get(".caption").textContent;
@@ -286,18 +355,25 @@ export function bindGallery(card,p,lang,project,api,announce) {
     move(index+(event.key==="ArrowLeft"?-1:1));
   };
   let start;
-  photo.onpointerdown=e=>{
+  let swiped=false;
+  art.addEventListener("click",event=>{
+    if (swiped && event.detail) event.stopImmediatePropagation();
+  },true);
+  art.onpointerdown=photo.onpointerdown=e=>{
     if (!e.isPrimary || e.button!==0) return;
     start={x:e.clientX,y:e.clientY,id:e.pointerId};
-    photo.setPointerCapture(e.pointerId);
+    swiped=false;
+    e.currentTarget.setPointerCapture(e.pointerId);
   };
   card.onpointercancel=()=>{start=null;};
   card.onpointerup=e=>{
     if (start?.id!==e.pointerId) return;
     const dx=e.clientX-start.x,dy=e.clientY-start.y;
     start=null;
-    if (Math.abs(dx)>Math.max(25,Math.abs(dy))) move(index+(dx<0?1:-1));
-    else if (Math.hypot(dx,dy)<6) move(index+(e.clientX<photo.getBoundingClientRect().left+photo.clientWidth/2?-1:1));
+    if (Math.abs(dx)>Math.max(25,Math.abs(dy))) {
+      swiped=true;
+      move(index+(dx<0?1:-1));
+    } else if (photo.contains(e.target) && Math.hypot(dx,dy)<6) move(index+(e.clientX<photo.getBoundingClientRect().left+photo.clientWidth/2?-1:1));
   };
 
   const buttons=card.querySelectorAll("[data-generate]");

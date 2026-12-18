@@ -1,7 +1,7 @@
 import assets from "virtual:assets";
 import {Problem,activeReview,blocksFrom,createProject,decide,idOf,locate,projects,putPaper,readProject,
   saveSource,sourceOf,string,undo,updateProject,urlOf} from "./data.mjs";
-import {enqueue,listJobs,tick} from "./jobs.mjs";
+import {enqueue,listJobs,scheduleSimilar,tick} from "./jobs.mjs";
 import {markdown,retrieval} from "./knowledge.mjs";
 import prompts from "../examples/cards.json" with {type:"json"};
 import {fetchText} from "./scholar.mjs";
@@ -138,9 +138,29 @@ async function postApi(env,ctx,owner,path,body) {
       });
       return ok();
     }
-    case "/api/decision":
-      await updateProject(env.DB,owner,id,draft=>decide(draft,string(body.paper,300),body.status,string(body.note,2500)));
-      return ok();
+    case "/api/decision": {
+      const seed=string(body.paper,300);
+      const similar=await updateProject(env.DB,owner,id,draft=>{
+        const previous=locate(draft,seed).status;
+        decide(draft,seed,body.status,string(body.note,2500));
+        if (body.status!=="external" || previous===body.status || body.findSimilar!==true) return false;
+        draft.pendingSimilar=[...new Set([...(draft.pendingSimilar||[]),seed])];
+        return true;
+      });
+      if (!similar) return ok();
+      const searchJob=await scheduleSimilar(env,owner,id);
+      if (searchJob) ctx.waitUntil(tick(env,owner,id));
+      return json({ok:true,searchJob,searchPending:!searchJob});
+    }
+    case "/api/cancel-search": {
+      const result=await env.DB.prepare(`UPDATE workspace_job SET status='failed',
+        data=json_set(data,'$.cancelled',1),work='{}',lease_key=NULL,lease_until=0
+        WHERE id=? AND project=? AND kind='discover' AND status IN ('queued','running')
+        AND json_extract(data,'$.intent') IS NOT NULL AND json_extract(data,'$.stage')!='saveResults'`)
+        .bind(idOf(body.job),id).run();
+      if (result.meta.changes) await scheduleSimilar(env,owner,id);
+      return json({cancelled:result.meta.changes===1});
+    }
     case "/api/undo":
       await updateProject(env.DB,owner,id,undo);
       return ok();

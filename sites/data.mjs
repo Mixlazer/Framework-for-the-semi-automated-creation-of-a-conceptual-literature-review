@@ -68,7 +68,7 @@ export function locate(state, id) {
   return paper;
 }
 
-function ids(item) {
+export function ids(item) {
   return [...new Set([item.id,item.doi?.toLowerCase(),item.arxiv?.replace(/v\d+$/i,""),item.openalex,item.s2].filter(Boolean))];
 }
 

@@ -475,6 +475,38 @@ def extract_catalog(raw, provider):
     return names(candidates)
 
 
+def cached_codex_models():
+    """Preview only public model metadata while the CLI refreshes its account catalog."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    labels, efforts = {}, {}
+    try:
+        with (home / "models_cache.json").open("rb") as stream:
+            data = json.loads(stream.read(8_000_000))
+    except (OSError, ValueError, RecursionError):
+        data = {}
+    rows = data.get("models") if isinstance(data, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        if not isinstance(row, dict) or row.get("visibility") != "list" or row.get("hidden"):
+            continue
+        model = row.get("slug")
+        if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
+            continue
+        name = row.get("display_name")
+        labels[model] = name.strip()[:120] if isinstance(name, str) and name.strip() else model
+        levels = row.get("supported_reasoning_levels")
+        if isinstance(levels, list):
+            efforts[model] = list(
+                dict.fromkeys(
+                    item["effort"]
+                    for item in levels
+                    if isinstance(item, dict)
+                    and isinstance(item.get("effort"), str)
+                    and item["effort"] in REASONING_EFFORTS
+                )
+            )
+    return {"mode": "cached", "models": list(labels), "modelLabels": labels, "reasoningEfforts": efforts}
+
+
 def codex_status(agent, cwd, env, *, details):
     queue = Queue()
 

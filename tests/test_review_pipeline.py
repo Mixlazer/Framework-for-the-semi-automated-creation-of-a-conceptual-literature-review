@@ -72,8 +72,10 @@ class PipelineTests(unittest.TestCase):
         caller = get_ident()
         stages = []
 
-        def progress(stage, percent):
+        def progress(stage, percent, **details):
             self.assertEqual(get_ident(), caller)
+            self.assertTrue(details["activity"])
+            self.assertLessEqual(details["checked"], details["total"])
             stages.append((stage, percent))
 
         def generate(_route, instruction, data, _lang, *, cwd):

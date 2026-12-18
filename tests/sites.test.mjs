@@ -177,6 +177,33 @@ try {
     assert.ok(result.citations.every(r=>a.papers.some(p=>p.id===r.paper)));
   });
 
+  await test("reviews all 14 papers without conflating the term index with audited definitions",async()=>{
+    const verify={provider:"api",model:"audit",baseUrl:"https://models.fixture.test/v1",keyEnv:"REVIEW_FIXTURE_API_KEY"};
+    const {id:project}=await post("projects",{language:"en",title:"Verified measurement",verify});
+    for (let i=0;i<14;i++) {
+      const url="https://example.test/term-"+i;
+      const {id:paper}=await post("papers",{project,title:"Study "+i,identifier:url});
+      await post("source",{project,paper,text:quote,url});
+      await post("decision",{project,paper,status:"include"});
+    }
+    const {id}=await post("jobs",{project,kind:"build"});
+    const job=await waitJob(project,id);
+    assert.equal(job.state,"done",JSON.stringify(job));
+    const {review}=await state(project);
+    assert.equal(review.inspected.length,14);
+    assert.equal(review.coverage.supported,14);
+    assert.equal(review.termIndex.experiment.length,14);
+    assert.equal(review.termIndex.evidence.length,14);
+    assert.equal(review.concepts.length,2);
+    assert.equal(review.supporting.length,12);
+    assert.equal(review.edges.length,1);
+    assert.equal(review.edges[0].claims.length,2);
+    const exported=await (await request("/api/export?project="+project)).text();
+    assert.match(exported,/## Terms in verified claims/);
+    assert.match(exported,/## Verified evidence outside definitions/);
+    assert.match(exported,/Study 13/);
+  });
+
   await test("runs new-topic discovery, literature expansion, evidence verification, audit and export in D1",async()=>{
     const search={provider:"api",model:"find",baseUrl:"https://models.fixture.test/v1",keyEnv:"REVIEW_FIXTURE_API_KEY"};
     const verify={...search,model:"audit"};
@@ -228,6 +255,30 @@ try {
     await post("decision",{project,paper:first,status:"exclude"});
     assert.equal((await state(project)).review.stale,true);
     assert.equal((await data("/api/search?project="+project+"&q=evidence")).citations.length,0);
+  });
+
+  await test("filters focused title matches, skips known records and follows external papers once",async()=>{
+    const {id:project}=await post("projects",{language:"en",title:"Evidence"});
+    const search=async(intent,query)=>{
+      const {id}=await post("jobs",{project,kind:"discover",intent,query});
+      const job=await waitJob(project,id);
+      assert.equal(job.state,"done",JSON.stringify(job));
+      return job.data.added;
+    };
+    assert.equal(await search("title","Molecular chemistry"),0);
+    assert.equal(await search("title","Debate"),1);
+    assert.equal(await search("topic"),0);
+    const paper="arxiv:2305.14325";
+    const decision={project,paper,status:"external",findSimilar:true};
+    const {searchJob}=await post("decision",decision);
+    assert.ok(searchJob);
+    assert.equal((await post("decision",{...decision,note:"Updated"})).searchJob,undefined);
+    const completed=await waitJob(project,searchJob);
+    assert.equal(completed.data.added,1,JSON.stringify(completed));
+    assert.deepEqual((await state(project)).papers.map(p=>p.status),["external","inbox"]);
+    const next=await post("jobs",{project,kind:"discover",intent:"topic"});
+    assert.ok((await post("cancel-search",{project,job:next.id})).cancelled);
+    assert.equal((await data("/api/jobs?project="+project))[0].state,"cancelled");
   });
 
   await test("rejects entity declarations, fabricated quotations, invalid citations and untrusted endpoints",async()=>{

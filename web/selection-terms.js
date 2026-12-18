@@ -85,6 +85,47 @@ export function selectionTermGraph(papers, language) {
   return {nodes,edges:[...links.values()]};
 }
 
+// A title or alias must identify exactly one reviewed concept before a term
+// can share its node. Keep mention evidence independent of reviewed claims.
+export function conceptMap(concepts, relations, terms, layer="all") {
+  const aliases = new Map(), ids = new Map();
+  const nodes = new Map(concepts.map(concept=>[concept.id,{...concept,sources:[]}]));
+  const normalize = value=>keyOf(value).trim().replace(/\s+/gu," ");
+  for (const concept of concepts) {
+    for (const label of [concept.title,...(concept.aliases||[])]) {
+      const key = normalize(label);
+      aliases.set(key,aliases.has(key) && aliases.get(key)!==concept.id ? null : concept.id);
+    }
+  }
+  for (const term of terms.nodes) {
+    const id = aliases.get(normalize(term.title)) || "mention:"+term.id;
+    ids.set(term.id,id);
+    if (!nodes.has(id)) nodes.set(id,{...term,id,sources:[]});
+    const node = nodes.get(id);
+    node.termId ??= term.id;
+    node.termTitle ??= term.title;
+    for (const source of term.sources) {
+      if (!node.sources.some(s=>s.paper===source.paper)) node.sources.push(source);
+    }
+  }
+  const visible = [...nodes.values()].filter(n=>layer==="review" ? n.definition : layer==="mentions" ? n.sources.length : true)
+    .map(n=>layer==="mentions" ? {id:n.id,title:n.termTitle,sources:n.sources,termId:n.termId} : n);
+  const links = new Map();
+  if (layer!=="mentions") for (const edge of relations) {
+    const key = JSON.stringify([edge.source,edge.target]), previous = links.get(key);
+    links.set(key,previous ? {...previous,label:previous.label+" · "+edge.label} : edge);
+  }
+  if (layer!=="review") for (const edge of terms.edges) {
+    const source=ids.get(edge.source), target=ids.get(edge.target);
+    if (source===target) continue;
+    const key = "mention:"+JSON.stringify([source,target].sort());
+    const sources = nodes.get(source).sources, targets = nodes.get(target).sources;
+    const papers = sources.filter(s=>targets.some(t=>t.paper===s.paper)).map(s=>s.paper);
+    links.set(key,{source,target,kind:"related",count:papers.length,papers});
+  }
+  return {nodes:visible,edges:[...links.values()],ids};
+}
+
 // Shared phrases describe topical similarity only, never a citation.
 export function publicationLinks(nodes, links, language) {
   const ids = new Set(nodes.map(p => p.id));

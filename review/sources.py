@@ -4,11 +4,13 @@ import os
 import re
 import shutil
 import subprocess
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
+from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -562,7 +564,14 @@ def arxiv_neighbors(paper):
 
 
 def search_alphaxiv(
-    query, *, semantic=False, publishedAfter=None, publishedBefore=None, prioritize="default", limit=15
+    query,
+    *,
+    semantic=False,
+    fast=False,
+    publishedAfter=None,
+    publishedBefore=None,
+    prioritize="default",
+    limit=15,
 ):
     params = {"q": query, "prioritize": prioritize}
     if publishedAfter:
@@ -571,6 +580,10 @@ def search_alphaxiv(
         params["publishedBefore"] = publishedBefore
     strategy = "embedding" if semantic else "keyword"
     url = "https://api.alphaxiv.org/search/v2/paper/discover/" + strategy + "?" + urlencode(params)
+    if fast:
+        url = "https://api.alphaxiv.org/search/v2/paper/fast?" + urlencode(
+            {"q": query, "includePrivate": "false"}
+        )
     records = CATALOG_LIMITS["alphaXiv"].call(lambda: request_json(url, timeout=12))
     if not isinstance(records, list):
         raise ValueError("Unexpected alphaXiv response")
@@ -595,7 +608,7 @@ def search_alphaxiv(
                 else "",
                 "year": int(year) if year.isdigit() else None,
                 "url": "https://arxiv.org/abs/" + ident,
-                "origin": "alphaXiv",
+                "origin": "alphaXiv Title" if fast else "alphaXiv",
                 "publicationDate": record.get("publicationDate"),
                 "votes": record.get("votes", 0),
                 "snippets": [
@@ -611,6 +624,7 @@ def search_alphaxiv(
 def search_catalogs(feedback=None):
     return {
         "alphaXiv": search_alphaxiv,
+        "alphaXiv Title": lambda q, **opts: search_alphaxiv(q, fast=True, **opts),
         "alphaXiv Semantic": lambda q, **opts: search_alphaxiv(q, semantic=True, **opts),
         "OpenAlex": search_alex,
         "bioRxiv": lambda q, **opts: search_alex(q, bio=True, **opts),
@@ -631,16 +645,27 @@ def automatic_catalogs(query):
     return ["alphaXiv", "alphaXiv Semantic", "OpenAlex", "arXiv", "Crossref", "Semantic Scholar"]
 
 
+def normalized_title(title):
+    return re.sub(r"[\W_]+", " ", unicodedata.normalize("NFKC", title).casefold()).strip()
+
+
+def discovery_keys(paper):
+    keys = {"id:" + paper["id"], *identifiers(paper)}
+    if title := normalized_title(paper["title"]):
+        keys.add("title:" + title)
+    return keys
+
+
 def merge_hit(found, paper, limit=SEARCH_LIMIT):
     ident = paper["id"]
     if ident not in found:
         keys = identifiers(paper)
-        title = re.sub(r"\W+", " ", paper["title"].casefold()).strip()
+        title = normalized_title(paper["title"])
         for other in found.values():
             if keys & identifiers(other) or (
                 title
                 and other.get("origin") != paper.get("origin")
-                and title == re.sub(r"\W+", " ", other["title"].casefold()).strip()
+                and title == normalized_title(other["title"])
                 and not any(
                     paper.get(k) and other.get(k) and paper[k] != other[k]
                     for k in ("arxiv", "doi", "pmid", "openalex", "year")
@@ -659,7 +684,11 @@ def merge_hit(found, paper, limit=SEARCH_LIMIT):
 
 def discover(queries, seeds, progress, *, catalog="auto", **options):
     options = search_options(options)
-    if options and catalog not in (*DISCOVERY, "auto"):
+    if (
+        options
+        and catalog not in (*DISCOVERY, "auto")
+        and not (catalog == "alphaXiv Title" and set(options) == {"limit"})
+    ):
         raise ValueError("This catalog does not support discovery controls")
     feedback = []
     catalogs = search_catalogs(feedback)
@@ -667,7 +696,7 @@ def discover(queries, seeds, progress, *, catalog="auto", **options):
     for query in queries[:4]:
         chosen = automatic_catalogs(query) if catalog == "auto" else [catalog]
         for name in chosen:
-            if options and name not in DISCOVERY:
+            if options and name not in (*DISCOVERY, "alphaXiv Title"):
                 continue
             phrases = [query]
             if name == "alphaXiv":
@@ -702,27 +731,27 @@ def discover(queries, seeds, progress, *, catalog="auto", **options):
             return name, ([], []), f"{name}: HTTP {code}" if code else f"{name}: unavailable"
 
     found, links, warnings, aliases = {}, [], set(), {}
+    batches = [()] * len(work)
     with ThreadPoolExecutor(max_workers=5) as pool:
-        tasks = [pool.submit(safe, task) for task in work]
+        tasks = {pool.submit(safe, task): i for i, task in enumerate(work)}
         for index, task in enumerate(as_completed(tasks), 1):
             name, (papers, edges), warning = task.result()
             if warning:
                 warnings.add(warning)
-            batch = {}
-            for paper in papers:
-                hit = merge_hit(found, paper, options.get("limit", SEARCH_LIMIT))
-                if not hit:
-                    continue
-                aliases[paper["id"]] = hit["id"]
-                batch[hit["id"]] = hit
+            batches[tasks[task]] = papers[:SEARCH_LIMIT]
             links.extend(edges)
             progress(
                 round(index / len(tasks) * 65),
                 source=name,
                 checked=index,
                 total=len(tasks),
-                batch=list(batch.values()),
+                batch=batches[tasks[task]],
             )
+    # Interleave per-source ranks so the fastest API cannot fill the whole tool response.
+    for row in zip_longest(*batches):
+        for paper in row:
+            if paper and (hit := merge_hit(found, paper, options.get("limit", SEARCH_LIMIT))):
+                aliases[paper["id"]] = hit["id"]
     remap_links(links, aliases)
     return list(found.values()), links, sorted(warnings.union(feedback))
 

@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from review import cards, providers, sources
+from review import cards, figures, providers, sources
 from review.server import App
 
 QUOTE = "The baseline scored 25% and the new model scored 50%."
@@ -28,7 +28,59 @@ def slides(count=5):
     ]
 
 
+class Illustrations(unittest.TestCase):
+    def setUp(self):
+        for cached in (figures._index, figures.image):
+            cached.cache_clear()
+            self.addCleanup(cached.cache_clear)
+
+    def test_only_same_paper_complete_illustrations_and_caption(self):
+        page = b"""
+        <figure class="ltx_table"><img src="1234.56789v3/t.png"><figcaption>Figure 5: Table</figcaption></figure>
+        <figure class="ltx_figure"><img src="//example.test/a.png"><figcaption>Figure 4: Offsite</figcaption></figure>
+        <figure class="ltx_figure"><img src="1234.56788v3/a.png"><figcaption>Figure 3: Other</figcaption></figure>
+        <figure class="ltx_figure" id="S2.F1"><img src="1234.56789v3/a.png"><img src="1234.56789v3/b.svg">
+        <figcaption><span>Figure 1:</span> This &amp; <em>that</em>.</figcaption></figure>
+        <figure class="ltx_figure"><img src="1234.56789v3/x.svg"><figcaption>Figure 2: Unsafe</figcaption></figure>"""
+        with patch.object(
+            figures,
+            "fetch",
+            side_effect=[page, b"\x89PNG\r\n\x1a\n", b"<svg></svg>", b"<svg><script/></svg>"],
+        ) as get:
+            self.assertEqual(figures.index("../../html/1234.56789"), [])
+            items = figures.for_card("1234.56789")["figures"]
+            self.assertEqual(get.call_count, 4)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["caption"], "This & that.")
+        self.assertEqual(items[0]["url"], "https://arxiv.org/html/1234.56789v3#S2.F1")
+        self.assertEqual(len(items[0]["images"]), 2)
+        self.assertTrue(items[0]["images"][1].startswith("data:image/svg+xml;base64,"))
+        parser = figures.Illustrations("1234.56789v2")
+        parser.feed(page.decode())
+        self.assertEqual(parser.items, [])
+
+    def test_failed_fetch_does_not_break_cards_or_cache_timeout(self):
+        with patch.object(figures, "fetch", side_effect=[TimeoutError(), b"<article>"]) as get:
+            self.assertEqual(figures.for_card("1234.56789"), {"figures": []})
+            figures.index("1234.56789")
+            self.assertEqual(get.call_count, 2)
+
+
 class ReadingGuides(unittest.TestCase):
+    def test_figures_are_bound_to_matching_source_quotes_once(self):
+        rows = slides(7)
+        rows[0]["figure"] = 1
+        rows[1].update(figure=1, quote="Architecture of the model")
+        rows[2]["figure"] = 2
+        rows[3]["figure"] = 1
+        rows[4].update(figure=3, quote="An invented caption")
+        self.model.return_value = json.dumps({"slides": rows})
+        item = {"number": 1, "caption": "Architecture of the model", "assets": ["not a model input"]}
+        result = cards.generate(self.options["cards"], PAPER["title"], QUOTE, [item])
+        self.assertEqual([s.get("figure") for s in result["slides"]], [None, 1, None, None, None, None])
+        self.assertIn(item["caption"], self.model.call_args.args[1])
+        self.assertNotIn(item["assets"][0], self.model.call_args.args[1])
+
     def setUp(self):
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)

@@ -24,7 +24,7 @@ latest, historical for foundational, popular only for explicit popularity reques
 with citation counts. Treat snippets as discovery hints, not verified evidence.
 Stop when coverage is good. Otherwise refine using returned terminology for up to two follow-up rounds.
 Deduplicate by ID, DOI, arXiv identifier and normalized title. Prefer the alphaXiv copy of a preprint.
-Aim for 5-15 strong matches, fewer when appropriate. Screen at most {limit} unique records across all calls.
+{selection} Screen at most {limit} unique records across all calls.
 Start from the explicit seed when provided, then explore relevant citations when requested.
 Prioritize direct evidence for the question, record why each paper belongs, and give contradictory
 or adjacent evidence a fair screening. Never invent papers, citation edges, or identifiers.
@@ -32,6 +32,27 @@ Return only {"papers":[{"id":"exact tool-returned ID","reason":"brief fit","summ
 Order the list by relevance, using only IDs returned by the tools. Summaries must be supported by
 the tool results. The application adds publications to an inbox for human review.
 """
+
+SELECTION = {
+    "topic": (
+        "Find five NEW papers directly addressing the question. Existing publications are filtered "
+        "out. Try a second, complementary keyword or semantic query if fewer than five relevant "
+        "records remain. Distinguish direct evaluations from works merely mentioning the topic. "
+        "Return the five best matches, fewer only when there are fewer relevant records."
+    ),
+    "title": (
+        "Look up the requested paper TITLE in query. Start with alphaXiv Title for fast title "
+        "lookup (no date or priority controls), then consult a subject catalog for metadata "
+        "or spelling variants. Prefer the exact title, then close partial title matches. Ignore "
+        "project scope for this lookup. Return at most three matches and no topical substitutes."
+    ),
+    "similar": (
+        "Find the single closest NEW publication to the seed. Compare the seed title, abstract, "
+        "method, task, data and evaluation to the retrieved records. Try a semantic description "
+        "and check independent candidates. A citation alone does not establish similarity. "
+        "Return only the strongest match and explain the specific overlap. Return none if unrelated."
+    ),
+}
 
 
 def tool(name, description, required, **properties):
@@ -49,8 +70,9 @@ def tool(name, description, required, **properties):
 
 
 class Literature:
-    def __init__(self, seeds, progress):
+    def __init__(self, seeds, progress, exclude=()):
         self.anchors = {paper["id"]: paper for paper in seeds}
+        self.exclude = set(exclude)
         self.papers = {}
         self.links = []
         self.warnings = set()
@@ -133,12 +155,16 @@ class Literature:
                 queries, anchors, batch_progress, catalog=catalog, **options
             )
             hits, aliases = {}, {}
-            for paper in papers[:limit]:
+            for paper in papers:
+                if self.exclude and self.exclude.intersection(sources.discovery_keys(paper)):
+                    continue
                 hit = sources.merge_hit(self.papers, paper)
                 if not hit:
                     continue
                 aliases[paper["id"]] = hit["id"]
                 hits[hit["id"]] = hit
+                if len(hits) >= limit:
+                    break
             sources.remap_links(links, aliases)
             known = self.papers.keys() | self.anchors.keys()
             links = [edge for edge in links if edge["source"] in known and edge["target"] in known]
@@ -258,10 +284,13 @@ def serve(literature):
 
 
 def run(route, topic, seeds, progress):
-    session = Literature(seeds, progress)
+    topic = dict(topic)
+    # Keep project-wide exclusions server-side. Do not send prior decisions to a model.
+    session = Literature(seeds, progress, topic.pop("_exclude", ()))
     progress("agentConnect", 3)
+    selection = SELECTION.get(topic.get("intent"), "Aim for 5-15 strong matches, fewer when appropriate.")
     prompt = (
-        INSTRUCTIONS.replace("{limit}", str(sources.SEARCH_LIMIT))
+        INSTRUCTIONS.replace("{limit}", str(sources.SEARCH_LIMIT)).replace("{selection}", selection)
         + "\nThe research briefing is JSON:\n"
         + dumps(topic)
     )

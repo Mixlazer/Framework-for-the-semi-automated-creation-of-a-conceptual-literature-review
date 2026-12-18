@@ -5,8 +5,9 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from difflib import SequenceMatcher
 
-from . import providers
+from . import providers, sources
 from .embeddings import MODELS as EMBEDDERS
 from .embeddings import embed
 from .ontology import (
@@ -70,15 +71,15 @@ COMMON = {
     "до",
 }
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
-REVIEW_LIMIT = 12
+SYNTHESIS_GROUP = 10  # Maximum claims per draft, never a corpus or concept quota.
 
 PROMPTS = {
     "plan": """Emit {"queries":["English query", ...]}. Return up to three short bibliographic queries using distinct terminology for this topic. Preserve terminology relevant to the research question.""",
     "rank": """Rank bibliographic candidates against the project question, starting with the most relevant. Emit {"papers":[{"id":"known ID","summary":"one bounded sentence based on provided metadata","reason":"how it relates and any uncertainty","relevance":0.0}]}. Include only listed IDs, never invent a title, result or reference. If all you see is a title, describe the apparent subject and mark uncertainty.""",
-    "extract": """Extract at most three auditable claims relevant to the project question. Emit {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt in its original language, 4 to 25 words","claim":"bounded interpretation in the requested language","limits":"conditions or uncertainty","type":"finding|hypothesis|definition"}]}. Preserve numerical denominators, comparisons and qualifications. If no claim is supported return an empty list.""",
-    "verify": """Read each quote in its supplied source block. Independently check whether the statement is supported in context and whether the conditions were kept. Emit {"verdicts":[{"id":"known ID","status":"supported|uncertain|rejected","reason":"brief rationale"}]}. Use uncertain if the source cannot justify the scope; do not infer missing results.""",
-    "synthesize": """Build a conceptual review from the verified claims. Emit {"title":"localized title","intro":"careful synthesis","types":[{"id":"class slug","label":"localized type","parent":null}],"concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"clear self-contained definition","detail":"explanation grounded in the cited claims","nuance":"distinctions and limits","classId":"class slug","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","predicate":"relation slug","label":"localized relation","claims":["known typed claim ID"]}]}. Write for a curious reader who has not read the papers. In definition, use two or three natural sentences to explain what the term means and why it matters for this question. In detail, add a new fact from the cited claims. Explain a mechanism step by step if supported. When only results are available, illustrate the definition with a reported outcome, naming the task, measurement and comparator where given. Keep numerical differences distinct from absolute scores. Read the three paragraphs as one text. Cut repeated statements, generic lead-ins and commentary about the writing or the abstract. In nuance, contrast supported readings, scope conditions or a nearby concept. Aim for 80-140 words across all three fields where the evidence allows. Cite all supporting claim IDs on that concept. Never add unsupported detail, analogies or examples. Omit an optional paragraph if the claims cannot support it. Avoid repeated paraphrases and undefined jargon. For each relevant verified triple, cite its claim on both endpoint concepts and its edge. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope. Do not invent facts or citations.""",
-    "audit": """Review the synthesized concepts and relationship labels against the provided evidence and its limits. Check the definition, detail and nuance against each concept's own cited claims. Reject a concept if any paragraph is unsupported. Return {"concepts":["supported concept ID"],"types":["approved class slug"],"parents":[{"child":"class slug","parent":"immediate superclass slug"}],"edges":[{"source":"supported source ID","target":"supported target ID","predicate":"exact predicate slug"}],"intro":"supported synthesis only"}. For each supported edge, copy the identifiers including predicate from the provided edge. Omit unsupported claims or relations. Do not convert conjecture into findings.""",
+    "extract": """Extract at most three distinct auditable claims relevant to the project question. Look for definitions, operating principles, named phenomena, measurement choices and scope conditions across the paper. Prefer complementary evidence over repeated headline results. Emit {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt in its original language, 4 to 25 words","claim":"bounded interpretation in the requested language","limits":"conditions or uncertainty","type":"finding|hypothesis|definition","terms":["precise localized concept grounded in this claim"]}]}. Preserve numerical denominators, comparisons and qualifications. If no claim is supported return an empty list.""",
+    "verify": """Read each quote in its supplied source block. Independently check whether the statement is supported in context and whether the conditions were kept. Emit {"verdicts":[{"id":"known ID","status":"supported|uncertain|rejected","reason":"brief rationale","terms":["exact supported term from this input claim"]}]}. Check each proposed term independently and copy only grounded terms. Leave terms empty if none. Use uncertain if the source cannot justify the scope; do not infer missing results.""",
+    "synthesize": """Build a conceptual review from the verified claims. Invert the supplied termIndex into a reader’s guide, not one answer to the project question. Examine every claim, including claims without term labels. Distinguish the phenomenon, methods, mechanisms, measurements, alternatives and boundary conditions where they carry different meanings. Develop each definable idea as a separate entry, even when grounded in a single paper. Consolidate actual synonyms as aliases. There is no target count. Skip generic terms and labels without enough evidence for a definition. Emit {"title":"localized title","intro":"careful synthesis","types":[{"id":"class slug","label":"localized type","parent":null}],"concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"clear self-contained definition","detail":"explanation grounded in the cited claims","nuance":"distinctions and limits","classId":"class slug","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","predicate":"relation slug","label":"localized relation","claims":["known typed claim ID"]}]}. Write for a curious reader who has not read the papers. In definition, use two or three natural sentences to explain what the term means and why it matters for this question. In detail, add a new fact from the cited claims. Explain a mechanism step by step if supported. When only results are available, illustrate the definition with a reported outcome, naming the task, measurement and comparator where given. Keep numerical differences distinct from absolute scores. Read the three paragraphs as one text. Cut repeated statements, generic lead-ins and commentary about the writing or the abstract. In nuance, contrast supported readings, scope conditions or a nearby concept. Aim for 80-140 words across all three fields where the evidence allows. Cite all supporting claim IDs on that concept. Never add unsupported detail, analogies or examples. Omit an optional paragraph if the claims cannot support it. Avoid repeated paraphrases and undefined jargon. For each relevant verified triple, cite its claim on both endpoint concepts and its edge. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope. Do not invent facts or citations.""",
+    "audit": """Review the synthesized concepts and relationship labels against the provided evidence and its limits. Check the definition, detail and nuance against each concept's own cited claims. The claims table is keyed by ID; each concept cites it through claims. Include an ID in concepts only if every paragraph is supported. If an optional paragraph fails, explicitly approve the definition alone in definitionsOnly only when the complete definition, term, aliases and any class assignment are supported. Reject all other entries. Return {"concepts":["fully supported concept ID"],"definitionsOnly":["ID approved without detail or nuance"],"types":["approved class slug"],"parents":[{"child":"class slug","parent":"immediate superclass slug"}],"edges":[{"source":"supported source ID","target":"supported target ID","predicate":"exact predicate slug"}],"intro":"supported synthesis only"}. For each supported edge, copy the identifiers including predicate from the provided edge. Omit unsupported claims or relations. Do not convert conjecture into findings.""",
     "answer": """Answer the question using the retrieved evidence in the requested language. Emit {"answer":"brief answer with citation markers [1], [2] for substantive claims","citations":[1,2],"insufficient":false}. Use only the numbered citations supplied. If evidence is insufficient set insufficient to true and return an empty citations list. Distinguish a supported source quote from an editorial summary.""",
 }
 
@@ -129,7 +130,44 @@ def paper_summary(paper, language):
     )
 
 
-def rank_discovery(papers, config, route, query):
+def title_matches(papers, query):
+    """Keep title lookups separate from thematic relevance, including partial names and typos."""
+    name = sources.normalized_title(query)
+    if not name:
+        return []
+    tokens = set(terms(name))
+    matches = []
+    for paper in papers:
+        title = sources.normalized_title(paper["title"])
+        if title == name:
+            return [paper]  # Avoid title parodies when the exact publication is available.
+        overlap = len(tokens.intersection(terms(title))) / max(1, len(tokens))
+        within = " " + name + " " in " " + title + " "
+        ratio = SequenceMatcher(None, name, title).ratio()
+        if within or overlap >= 0.75 or (len(name) >= 8 and ratio >= 0.82):
+            matches.append(((within, overlap, ratio), paper))
+    return [paper for _, paper in sorted(matches, key=lambda match: match[0], reverse=True)]
+
+
+def nearest_papers(papers, seed):
+    """Fallback similarity uses the seed itself. Citations alone give no evidence of topical fit."""
+    title = set(terms(seed["title"]))
+    abstract = set(terms(seed.get("abstract", "")[:1200])) - title
+
+    def score(paper):
+        headline = set(terms(paper["title"]))
+        text = headline | set(terms(paper.get("abstract", "")[:1200]))
+        return (
+            3 * len(title & headline)
+            + len(title & text)
+            + len(abstract & headline)
+            + len(abstract & text) / 3
+        ) / math.sqrt(max(1, len(title | headline)))
+
+    return sorted((p for p in papers if score(p)), key=score, reverse=True)
+
+
+def rank_discovery(papers, config, route, query, *, seed=None):
     language = config["language"]
     if route.get("provider", "builtin") == "builtin":
         q = set(terms(query + " " + localized_question(config)))
@@ -144,10 +182,16 @@ def rank_discovery(papers, config, route, query):
         {"id": p["id"], "title": p["title"], "year": p.get("year"), "abstract": p.get("abstract", "")[:700]}
         for p in candidates
     ]
+    payload = {"question": localized_question(config), "query": query, "papers": data}
+    if seed:
+        payload.update(
+            question="Which paper is closest to the seed in task, method and results?",
+            seed={"title": seed["title"], "abstract": seed.get("abstract", "")[:1200]},
+        )
     result = providers.generate(
         route,
         PROMPTS["rank"],
-        {"question": localized_question(config), "papers": data},
+        payload,
         language,
         cwd=config.get("workspace"),
         timeout=120,
@@ -179,14 +223,43 @@ def evidence_payload(store, db, project):
 
 
 def selected_blocks(blocks, question):
-    if len(blocks) <= 7:
+    if len(blocks) <= 8:
         return blocks
-    q = set(
-        terms(question) + terms("evaluation materials methodology findings results limitations conclusions")
-    )
-    ranked = sorted(range(1, len(blocks)), key=lambda k: -len(q.intersection(terms(blocks[k]["text"]))))
-    selected = {0, *ranked[:5], *range(max(0, len(blocks) - 2), len(blocks))}
+    q = set(terms(question))
+    # Do not spend two of eight passages on the last pages of a bibliography. Include
+    # definitional context as well as outcomes, even for an English paper and RU question.
+    scores, texts = {}, {}
+    for k, block in enumerate(blocks[1:], 1):
+        text = texts[k] = block["text"].casefold()
+        refs = len(re.findall(r"\b(?:19|20)\d\d\b", text)) >= 4 and bool(
+            re.search(r"arxiv:|doi[:.]|proceedings|\[\d+\]|vol\. |pp\. ", text)
+        )
+        topical = len(q.intersection(terms(text))) if any(token in text for token in q) else 0
+        scores[k] = (not refs, topical)
+    chosen = {0}
+    for words in (
+        ("defined as", "we define", "refers to", "definition", "определени", "называется"),
+        ("mechanism", "methodology", "algorithm", "метод", "механизм"),
+        ("results", "findings", "evaluation", "результат", "оценк"),
+        ("conclusion", "limitation", "discussion", "ограничени", "вывод", "заключение"),
+    ):
+        candidates = [
+            k for k in scores if scores[k][0] and k not in chosen and any(w in texts[k] for w in words)
+        ]
+        if candidates:
+            chosen.add(max(candidates, key=scores.get))
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    selected = chosen | set([k for k in ranked if k not in chosen][: 8 - len(chosen)])
     return [blocks[k] for k in sorted(selected)]
+
+
+def candidate_terms(row):
+    labels = row.get("terms")
+    if not isinstance(labels, list):
+        return []
+    return list(
+        dict.fromkeys(t.strip() for t in labels if isinstance(t, str) and 1 < len(t.strip()) <= 140)
+    )
 
 
 def validated_claims(raw, paper, source):
@@ -221,7 +294,8 @@ def validated_claims(raw, paper, source):
                 "sourceVersion": source.get("version"),
                 "sourceTitle": paper.get("title"),
                 "limits": string(row.get("limits"), 360),
-                "sourceText": block["text"][:2400],
+                "sourceText": block["text"],
+                "terms": candidate_terms(row),
                 "type": string(row.get("type"), 26),
                 **({"triple": triple} if (triple := typed_triplet(row.get("triple"))) else {}),
             }
@@ -229,11 +303,11 @@ def validated_claims(raw, paper, source):
     return claims[:3]
 
 
-def generated_review(out, claims, config):
+def generated_review(out, claims, config, *, allow_empty=False):
     evidence = {c["id"]: c for c in claims}
     types = proposed_types(out.get("types"))
     concepts, edges, known = [], [], set()
-    for row in rows(out, "concepts")[:22]:
+    for row in rows(out, "concepts"):
         ident, title, definition = (
             string(row.get("id"), 80),
             string(row.get("title"), 140),
@@ -271,7 +345,7 @@ def generated_review(out, claims, config):
         )
     anchors = {c["id"]: {e["id"] for e in c["evidence"]} for c in concepts}
     seen_edges = set()
-    for row in rows(out, "edges")[:40]:
+    for row in rows(out, "edges"):
         a, b = string(row.get("source"), 80), string(row.get("target"), 80)
         label, refs = string(row.get("label"), 120), row.get("claims", [])
         predicate = slug(row.get("predicate"))
@@ -304,7 +378,7 @@ def generated_review(out, claims, config):
                     **({"predicate": predicate} if predicate else {}),
                 }
             )
-    if not concepts:
+    if not concepts and not allow_empty:
         raise providers.ProviderError("The model produced no evidence-linked concepts")
     return {
         "title": string(out.get("title"), 180) or config["title"],
@@ -315,20 +389,183 @@ def generated_review(out, claims, config):
     }
 
 
-def review_batch(items, route, process, progress, stage, start, stop):
-    # Keep local inference serial so multiple context windows do not exhaust GPU memory.
+def review_batch(items, route, process, progress, stage, start, stop, describe):
+    # Report one actual member of the pending set; it may be one of several in flight.
     workers = 1 if route.get("provider") in providers.ENDPOINTS else 6
-    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix=stage)
-    try:
-        progress(stage, start)
-        tasks = [pool.submit(process, item) for item in items]
-        for done, task in enumerate(as_completed(tasks), 1):
-            task.result()
-            progress(stage, start + (stop - start) * done // len(tasks))
-        # Verification batches and claim references must follow corpus order.
-        return [task.result() for task in tasks]
-    finally:
-        pool.shutdown(cancel_futures=True)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=stage) as pool:
+        total = len(items)
+        progress(stage, start, checked=0, total=total, activity=describe(items[0]))
+        tasks = {pool.submit(process, item): item for item in items}
+        pending = tasks.copy()
+        try:
+            for done, task in enumerate(as_completed(tasks), 1):
+                task.result()
+                del pending[task]
+                current = next(iter(pending.values()), tasks[task])
+                progress(
+                    stage,
+                    start + (stop - start) * done // total,
+                    checked=done,
+                    total=total,
+                    activity=describe(current),
+                )
+            return [task.result() for task in tasks]
+        finally:
+            for task in pending:
+                task.cancel()
+
+
+def term_index(claims):
+    index = defaultdict(list)
+    for claim in claims:
+        triple = claim.get("triple", {})
+        labels = [*claim.get("terms", []), triple.get("subject"), triple.get("object")]
+        for label in dict.fromkeys(labels):
+            if label:
+                index[label].append(claim["id"])
+    return dict(index)
+
+
+def synthesis_groups(claims):
+    # Keep papers mentioning the same specific term close, without duplicating claims.
+    if len(claims) <= SYNTHESIS_GROUP:
+        return [claims]
+    index = term_index(claims)
+    ordered = {}
+    for refs in sorted(index.values(), key=len):
+        if len(refs) > 1:
+            ordered.update(dict.fromkeys(refs))
+    by_id = {claim["id"]: claim for claim in claims}
+    ordered.update(by_id)
+    values = list(ordered.values())
+    return [values[i : i + SYNTHESIS_GROUP] for i in range(0, len(values), SYNTHESIS_GROUP)]
+
+
+def concise_claim(claim):
+    # Keep all the evidence and qualifications. File locations, verdict explanations and
+    # hashes stay on the stored original; they do not have to travel twice per concept.
+    return {
+        key: claim[key]
+        for key in ("id", "paper", "kind", "type", "quote", "claim", "limits", "triple")
+        if claim.get(key)
+    }
+
+
+def audit_payload(review):
+    claims = {}
+    concepts = []
+    for concept in review["concepts"]:
+        item = {key: value for key, value in concept.items() if key != "evidence"}
+        item["claims"] = [c["id"] for c in concept["evidence"]]
+        claims.update({c["id"]: concise_claim(c) for c in concept["evidence"]})
+        concepts.append(item)
+    return {
+        "concepts": concepts,
+        "claims": claims,
+        "edges": review["edges"],
+        "intro": review["intro"],
+        "types": review.get("types", []),
+    }
+
+
+def audited_review(review, audit):
+    def approved(key):
+        ids = audit.get(key)
+        return {i for i in ids if isinstance(i, str)} if isinstance(ids, list) else set()
+
+    definitions_only = approved("definitionsOnly")
+    kept = approved("concepts") | definitions_only
+    for concept in review["concepts"]:
+        if concept["id"] in definitions_only:
+            concept.update(detail="", nuance="")
+    edges = {
+        (string(edge.get("source"), 80), string(edge.get("target"), 80), slug(edge.get("predicate")))
+        for edge in rows(audit, "edges")
+    }
+    pair_counts = Counter((edge["source"], edge["target"]) for edge in review["edges"])
+    review["concepts"] = [c for c in review["concepts"] if c["id"] in kept]
+    review["edges"] = [
+        e
+        for e in review["edges"]
+        if e["source"] in kept
+        and e["target"] in kept
+        and (
+            (e["source"], e["target"], e.get("predicate", "")) in edges
+            or ((e["source"], e["target"], "") in edges and pair_counts[e["source"], e["target"]] == 1)
+        )
+    ]
+    review["intro"] = string(audit.get("intro"), 2400)
+    finish_ontology(review, audit)
+    return review
+
+
+def merge_reviews(reviews, config):
+    reviews = [r for r in reviews if r["concepts"]]
+    if not reviews:
+        raise providers.ProviderError("The audit could not confirm any synthesized concept")
+    if len(reviews) == 1:
+        return reviews[0]
+
+    # Reuse an ID only for the same audited title and class. Unrelated homonyms keep
+    # separate anchors, and edges are remapped within the batch that proved them.
+    types, concepts, edges = {}, {}, {}
+
+    def unique(registry, ident, fields):
+        key = ident
+        suffix = 2
+        while key in registry and any(registry[key].get(k) != v for k, v in fields.items()):
+            key = f"{ident[:50]}-{suffix}"
+            suffix += 1
+        return key
+
+    for review in reviews:
+        type_map, concept_map = {}, {}
+        local = review.get("ontology", {}).get("types", [])
+        for row in local:
+            key = unique(types, row["id"], {"label": row["label"]})
+            type_map[row["id"]] = key
+            types.setdefault(key, {"id": key, "label": row["label"]})
+        for row in local:
+            kind = types[type_map[row["id"]]]
+            parent = type_map.get(row.get("parent"))
+            kind["parent"] = parent if kind.get("parent", parent) == parent else None
+        for concept in review["concepts"]:
+            item = dict(concept)
+            if item.get("classId"):
+                item["classId"] = type_map[item["classId"]]
+            key = unique(concepts, item["id"], {"title": item["title"], "classId": item.get("classId")})
+            concept_map[item["id"]] = key
+            if key in concepts:
+                # The second set of quotes also supports this term. Keep one coherent
+                # audited explanation; never splice unaudited paragraphs together.
+                prior = concepts[key]
+
+                def depth(c):
+                    return bool(c.get("detail")) + bool(c.get("nuance"))
+
+                item = dict(max((prior, item), key=depth), evidence=prior["evidence"] + item["evidence"])
+            concepts[key] = dict(item, id=key)
+        for edge in review["edges"]:
+            a, b = concept_map[edge["source"]], concept_map[edge["target"]]
+            key = (a, b, edge.get("predicate"), edge["label"])
+            if key in edges:
+                edges[key]["claims"].extend(edge["claims"])
+            else:
+                edges[key] = dict(edge, source=a, target=b)
+    language = config["language"]
+    title = config["settings"].get("localizedTitle", {}).get(language, config["title"])
+    merged = {
+        "title": title,
+        "intro": "\n\n".join(dict.fromkeys(r["intro"] for r in reviews if r["intro"])),
+        "types": list(types.values()),
+        "concepts": list(concepts.values()),
+        "edges": list(edges.values()),
+    }
+    finish_ontology(
+        merged,
+        {"types": list(types), "parents": [{"child": k, "parent": v["parent"]} for k, v in types.items()]},
+    )
+    return merged
 
 
 def review_with_models(config, pairs, search_route, verify_route, progress, *, generate=None):
@@ -354,9 +591,12 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
         return validated_claims(out, paper, source)
 
     claims, omitted, inspected = [], [], []
-    inputs = pairs[:REVIEW_LIMIT]
-    results = review_batch(inputs, extract_route, extract, progress, "extract", 8, 63)
-    for (paper, _), result in zip(inputs, results, strict=True):
+    if not pairs:
+        raise ValueError("Include at least one paper before building a review")
+    results = review_batch(
+        pairs, extract_route, extract, progress, "extract", 8, 49, lambda pair: pair[0]["title"]
+    )
+    for (paper, _), result in zip(pairs, results, strict=True):
         if result is None:
             omitted.append(paper["id"])
         else:
@@ -379,80 +619,102 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
 
     verified = {}
     batches = [claims[start : start + 9] for start in range(0, len(claims), 9)]
-    results = review_batch(batches, verify_route, verify, progress, "verify", 66, 86)
+    results = review_batch(
+        batches, verify_route, verify, progress, "verify", 50, 67, lambda batch: batch[0].get("sourceTitle")
+    )
     for batch, out in zip(batches, results, strict=True):
         allowed = {claim["id"] for claim in batch}
         for row in rows(out, "verdicts"):
             ident, status = string(row.get("id"), 300), row.get("status")
             if ident in allowed and status in ("supported", "uncertain", "rejected"):
-                verified[ident] = (status, string(row.get("reason"), 440))
+                verified[ident] = (status, string(row.get("reason"), 440), candidate_terms(row))
     accepted, unresolved = [], []
     for claim in claims:
         clean = {k: v for k, v in claim.items() if k != "sourceText"}
-        status, reason = verified.get(claim["id"], ("uncertain", ""))
+        status, reason, labels = verified.get(claim["id"], ("uncertain", "", []))
+        clean["terms"] = [t for t in labels if t in claim["terms"]]
         (accepted if status == "supported" else unresolved).append(
             {**clean, "status": status, "reason": reason}
         )
     if not accepted:
         raise providers.ProviderError("No extracted evidence was supported by the verification route")
-    progress("synthesize", 88)
-    out = generate(
-        verify_route,
-        PROMPTS["synthesize"]
-        + " Induce an ontology: add types [{id,label,parent}] with stable ASCII slugs "
-        "and a single immediate superclass or null. Add classId to typed concepts. Merge equivalent "
-        "types and same-meaning entities within compatible classes; keep homonyms of different classes distinct. "
-        "Use canonical predicate slugs on edges, normalize equivalent and inverse formulations to one direction, "
-        "and cite the specific verified typed triplet attached to both endpoint concepts. "
-        "Use relation-argument profiles to prioritize candidate superclass links; similar profiles alone do not prove "
-        "subsumption. Unrelated concepts can remain without edges. Do not equate co-occurrence with a semantic relation.",
-        {"question": question, "claims": accepted, "argumentProfiles": argument_profiles(accepted)},
-        language,
-        cwd=config.get("workspace"),
-    )
-    review = generated_review(out, accepted, config)
-    progress("audit", 95)
-    audit = generate(
-        verify_route,
-        PROMPTS["audit"] + " Echo the predicate slug on each accepted typed edge. Verify each relation and "
-        "its direction using the cited triplets. Return approved type IDs in types and approved immediate "
-        "subclass links in parents [{child,parent}]. Reject a typed concept when its class assignment is unsupported.",
-        {
-            "concepts": review["concepts"],
-            "edges": review["edges"],
-            "intro": review["intro"],
-            "types": review.get("types", []),
-        },
-        language,
-        cwd=config.get("workspace"),
-    )
-    accepted_ids = audit.get("concepts", [])
-    kept = {i for i in accepted_ids if isinstance(i, str)} if isinstance(accepted_ids, list) else set()
-    edges = {
-        (string(edge.get("source"), 80), string(edge.get("target"), 80), slug(edge.get("predicate")))
-        for edge in rows(audit, "edges")
-    }
-    pair_counts = Counter((edge["source"], edge["target"]) for edge in review["edges"])
-    review["concepts"] = [c for c in review["concepts"] if c["id"] in kept]
-    review["edges"] = [
-        e
-        for e in review["edges"]
-        if e["source"] in kept
-        and e["target"] in kept
-        and (
-            (e["source"], e["target"], e.get("predicate", "")) in edges
-            or ((e["source"], e["target"], "") in edges and pair_counts[e["source"], e["target"]] == 1)
+
+    def synthesize(batch):
+        out = generate(
+            verify_route,
+            PROMPTS["synthesize"]
+            + " Induce an ontology: add types [{id,label,parent}] with stable ASCII slugs "
+            "and a single immediate superclass or null. Add classId to typed concepts. Merge equivalent "
+            "types and same-meaning entities within compatible classes; keep homonyms of different classes distinct. "
+            "Use canonical predicate slugs on edges, normalize equivalent and inverse formulations to one direction, "
+            "and cite the specific verified typed triplet attached to both endpoint concepts. "
+            "Use relation-argument profiles to prioritize candidate superclass links; similar profiles alone do not prove "
+            "subsumption. Unrelated concepts can remain without edges. Do not equate co-occurrence with a semantic relation.",
+            {
+                "question": question,
+                "claims": [concise_claim(c) for c in batch],
+                "termIndex": term_index(batch),
+                "argumentProfiles": argument_profiles(batch),
+            },
+            language,
+            cwd=config.get("workspace"),
         )
-    ]
-    review["intro"] = string(audit.get("intro"), 2400)
-    if not review["concepts"]:
-        raise providers.ProviderError("The audit could not confirm any synthesized concept")
-    finish_ontology(review, audit)
+        return generated_review(out, batch, config, allow_empty=True)
+
+    def audit_draft(draft):
+        verdict = generate(
+            verify_route,
+            PROMPTS["audit"]
+            + " Echo the predicate slug on each accepted typed edge. Verify each relation and "
+            "its direction using the cited triplets. Return approved type IDs in types and approved immediate "
+            "subclass links in parents [{child,parent}]. Reject a typed concept when its class assignment is unsupported.",
+            audit_payload(draft),
+            language,
+            cwd=config.get("workspace"),
+        )
+        return audited_review(dict(draft), verdict)
+
+    groups = synthesis_groups(accepted)
+    drafts = review_batch(
+        groups,
+        verify_route,
+        synthesize,
+        progress,
+        "synthesize",
+        68,
+        87,
+        lambda group: next(iter(term_index(group)), group[0].get("sourceTitle")),
+    )
+    drafts = [draft for draft in drafts if draft["concepts"]]
+    if not drafts:
+        raise providers.ProviderError("The model produced no evidence-linked concepts")
+    proposed = sum(len(draft["concepts"]) for draft in drafts)
+    audited = review_batch(
+        drafts,
+        verify_route,
+        audit_draft,
+        progress,
+        "audit",
+        88,
+        98,
+        lambda draft: draft["concepts"][0]["title"],
+    )
+    review = merge_reviews(audited, config)
+    cited = {e["id"] for concept in review["concepts"] for e in concept["evidence"]}
     review.update(
         origin="model",
         notes=unresolved,
         inspected=inspected,
-        omitted=omitted + [p["id"] for p, _ in pairs[REVIEW_LIMIT:]],
+        omitted=omitted,
+        termIndex=term_index(accepted),
+        supporting=[c for c in accepted if c["id"] not in cited],
+        coverage={
+            "extracted": len(claims),
+            "supported": len(accepted),
+            "proposed": proposed,
+            "cited": len(cited),
+            "papers": len({c["paper"] for c in accepted}),
+        },
         routes={"extract": extract_route, "verify": verify_route},
     )
     return review
@@ -519,6 +781,39 @@ def export_index(config, review, papers):
                     if evidence.get("limits"):
                         text.append(f"  - {evidence['limits']}")
             text.append("")
+    if review and not review["stale"] and review.get("termIndex"):
+        text.extend(
+            ["## Термины в проверенных свидетельствах" if ru else "## Terms in verified claims", ""]
+        )
+        entries = [e for concept in review["concepts"] for e in concept["evidence"]]
+        index = {e["id"]: e for e in entries + review.get("supporting", []) if e["paper"] in allowed}
+        for term, ids in sorted(review["termIndex"].items()):
+            refs = [
+                f"[{markdown_label(allowed[e['paper']]['title'])}](<{e['url']}>) · {e['block']}"
+                for ident in ids
+                if (e := index.get(ident))
+            ]
+            if refs:
+                text.append(f"- **{markdown_label(term)}** — " + ", ".join(dict.fromkeys(refs)))
+        text.append("")
+    if review and not review["stale"] and review.get("supporting"):
+        text.extend(
+            [
+                "## Проверенные свидетельства вне определений"
+                if ru
+                else "## Verified evidence outside definitions",
+                "",
+            ]
+        )
+        for item in review["supporting"]:
+            if item["paper"] not in allowed:
+                continue
+            label = markdown_label(allowed[item["paper"]]["title"])
+            text.append(f"- [{label}](<{item['url']}>) · {item['block']} — {item['claim']}")
+            text.append("  > " + item["quote"])
+            if item.get("limits"):
+                text.append("  - " + item["limits"])
+        text.append("")
     if review:
         text.extend(ontology_markdown(review, ru))
     text.extend(["## " + heading, ""])

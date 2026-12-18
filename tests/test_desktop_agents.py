@@ -114,6 +114,27 @@ for line in sys.stdin.buffer:
 
 
 class Agents(unittest.TestCase):
+    def test_codex_preview_is_filtered_and_contains_no_account_fields(self):
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"CODEX_HOME": folder}):
+            file = Path(folder) / "models_cache.json"
+            for content in ("", "[]", '{"models":null}'):
+                file.write_text(content, encoding="utf-8")
+                self.assertEqual(agents.cached_codex_models()["models"], [])
+            model = {
+                "visibility": "list",
+                "slug": "codex-123",
+                "display_name": "Codex Test",
+                "supported_reasoning_levels": [{"effort": "high"}, {"effort": "unknown"}, None],
+                "instructions": "private",
+            }
+            rows = [model, {**model, "slug": "special", "visibility": "hide"}, {"slug": "missing"}, None]
+            file.write_text(json.dumps({"identity": "private", "models": rows}), encoding="utf-8")
+            data = agents.cached_codex_models()
+            self.assertEqual(data["models"], ["codex-123"])
+            self.assertEqual(data["modelLabels"], {"codex-123": "Codex Test"})
+            self.assertEqual(data["reasoningEfforts"], {"codex-123": ["high"]})
+            self.assertNotIn("private", json.dumps(data))
+
     def test_opencode_account_and_local_routes_use_the_same_real_process_boundary(self):
         with TemporaryDirectory() as root:
             folder = Path(root) / "Данные проекта"

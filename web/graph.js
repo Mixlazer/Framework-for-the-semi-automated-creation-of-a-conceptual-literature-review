@@ -8,7 +8,7 @@ export const esc = value => String(value ?? "").replace(/[&<>"']/g, c => ({
   "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;",
 })[c]);
 
-function layout(nodes, edges) {
+function layout(nodes, edges, papers=false) {
   const size = nodes.length;
   const centerX = WIDTH / 2, centerY = HEIGHT / 2;
   const coords = new Map(nodes.map((n, i) => {
@@ -60,7 +60,7 @@ function layout(nodes, edges) {
     const scale=Math.min(2.5,span/Math.max(1,max-min));
     for (const p of points) p[key]=center+(p[key]-(min+max)/2)*scale;
   }
-  if (size <= 38) separateLabels(points);
+  if (!papers && size <= 38) separateLabels(points);
   return coords;
 }
 
@@ -79,6 +79,66 @@ function separateLabels(points) {
     Object.assign(point,best);
     slots.splice(slots.indexOf(best),1);
   }
+}
+
+// Size measures distinct neighboring publications, never global citation counts.
+// Solve collisions with the actual radii; keep a bounded grid for pathological hubs.
+function paperLayout(nodes, edges, width, degree) {
+  const coords = layout(nodes,edges,true);
+  const max = Math.max(1,...degree.values());
+  const cols = Math.ceil(Math.sqrt(nodes.length*(width-48)/482));
+  const rows = Math.ceil(nodes.length/cols);
+  const dx = (width-48)/cols, dy = 482/rows;
+  const radius = Math.min(54,Math.min(dx,dy)/2-5);
+  const points = nodes.map(node=>{
+    const point = coords.get(node.id), count = degree.get(node.id) || 0;
+    point.x = width/2 + (point.x-WIDTH/2)*(width-3*radius)/630;
+    point.y = 302 + (point.y-298)*(480-2*radius)/400;
+    point.r = radius*(.55 + .45*count/max);
+    point.hub = count >= Math.max(2,Math.ceil(max*.65));
+    return point;
+  });
+  const gap = Math.min(24,radius*.55);
+  for (let iteration=0; iteration<80; iteration++) {
+    let moved = false;
+    for (const [i,a] of points.entries()) {
+      for (let j=i+1; j<points.length; j++) {
+        const b=points[j], x=b.x-a.x, y=b.y-a.y, dist=Math.hypot(x,y) || .01;
+        const overlap = a.r+b.r+gap-dist;
+        if (overlap<.05) continue;
+        const delta = overlap*.51/dist;
+        a.x -= x*delta; a.y -= y*delta; b.x += x*delta; b.y += y*delta;
+        moved = true;
+      }
+    }
+    for (const a of points) {
+      a.x = Math.min(width-20-a.r,Math.max(20+a.r,a.x));
+      a.y = Math.min(543-a.r,Math.max(62+a.r,a.y));
+    }
+    if (!moved) break;
+  }
+  if (points.some((a,i)=>points.slice(i+1).some(b=>Math.hypot(a.x-b.x,a.y-b.y)<a.r+b.r+4))) {
+    const slots = Array.from({length:cols*rows},(_,i)=>({x:24+(i%cols+.5)*dx,y:61+(Math.floor(i/cols)+.5)*dy}));
+    for (const point of points) {
+      const distance = slot=>Math.hypot(point.x-slot.x,point.y-slot.y);
+      const best = slots.reduce((a,b)=>distance(a)<distance(b)?a:b);
+      Object.assign(point,best);
+      slots.splice(slots.indexOf(best),1);
+    }
+  }
+  return coords;
+}
+
+function publicationNode(paper,point,count,translations) {
+  const {x,y,r,hub} = point, name = paper.label || paper.title;
+  const size = Math.min(17,r*.55);
+  const author = [...name].length>11 ? [...name].slice(0,10).join("")+"…" : name;
+  const tip = [paper.title,paper.authors?.[0],paper.year,translations.graphNeighbors+" · "+count].filter(Boolean).join(" · ");
+  return `<g class="graph-node${hub?" hub":""}" role="button" tabindex="0" aria-label="${esc(tip)}" aria-pressed="false"
+    data-node="${esc(paper.id)}" data-status="${esc(paper.status)}" data-neighbors="${count}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})">
+    <title>${esc(tip)}</title><circle class="paper-halo" r="${r+4}"/><circle class="node-dot" r="${r}"/>
+    <text class="paper-author" text-anchor="middle" y="${paper.year?-size*.12:size*.35}" font-size="${size}">${esc(author)}</text>
+    ${paper.year?`<text class="paper-year" text-anchor="middle" y="${size*.98}" font-size="${size*.92}">${esc(paper.year)}</text>`:""}</g>`;
 }
 
 function label(title) {
@@ -108,26 +168,38 @@ export function drawGraph(nodes, edges, kind, translations, focus=null, narrow=f
   const display = nodes.slice(0, GRAPH_NODE_LIMIT);
   const compact = focus && narrow;
   const height = compact ? Math.max(392, 110+display.length*44) : HEIGHT;
-  const width = compact ? 400 : WIDTH;
-  const coords = focus ? neighborhood(display,focus,compact,height) : layout(display, edges);
-  const degree = new Map();
+  const papers = kind === "papers";
+  const width = compact ? 400 : papers && narrow ? 460 : WIDTH;
+  const neighbors = new Map(display.map(n=>[n.id,new Set()]));
   for (const e of edges) {
-    degree.set(e.source, (degree.get(e.source) || 0) + 1);
-    degree.set(e.target, (degree.get(e.target) || 0) + 1);
+    if (!neighbors.has(e.source) || !neighbors.has(e.target) || e.source===e.target) continue;
+    neighbors.get(e.source).add(e.target);
+    neighbors.get(e.target).add(e.source);
+  }
+  const degree = new Map([...neighbors].map(([id,ids])=>[id,ids.size]));
+  const coords = papers ? paperLayout(display,edges,width,degree) :
+    focus ? neighborhood(display,focus,compact,height) : layout(display,edges);
+  const selected = focus && !compact ? display.find(n=>n.id===focus) : null;
+  const badge = selected ? Math.min(264,Math.max(90,30+label(selected.title).length*10)) : 0;
+  // Anchor the spokes to the side of the selected name, keeping the lettering clear.
+  function endpoint(id,other) {
+    const point = coords.get(id);
+    if (!badge || id!==focus || !point || !other) return point;
+    return {x:point.x+Math.sign(other.x-point.x)*badge/2,y:point.y+(other.y-point.y)*.038};
   }
   const pair = e => JSON.stringify([e.source,e.target].sort());
-  const citations = new Set(edges.filter(e=>e.kind==="cites").map(pair));
+  const directed = new Set(edges.filter(e=>e.kind!=="related").map(pair));
   const lines = edges.map(e => {
-    const a = coords.get(e.source), b = coords.get(e.target);
+    const a = endpoint(e.source,coords.get(e.target)), b = endpoint(e.target,coords.get(e.source));
     if (!a || !b) return "";
     const dx = b.x - a.x, dy = b.y - a.y, dist = Math.max(1, Math.hypot(dx, dy));
-    const stop = e.kind === "related" ? 9 : 16;
+    const stop = papers ? b.r+2 : badge && e.target===focus ? 3 : e.kind==="related" ? 9 : 16;
     const related = e.kind === "related";
     const attrs = `class="graph-line ${related?"related":""}" data-from="${esc(e.source)}" data-to="${esc(e.target)}"`;
     const title = `<title>${esc(e.label || (e.kind === "cites" ? translations.graphCites : translations.graphRelated))}${e.origin ? " · " + esc(e.origin) : ""}</title>`;
     const x2 = b.x - stop * dx / dist, y2 = b.y - stop * dy / dist;
     // Use a separate curve when the same pair has both a citation and a topic link.
-    if (related && citations.has(pair(e))) {
+    if (related && directed.has(pair(e))) {
       const curve = Math.min(42,dist*.25)/dist;
       const cx = (a.x+b.x)/2 - dy*curve, cy = (a.y+b.y)/2 + dx*curve;
       return `<path ${attrs} fill="none" d="M${a.x} ${a.y} Q${cx} ${cy} ${x2} ${y2}">${title}</path>`;
@@ -135,17 +207,18 @@ export function drawGraph(nodes, edges, kind, translations, focus=null, narrow=f
     return `<line ${attrs} x1="${a.x}" y1="${a.y}" x2="${x2}" y2="${y2}" ${related ? "" : 'marker-end="url(#arrival)"'}>${title}</line>`;
   }).join("");
   const points = display.map(n => {
+    if (papers) return publicationNode(n,coords.get(n.id),degree.get(n.id),translations);
     const {x,y,side=0} = coords.get(n.id), r = Math.min(12, 6 + (degree.get(n.id) || 0) * .68);
     const anchor = side === 1 ? "start" : side === -1 ? "end" : "middle";
     const center = n.id === focus && !compact;
     return `<g class="graph-node" role="button" tabindex="0" aria-label="${esc(n.title)}" aria-pressed="false" data-node="${esc(n.id)}" data-status="${esc(n.status)}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})">
       <title>${esc(n.title)}${n.year ? " · " + esc(n.year) : ""}</title><circle class="node-hit" fill="transparent" r="22" vector-effect="non-scaling-stroke"/><circle class="node-dot" r="${r}"/>
-      ${center ? '<rect class="focus-caption" y="32" height="30" rx="8"/>' : ""}
-      <text class="node-label" ${compact && !side ? 'transform="rotate(-90)"' : ""} x="${side*(r+8)}" y="${side ? 5 : compact ? -21 : center ? 53 : r+18}" text-anchor="${anchor}">${esc(label(n.label || n.title))}</text></g>`;
+      ${center ? `<rect class="focus-caption" x="${-badge/2}" y="-18" width="${badge}" height="36" rx="9"/>` : ""}
+      <text class="node-label" ${compact && !side ? 'transform="rotate(-90)"' : ""} x="${side*(r+8)}" y="${side ? 5 : compact ? -21 : center ? 6 : r+18}" text-anchor="${anchor}">${esc(label(n.label || n.title))}</text></g>`;
   }).join("");
-  const legend = kind === "papers" ? `<div class="graph-legend"><span><b></b>${esc(translations.graphCites)}</span><span><b class="dashed"></b>${esc(translations.graphRelated)}</span></div>` : "";
+  const legend = kind === "papers" ? `<div class="graph-legend"><span class="size-key"><i></i><i></i>${esc(translations.graphSize)}</span><span><b></b>${esc(translations.graphCites)}</span><span><b class="dashed"></b>${esc(translations.graphRelated)}</span></div>` : "";
   const heading = {papers:translations.paperGraph,terms:translations.termGraph}[kind] || translations.knowledge;
-  const graphClass = focus ? "local-graph" : display.length > 38 ? "dense-graph" : kind === "terms" ? "term-graph" : "";
+  const graphClass = papers ? "publication-graph" : focus ? "local-graph" : display.length > 38 ? "dense-graph" : kind === "terms" ? "term-graph" : "";
   return `<svg id="network" class="${graphClass}${compact?" compact-graph":""}" viewBox="0 0 ${width} ${height}" aria-label="${esc(heading)}">
     <defs><marker id="arrival" viewBox="0 0 8 8" refX="8" refY="4" markerUnits="userSpaceOnUse" markerWidth="13" markerHeight="13" orient="auto"><path d="M0 0L8 4 0 8 2 4Z" fill="var(--positive)"/></marker></defs>
     <g>${lines}</g><g>${points}</g></svg>
@@ -157,12 +230,27 @@ export function bindGraph(root, select, camera) {
   const svg = root.querySelector("#network");
   if (!svg) return;
   const {width,height} = svg.viewBox.baseVal;
+  const names = [...svg.querySelectorAll(".paper-author")];
+  const fitNames = () => {
+    const sizes = names.map(name=>{
+      const diameter = name.previousElementSibling.r.baseVal.value * 1.94;
+      const base = Number(name.getAttribute("font-size"));
+      const actual = name.getComputedTextLength();
+      return Math.min(base,parseFloat(getComputedStyle(name).fontSize)*diameter/Math.max(1,actual));
+    });
+    names.forEach((name,i)=>{name.style.fontSize = sizes[i]+"px";});
+  };
+  if (names.length) {
+    fitNames();
+    if (document.fonts.status !== "loaded") document.fonts.ready.then(fitNames);
+  }
   const caption = svg.querySelector(".focus-caption");
   if (caption) {
     const fit = () => {
-      const w = caption.nextElementSibling.getComputedTextLength()+24;
-      caption.setAttribute("x",-w/2);
-      caption.setAttribute("width",w);
+      const name = caption.nextElementSibling;
+      const available = caption.width.baseVal.value-20;
+      const length = name.getComputedTextLength();
+      if (length>available) name.style.fontSize = parseFloat(getComputedStyle(name).fontSize)*available/length+"px";
     };
     fit();
     if (document.fonts.status !== "loaded") document.fonts.ready.then(fit);
