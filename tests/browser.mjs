@@ -785,7 +785,7 @@ with store.db() as db:
   assert.equal(await termsDialog.locator("summary").count(),62);
   await termsDialog.getByRole("searchbox").fill("through");
   await termsDialog.locator("summary").click();
-  assert.match(await termsDialog.innerText(),/Original text 1/);
+  await termsDialog.locator("blockquote").filter({hasText:/^Original text 1$/}).waitFor();
   assert.doesNotMatch(await termsDialog.innerText(),/Memory/);
   await editor.keyboard.press("Escape");
   await editor.unroute("**/api/jobs?*");
