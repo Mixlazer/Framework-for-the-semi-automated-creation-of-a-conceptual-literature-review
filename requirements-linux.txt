@@ -1,3 +1,4 @@
 -r requirements-embeddings.txt
 pywebview[qt]==6.2.1
 pyinstaller==6.19.0
+pypdf==6.21.4

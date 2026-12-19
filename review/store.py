@@ -264,7 +264,7 @@ class Store:
             (row["old_status"], row["old_note"], project, row["paper"]),
         )
 
-    def source(self, db, project, paper, version=""):
+    def source(self, db, project, paper, version="", *, prefer_full_text=False):
         if version:
             row = db.execute(
                 "SELECT version,kind,url,blocks FROM sources WHERE project=? AND paper=? AND version=?",
@@ -272,8 +272,9 @@ class Store:
             ).fetchone()
         else:
             row = db.execute(
-                "SELECT version,kind,url,blocks FROM sources WHERE project=? AND paper=? ORDER BY sequence DESC LIMIT 1",
-                (project, paper["id"]),
+                """SELECT version,kind,url,blocks FROM sources WHERE project=? AND paper=?
+                   ORDER BY (? AND kind='fulltext') DESC, sequence DESC LIMIT 1""",
+                (project, paper["id"], prefer_full_text),
             ).fetchone()
         if row:
             return {**dict(row), "blocks": json.loads(row["blocks"])}
@@ -340,10 +341,19 @@ class Store:
                 for item in concept["evidence"]:
                     ident = item["paper"]
                     paper = papers.get(ident)
-                    if not paper or paper["status"] not in CORPUS:
+                    if (
+                        not paper
+                        or paper["status"] not in CORPUS
+                        or (review.get("coverage", {}).get("fullTexts") and paper["status"] != "include")
+                    ):
                         continue
                     if ident not in versions:
-                        versions[ident] = self.source(db, project, paper)["version"]
+                        versions[ident] = self.source(
+                            db,
+                            project,
+                            paper,
+                            prefer_full_text=bool(review.get("coverage", {}).get("fullTexts")),
+                        )["version"]
                     if item.get("sourceVersion", versions[ident]) != versions[ident]:
                         continue
                     if item.get("sourceTitle", paper["title"]) != paper["title"]:
@@ -383,4 +393,4 @@ def source_blocks(text):
                             "text": value[offset : offset + 2400],
                         }
                     )
-    return blocks[:1200]
+    return blocks

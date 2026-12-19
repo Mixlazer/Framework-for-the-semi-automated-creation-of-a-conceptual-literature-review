@@ -169,10 +169,11 @@ async function postApi(env,ctx,owner,path,body) {
       return json({id:await updateProject(env.DB,owner,id,draft=>putPaper(draft,paper))});
     }
     case "/api/source": {
-      const p=locate(state,string(body.paper,300)), value=string(body.text,260000);
+      const p=locate(state,string(body.paper,300)), value=string(body.text,260001);
+      if (value.length>260000) throw new Problem("Source exceeds 260000 characters");
       if (!value) throw new Problem("Enter the source text");
       const url=urlOf(string(body.url,900)||p.url).href;
-      await saveSource(env.DB,owner,id,p.id,{kind:"excerpt",url,blocks:blocksFrom(value)});
+      await saveSource(env.DB,owner,id,p.id,{kind:body.fullText===true?"fulltext":"excerpt",url,blocks:blocksFrom(value)});
       return ok();
     }
     case "/api/jobs": {

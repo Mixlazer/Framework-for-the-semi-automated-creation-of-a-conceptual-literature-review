@@ -4,7 +4,7 @@ import {Miniflare} from "miniflare";
 import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
-import {auditReview,claimsFrom,groundedAnswer} from "../sites/knowledge.mjs";
+import {auditReview,claimsFrom,groundedAnswer,reconcileConcepts} from "../sites/knowledge.mjs";
 import {parseAtom} from "../sites/scholar.mjs";
 
 await import("../scripts/build-sites.mjs");
@@ -48,11 +48,12 @@ const mf = new Miniflare({
       if (prompt.includes("5 to 14 distinct slides")) obj={slides:Array.from({length:5},(_,i)=>output+" "+i)};
       else if (prompt.includes("bibliographic searches")) obj={queries:["debate evidence"]};
       else if (prompt.includes("Rank by relevance")) obj={papers:context.papers.map(p=>({id:p.id,summary:output,reason:output}))};
-      else if (prompt.includes("Extract at most")) obj={claims:[
+      else if (prompt.includes("Read every supplied block")) obj={claims:[
         {block:context.blocks[0].id,quote,claim:output,limits:output,
           triple:{subject:"experiment",subjectType:"study",relation:"measures",object:"evidence",objectType:"result"}},
         {block:context.blocks[0].id,quote:"This made up fragment should be rejected",claim:"fabrication"},
       ]};
+      else if (prompt.includes("Compare the audited entries")) obj={groups:[]};
       else if (prompt.includes("Independently assess")) obj={verdicts:context.claims.map(c=>({id:c.id,status:"supported",reason:output}))};
       else if (prompt.includes("stable ASCII slug")) obj={title:output,intro:output,concepts:[
         {id:"verification",title:output,definition:output,detail:"Проверка.",nuance:"Ограничение.",classId:"study",claims:[context.claims[0].id]},
@@ -183,7 +184,7 @@ try {
     for (let i=0;i<14;i++) {
       const url="https://example.test/term-"+i;
       const {id:paper}=await post("papers",{project,title:"Study "+i,identifier:url});
-      await post("source",{project,paper,text:quote,url});
+      await post("source",{project,paper,text:quote,url,fullText:true});
       await post("decision",{project,paper,status:"include"});
     }
     const {id}=await post("jobs",{project,kind:"build"});
@@ -202,6 +203,46 @@ try {
     assert.match(exported,/## Terms in verified claims/);
     assert.match(exported,/## Verified evidence outside definitions/);
     assert.match(exported,/Study 13/);
+  });
+
+  await test("requires full texts, reads every part and reports missing included papers",async()=>{
+    const verify={provider:"api",model:"audit",baseUrl:"https://models.fixture.test/v1",keyEnv:"REVIEW_FIXTURE_API_KEY"};
+    const {id:project}=await post("projects",{language:"en",title:"Complete text",verify});
+    const add=async title=>{
+      const {id:paper}=await post("papers",{project,title,identifier:"https://example.test/"+title,abstract:quote});
+      await post("decision",{project,paper,status:"include"});
+      return paper;
+    };
+    const paper=await add("Whole"), missing=await add("Unavailable");
+    await post("source",{project,paper:missing,text:quote});
+    const before=observed.length;
+    const job=await post("jobs",{project,kind:"build"});
+    assert.equal((await waitJob(project,job.id)).data.code,"fulltext_required");
+    assert.equal(observed.length,before);
+    const blocks=Array.from({length:33},(_,i)=>quote+" section "+i+" "+"example ".repeat(128));
+    await post("source",{project,paper,text:blocks.join("\n\n"),fullText:true});
+    await post("source",{project,paper,text:"Shorter excerpt for search"});
+    const retry=await post("jobs",{project,kind:"build"});
+    const done=await waitJob(project,retry.id);
+    assert.equal(done.state,"done",JSON.stringify(done));
+    const {review}=await state(project);
+    assert.deepEqual(review.inspected,[paper]);
+    assert.deepEqual(review.omitted,[missing]);
+    assert.equal(review.coverage.blocks,blocks.length);
+    assert.ok(review.coverage.parts>1);
+    const sent=observed.slice(before).flatMap(r=>r.context.blocks||[]);
+    assert.deepEqual(sent.map(b=>b.text),blocks.map(b=>b.trim()));
+    assert.match(await (await request("/api/export?project="+project)).text(),/Missing full text: Unavailable/);
+  });
+
+  await test("reconciles synonyms while preserving evidence, distinct meanings and typed edges",()=>{
+    const concepts=["x","y","z"].map(id=>({id,title:id,definition:id,evidence:[{id}]}));
+    const review={concepts,edges:[{source:"y",target:"z",claims:["y"],label:"uses"}]};
+    reconcileConcepts(review,concepts,{groups:[{ids:["x","bogus"]},{ids:["y","z"]},{ids:["x","y"]}]});
+    assert.deepEqual(review.concepts.map(c=>c.id),["x","z"]);
+    assert.deepEqual(review.concepts[0].aliases,["y"]);
+    assert.equal(review.concepts[0].evidence.length,2);
+    assert.equal(review.edges[0].source,"x");
   });
 
   await test("runs new-topic discovery, literature expansion, evidence verification, audit and export in D1",async()=>{

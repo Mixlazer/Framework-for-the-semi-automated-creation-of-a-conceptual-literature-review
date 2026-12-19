@@ -44,7 +44,7 @@ class MockModel(BaseHTTPRequestHandler):
             }
         elif "bibliographic queries" in instruction:
             result = {"queries": ["verification factual reliability"]}
-        elif "Extract at most three" in instruction:
+        elif "Read every supplied block" in instruction:
             result = {
                 "claims": [
                     {
@@ -703,7 +703,9 @@ class ReviewTests(unittest.TestCase):
         scoped("settings", language="en", search=search, verify=verify, embedding="lexical")
         ident = scoped("papers", identifier=PAPER, title="A registered article", abstract=QUOTE)["id"]
         scoped("decision", paper=ident, status="include", note="Included")
-        scoped("source", paper=ident, text=QUOTE + " after independent evaluation.", url=PAPER)
+        scoped(
+            "source", paper=ident, text=QUOTE + " after independent evaluation.", url=PAPER, fullText=True
+        )
         build = job("build")
         self.assertEqual(build["concepts"], 1)
         self.assertEqual(build["typedRelations"], 0)
@@ -713,7 +715,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review["concepts"][0]["nuance"], "Evidence applies to this sample.")
         snapshot = get(f"state?project={project}")
         markdown = knowledge.export_index(snapshot["project"], review, snapshot["papers"])
-        self.assertIn(" · Excerpt · ", markdown)
+        self.assertIn(" · Full text · ", markdown)
         evidence = review["concepts"][0]["evidence"][0]
         with patch.dict(evidence, kind="abstract", block="abstract"):
             exported = knowledge.export_index(snapshot["project"], review, snapshot["papers"])

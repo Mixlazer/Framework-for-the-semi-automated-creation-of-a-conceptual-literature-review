@@ -832,3 +832,7 @@ button, a { touch-action: manipulation; }
   .board-toolbar .btn { width:44px; }
   .board-toolbar .btn span { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 }
+.full-text-coverage:not(:has(details)) { color: var(--ink); background: var(--paper); }
+.full-text-coverage details { margin-top: .5rem; }
+.full-text-coverage summary { cursor: pointer; font-weight: 600; }
+.full-text-coverage .btn { display: flex; margin-top: .4rem; white-space: normal; text-align: left; overflow-wrap: anywhere; max-width: 100%; }

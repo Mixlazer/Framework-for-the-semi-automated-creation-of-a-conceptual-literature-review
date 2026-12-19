@@ -35,21 +35,57 @@ export function modelRank(raw, candidates, lang) {
   return [...ordered,...candidates.filter(p=>!known.has(p.id))];
 }
 
-export function selectBlocks(blocks,question) {
-  if (blocks.length<=8) return blocks;
-  const q=new Set(tokens(question)), chosen=new Set([0]);
-  const ranked=blocks.slice(1).map(({text},i)=>({
-    i:i+1,text:text.toLowerCase(),score:overlap(q,text),
-    refs:(text.match(/\b(?:19|20)\d\d\b/g)||[]).length>=4 && /arxiv:|doi[:.]|proceedings|\[\d+\]|vol\. |pp\. /i.test(text),
-  })).sort((a,b)=>a.refs-b.refs||b.score-a.score);
-  for (const pattern of [/defined as|we define|refers to|definition|определени|называется/,
-    /mechanism|methodology|algorithm|метод|механизм/,/results|findings|evaluation|результат|оценк/,
-    /conclusion|limitation|discussion|ограничени|вывод|заключение/]) {
-    const row=ranked.find(r=>!r.refs&&!chosen.has(r.i)&&pattern.test(r.text));
-    if (row) chosen.add(row.i);
+function partition(rows,limit,cost) {
+  const groups=[];
+  let group=[],size=0;
+  for (const row of rows) {
+    const n=cost(row);
+    if (group.length && size+n>limit) {
+      groups.push(group);
+      group=[];
+      size=0;
+    }
+    group.push(row);
+    size+=n;
   }
-  for (const row of ranked) if (chosen.size<8) chosen.add(row.i);
-  return [...chosen].sort((a,b)=>a-b).map(i=>blocks[i]);
+  if (group.length) groups.push(group);
+  return groups;
+}
+
+export const textParts=blocks=>partition(blocks,14000,b=>b.text.length+b.id.length+48);
+
+export function catalogs(review) {
+  const rows=review.concepts.map(({id,title,classId,aliases,definition})=>({id,title,classId,aliases,definition}));
+  return partition(rows.sort((a,b)=>a.title.localeCompare(b.title)),36000,c=>JSON.stringify(c).length);
+}
+
+export function reconcileConcepts(review,catalog,raw) {
+  const allowed=new Set(catalog.map(c=>c.id)), mapping=new Map();
+  const byId=new Map(review.concepts.map(c=>[c.id,c]));
+  for (const {ids} of items(raw,"groups")) {
+    if (!Array.isArray(ids)||ids.length<2||new Set(ids).size!==ids.length||
+      !ids.every(id=>allowed.has(id)&&byId.has(id)&&!mapping.has(id))) continue;
+    const entries=ids.map(id=>byId.get(id)), first=entries[0];
+    if (entries.some(c=>c.classId!==first.classId)||
+      review.edges.some(e=>ids.includes(e.source)&&ids.includes(e.target))) continue;
+    first.aliases=[...new Set(entries.flatMap(c=>[c.title,...(c.aliases||[])]))].filter(t=>t!==first.title);
+    first.evidence=[...new Map(entries.flatMap(c=>c.evidence.map(e=>[e.id,e]))).values()];
+    for (const id of ids) mapping.set(id,first.id);
+  }
+  review.concepts=review.concepts.filter(c=>!mapping.has(c.id)||mapping.get(c.id)===c.id);
+  const edges=new Map();
+  for (const e of review.edges) {
+    e.source=mapping.get(e.source)||e.source;
+    e.target=mapping.get(e.target)||e.target;
+    const key=JSON.stringify([e.source,e.target,e.predicate,e.label]);
+    e.claims=[...new Set([...(edges.get(key)?.claims||[]),...e.claims])];
+    edges.set(key,e);
+  }
+  review.edges=[...edges.values()];
+  if (review.ontology) {
+    review.types=review.ontology.types;
+    finishOntology(review,{types:review.types.map(t=>t.id),parents:review.types.map(t=>({child:t.id,parent:t.parent}))});
+  }
 }
 
 export const termLabels = row => [...new Set((Array.isArray(row?.terms)?row.terms:[])
@@ -69,8 +105,24 @@ export function termIndex(claims) {
 export function synthesisGroups(claims) {
   if (claims.length<=10) return [claims];
   const ordered=new Map();
-  for (const ids of [...termIndex(claims).values()].sort((a,b)=>a.length-b.length)) {
-    if (ids.length>1) for (const id of ids) ordered.set(id,null);
+  const index=new Map(), paper=new Map(claims.map(c=>[c.id,c.paper]));
+  for (const [label,ids] of termIndex(claims)) {
+    const key=label.normalize("NFKC").toLowerCase();
+    if (!index.has(key)) index.set(key,new Set());
+    for (const id of ids) index.get(key).add(id);
+  }
+  for (const ids of [...index.values()].sort((a,b)=>a.size-b.size)) {
+    if (ids.size<2) continue;
+    const groups=new Map();
+    for (const id of ids) {
+      const pid=paper.get(id);
+      if (!groups.has(pid)) groups.set(pid,[]);
+      groups.get(pid).push(id);
+    }
+    const count=Math.max(...[...groups.values()].map(g=>g.length));
+    for (let i=0;i<count;i++) {
+      for (const group of groups.values()) if (group[i]) ordered.set(group[i],null);
+    }
   }
   for (const claim of claims) ordered.set(claim.id,claim);
   const values=[...ordered.values()], groups=[];
@@ -100,7 +152,6 @@ export function claimsFrom(raw,paper,source) {
     claims.push({id:paper.id+":"+(claims.length+1),paper:paper.id,block:block.id,
       kind:source.kind,url:block.url||source.url,quote,claim,sourceVersion:source.version,
       terms:termLabels(row),limits:string(row.limits,360),sourceText:block.text,...(triple?{triple}:{})});
-    if (claims.length===3) break;
   }
   return claims;
 }
@@ -174,11 +225,11 @@ export function mergeReviews(parts,config) {
     }
     for (const c of review.concepts) {
       const classId=kind.get(c.classId);
-      const id=unique(concepts,c.id,{title:c.title,classId});
+      const id=unique(concepts,c.id,{title:c.title,classId,definition:c.definition});
       term.set(c.id,id);
       const prior=concepts.get(id), depth=item=>Number(Boolean(item.detail))+Number(Boolean(item.nuance));
       const best=prior && depth(prior)>=depth(c)?prior:c;
-      concepts.set(id,{...best,id,classId,evidence:[...(prior?.evidence||[]),...c.evidence]});
+      concepts.set(id,{...best,id,classId,aliases:[...new Set([...(prior?.aliases||[]),...(c.aliases||[])])],evidence:[...(prior?.evidence||[]),...c.evidence]});
     }
     for (const edge of review.edges) {
       const source=term.get(edge.source),target=term.get(edge.target);
@@ -301,12 +352,20 @@ export function markdown(state) {
   const ru=state.project.language==="ru", review=activeReview(state), valid=new Map(allowed(state).map(p=>[p.id,p]));
   const label = input=>String(input).replace(/[\r\n]/g," ").replace(/[\[\]<>\\]/g,"\\$&");
   const result=["# "+label(review?.title||localized(state.project,"title")),""];
+  if (review?.coverage?.fullTexts) for (const [key,paper] of valid) if (paper.status!=="include") valid.delete(key);
   if (review?.stale) result.push("> "+(ru?"Корпус изменился после сборки.":"The corpus changed since this review was built."),"");
   if (review?.intro) result.push(review.intro,"");
+  if (review?.coverage?.fullTexts && !review.stale) {
+    const n=review.inspected.length, total=n+review.omitted.length;
+    result.push(ru?"Полные тексты: "+n+" из "+total+".":"Full texts: "+n+" of "+total+".","");
+    for (const id of review.omitted) if (valid.has(id)) result.push((ru?"- Нет полного текста: ":"- Missing full text: ")+label(valid.get(id).title));
+    result.push("");
+  }
   for (const term of review?.concepts||[]) {
     const entries=term.evidence.filter(e=>valid.has(e.paper));
     if (!entries.length) continue;
     result.push("## "+label(term.title),"",term.definition,"");
+    if (term.aliases?.length) result.push((ru?"Другие названия: ":"Also known as: ")+term.aliases.map(label).join(", "),"");
     if (term.detail) result.push(ru?"### Как это работает":"### How it works","",term.detail,"");
     if (term.nuance) result.push(ru?"### Нюансы и границы применимости":"### Distinctions and limits","",term.nuance,"");
     result.push(ru?"**Источники**":"**Sources**","");

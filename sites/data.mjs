@@ -59,7 +59,12 @@ export async function updateProject(db, owner, id, callback) {
 
 export function activeReview(state) {
   const review = state.reviews[state.project.language];
-  return review ? {...review,stale:review.revision !== state.project.revision} : null;
+  if (!review) return null;
+  const stale=review.revision!==state.project.revision;
+  if (!stale || !review.coverage?.fullTexts) return {...review,stale};
+  const included=new Set(state.papers.filter(p=>p.status==="include").map(p=>p.id));
+  const concepts=review.concepts.map(c=>({...c,evidence:c.evidence.filter(e=>included.has(e.paper))})).filter(c=>c.evidence.length);
+  return {...review,stale,concepts,intro:"",edges:[],notes:[],supporting:[]};
 }
 
 export function locate(state, id) {
@@ -146,12 +151,13 @@ export async function digest(text) {
   return [...new Uint8Array(value)].map(b => b.toString(16).padStart(2,"0")).join("");
 }
 
-export async function sourceOf(db, projectId, paper, version="") {
+export async function sourceOf(db, projectId, paper, version="", preferFullText=false) {
   const row = version ? await db.prepare(
     "SELECT digest,data FROM workspace_source WHERE project=? AND paper=? AND digest=?"
   ).bind(projectId,paper.id,version).first() : await db.prepare(
-    "SELECT digest,data FROM workspace_source WHERE project=? AND paper=? ORDER BY saved_at DESC,rowid DESC LIMIT 1"
-  ).bind(projectId,paper.id).first();
+    `SELECT digest,data FROM workspace_source WHERE project=? AND paper=?
+     ORDER BY (? AND json_extract(data,'$.kind')='fulltext') DESC,saved_at DESC,rowid DESC LIMIT 1`
+  ).bind(projectId,paper.id,Number(preferFullText)).first();
   if (row) return {...JSON.parse(row.data),version:row.digest};
   const fallback = {kind:paper.abstractIsExcerpt?"excerpt":"abstract",url:paper.url,
     blocks:paper.abstract?[{id:"abstract",text:paper.abstract}]:[]};
@@ -193,7 +199,6 @@ export function blocksFrom(text) {
       for (let offset=0; offset<value.length; offset+=2000) {
         blocks.push({id:`p${page+1}-${index+1}${offset ? "-" + (offset/2000+1) : ""}`,
           page:page+1,text:value.slice(offset,offset+2000)});
-        if (blocks.length === 600) return blocks;
       }
     }
   }

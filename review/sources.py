@@ -10,13 +10,15 @@ from datetime import date
 from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
+from http.client import HTTPException
+from io import BytesIO
 from itertools import zip_longest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic, sleep, time
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, build_opener
 from xml.etree import ElementTree
 
@@ -766,9 +768,6 @@ def import_arxiv_text(paper):
     arxiv = paper.get("arxiv", "")
     if not ARXIV.fullmatch(arxiv):
         raise ValueError("This publication has no arXiv identifier. Paste a source excerpt instead.")
-    pdftotext = shutil.which("pdftotext")
-    if not pdftotext:
-        raise ValueError("Install Poppler pdftotext or paste source text.")
     # Resolve a concrete revision before downloading. Citations keep the version they were checked against.
     if not re.search(r"v\d+$", arxiv):
         request = Request("https://arxiv.org/abs/" + arxiv, headers={"User-Agent": "ConceptualReview/0.1"})
@@ -778,10 +777,34 @@ def import_arxiv_text(paper):
             raise ValueError("Could not resolve a stable arXiv revision. Paste source text instead.")
         arxiv += "v" + str(max(map(int, versions)))
     url = "https://arxiv.org/pdf/" + arxiv
-    request = Request(url, headers={"User-Agent": "ConceptualReview/0.1"})  # noqa: S310 - fixed arXiv HTTPS origin
+    return import_pdf(url)
+
+
+def import_pdf(url):
+    request = Request(url, headers={"User-Agent": "ConceptualReview/0.1"})  # noqa: S310 - allowlisted HTTPS origins only
     pdf = read_http_bytes(request, 25, MAX_SOURCE_BYTES)
-    if not pdf.startswith(b"%PDF-"):
+    return pdf_source(pdf, url)
+
+
+def pdf_source(pdf, url):
+    if not pdf.startswith(b"%PDF-") or len(pdf) > MAX_SOURCE_BYTES:
         raise ValueError("Source PDF is missing or larger than 16 MB")
+    blocks = source_blocks(pdf_text(pdf))
+    if not blocks:
+        raise ValueError("No searchable text in the PDF. Add the complete article text.")
+    return {"kind": "fulltext", "url": url, "blocks": blocks}
+
+
+def pdf_text(pdf):
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        # Packaged desktop builds also work without a system Poppler installation.
+        try:
+            from pypdf import PdfReader
+
+            return "".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
+        except Exception as exc:
+            raise ValueError("Could not read the PDF. Add the complete article text.") from exc
     with TemporaryDirectory(prefix="review-paper-") as cwd:
         file = Path(cwd) / "paper.pdf"
         file.write_bytes(pdf)
@@ -798,7 +821,80 @@ def import_arxiv_text(paper):
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             timeout=35,
         )
-    blocks = source_blocks(result.stdout.decode("utf-8", errors="replace"))
-    if not blocks:
-        raise ValueError("No searchable text in the PDF. Paste an excerpt instead.")
-    return {"kind": "fulltext", "url": url, "blocks": blocks}
+    return result.stdout.decode("utf-8", errors="replace")
+
+
+# Use fixed academic hosts. Catalog URLs and redirects are not trusted as arbitrary download targets.
+PDF_HOSTS = {
+    "aclanthology.org",
+    "openreview.net",
+    "proceedings.mlr.press",
+    "papers.nips.cc",
+    "proceedings.neurips.cc",
+    "www.jmlr.org",
+    "jmlr.org",
+    "openaccess.thecvf.com",
+    "acm.org",
+    "dl.acm.org",
+    "www.nature.com",
+    "link.springer.com",
+    "www.mdpi.com",
+    "journals.plos.org",
+    "www.frontiersin.org",
+    "pdfs.semanticscholar.org",
+    "pmc.ncbi.nlm.nih.gov",
+    "europepmc.org",
+    "www.sciencedirect.com",
+}
+IMPORT_ERRORS = (OSError, ValueError, HTTPException, subprocess.SubprocessError)
+
+
+def import_full_text(paper):
+    if paper.get("arxiv"):
+        return import_arxiv_text(paper)
+    doi = paper.get("doi") or ""
+    if doi.lower().startswith("10.48550/arxiv."):
+        return import_arxiv_text({"arxiv": doi[len("10.48550/arxiv.") :]})
+    urls = [paper.get("url")]
+    key = paper.get("openalex") or ("https://doi.org/" + doi if doi else "")
+    if key:
+        try:
+            record = alex_request("/" + quote(key, safe=":/"))
+            locations = record.get("locations") if isinstance(record, dict) else None
+            if isinstance(locations, list):
+                urls.extend(
+                    item.get("pdf_url")
+                    for item in locations
+                    if isinstance(item, dict) and item.get("is_oa")
+                )
+        except (OSError, HTTPException, ValueError):
+            pass
+    identifier = s2_identifier(paper) or ("PMID:" + paper["pmid"] if paper.get("pmid") else None)
+    if identifier:
+        try:
+            record = s2_request(
+                "/paper/" + quote(identifier, safe=":"), {"fields": "externalIds,openAccessPdf"}
+            )
+            if isinstance(record, dict):
+                if isinstance(pdf := record.get("openAccessPdf"), dict):
+                    urls.append(pdf.get("url"))
+                if isinstance(external := record.get("externalIds"), dict):
+                    arxiv = external.get("ArXiv")
+                    if isinstance(arxiv, str) and ARXIV.fullmatch(arxiv):
+                        return import_arxiv_text({"arxiv": arxiv})
+        except IMPORT_ERRORS:
+            pass
+    for url in dict.fromkeys(u for u in urls if isinstance(u, str)):
+        try:
+            parts = urlsplit(url)
+            if parts.scheme != "https" or parts.username is not None or parts.port is not None:
+                continue
+            if parts.hostname == "arxiv.org":
+                ident = parts.path.removeprefix("/pdf/").removeprefix("/abs/").removesuffix(".pdf")
+                if ARXIV.fullmatch(ident):
+                    return import_arxiv_text({"arxiv": ident})
+            if parts.netloc in PDF_HOSTS:
+                return import_pdf(url)
+        except IMPORT_ERRORS:
+            continue
+    raise ValueError("No readable open PDF found. Add the complete article text.")

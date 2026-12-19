@@ -65,8 +65,8 @@ class PipelineTests(unittest.TestCase):
 
     def test_parallel_review_preserves_corpus_order_and_verification_scope(self):
         quote = "Count the evidence carefully"
-        source = {"blocks": [{"id": "a", "text": quote}], "kind": "excerpt", "url": "https://example.test"}
-        pairs = [(p, source) for p in papers(0, 10)]
+        source = {"blocks": [{"id": "a", "text": quote}], "kind": "fulltext", "url": "https://example.test"}
+        pairs = [({**p, "status": "include"}, source) for p in papers(0, 10)]
         extract_pair = Barrier(2, timeout=5)
         verify_pair = Barrier(2, timeout=5)
         caller = get_ident()
@@ -112,3 +112,25 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(
                 run.call_args.kwargs["creationflags"], subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             )
+
+    def test_open_access_lookup_is_limited_to_trusted_pdf_hosts(self):
+        record = {
+            "locations": [
+                {"is_oa": True, "pdf_url": "https://unrelated.invalid/x.pdf"},
+                {"is_oa": False, "pdf_url": "https://aclanthology.org/private.pdf"},
+                {"is_oa": True, "pdf_url": "https://aclanthology.org/paper.pdf"},
+            ]
+        }
+        with (
+            patch.object(sources, "alex_request", return_value=record),
+            patch.object(sources, "s2_request", side_effect=OSError),
+            patch.object(sources, "import_pdf", return_value={"kind": "fulltext"}) as fetch,
+        ):
+            self.assertEqual(sources.import_full_text({"doi": "10.1234/abc"})["kind"], "fulltext")
+            fetch.assert_called_once_with("https://aclanthology.org/paper.pdf")
+
+    def test_incomplete_upload_is_not_accepted_as_full_text(self):
+        with self.assertRaises(ValueError):
+            sources.pdf_source(b"this is not a PDF", "https://example.test")
+        with patch.object(sources, "pdf_text", return_value="   "), self.assertRaises(ValueError):
+            sources.pdf_source(b"%PDF-test", "https://example.test")

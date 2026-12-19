@@ -41,7 +41,7 @@ const graphKeys = new WeakMap();
 const paperListMarkup = new WeakMap();
 const isDiscovery = kind => kind === "discover" || kind === "research";
 const navigationDefaults = () => ({
-  page:"board", concept:null, selectedPaper:null, selectedTerm:null, selectedDraftTerm:null, mapLayer:"all",
+  page:"board", concept:null, selectedPaper:null, selectedTerm:null, selectedDraftTerm:null, mapLayer:null,
   paperQuery:"", searchQuery:"", searchResult:null, answer:null,
   camera:{library:{x:0,y:0,zoom:1},terms:{x:0,y:0,zoom:1},knowledge:{x:0,y:0,zoom:1}},
 });
@@ -120,9 +120,10 @@ function sectionHead(heading, description="", extra="", kicker="") {
 
 async function api(path, body=null, params={}) {
   const query = new URLSearchParams({project:view.project, ...params});
+  const pdf = path==="pdf";
   const response = await fetch(`/api/${path}?${query}`, body ? {
-    method:"POST", headers:{"Content-Type":"application/json","X-Review-Request":"1"},
-    body:JSON.stringify({project:view.project, ...body}),
+    method:"POST", headers:{"Content-Type":pdf?"application/pdf":"application/json","X-Review-Request":"1"},
+    body:pdf?body:JSON.stringify({project:view.project, ...body}),
   } : undefined);
   const data = await response.json();
   if (!response.ok) {
@@ -200,7 +201,7 @@ function readHash() {
   try { decoded = id ? decodeURIComponent(id) : null; } catch { decoded = null; }
   if (view.page === "index") view.concept = decoded;
   if (view.page === "knowledge") view.selectedTerm = decoded;
-  view.mapLayer = view.page === "terms" ? "mentions" : "all";
+  view.mapLayer = view.page === "terms" ? "mentions" : null;
   if (view.page === "terms" && decoded) view.selectedDraftTerm = decoded;
   if (view.page === "library" && decoded) {
     view.selectedPaper = decoded;
@@ -655,7 +656,7 @@ function renderPublicationStage() {
   }
 }
 function needsReview() {
-  return counts("include") && (!state.review || state.review.stale) && canVerify();
+  return counts("include") && (!state.review || state.review.stale || (state.review.origin==="model" && !state.review.coverage?.fullTexts)) && canVerify();
 }
 const graphHelp = () => iconButton(t("graphHelp"),"help","graph-help");
 function explainGraphs() {
@@ -798,6 +799,25 @@ function evidenceIndex(review) {
       `<button type="button" data-action="term-evidence" data-term="${esc(name)}">${esc(name)}
         <small>${esc(paperCount(new Set(index.get(name).map(e=>e.paper)).size))}</small>${icon("right",16)}</button>`).join("")}</div></details>`;
 }
+function fullTextCoverage(review) {
+  const coverage = !review?.stale && review?.coverage;
+  const n = coverage?.fullTexts || 0;
+  const missing = (topicJobs(view.project).missing || (n ? review.omitted : []) || [])
+    .map(byId).filter(p=>p?.status==="include");
+  if (!n && !missing.length) {
+    if (!review?.stale && review?.origin==="model" && !coverage?.fullTexts) {
+      return `<p class="state-note">${tr("Этот обзор создан по прежней методике. Соберите его заново, чтобы проанализировать полные тексты.","This review used the previous method. Rebuild to analyze the full texts.")}</p>`;
+    }
+    return "";
+  }
+  const summary = n && !topicJobs(view.project).missing ?
+    tr(`Прочитано полных текстов ${n} из ${n+missing.length} · Фрагментов ${coverage.blocks} · Подтверждено утверждений ${coverage.supported} из ${coverage.extracted}`,
+       `Full texts read ${n} of ${n+missing.length} · Passages ${coverage.blocks} · Claims verified ${coverage.supported} of ${coverage.extracted}`) : tr("Не удалось получить полные тексты.","Could not retrieve the full texts.");
+  return `<section class="state-note full-text-coverage" role="status">${esc(summary)}
+    ${missing.length?`<details ${n?"":"open"}><summary>${esc(t("partialText"))} · ${missing.length}</summary>
+      <p>${tr("Добавьте недостающие тексты и снова соберите обзор. Аннотации и выдержки не используются.","Add the missing texts and build again. Abstracts and excerpts are excluded.")}</p>
+      ${missing.map(p=>`<button type="button" class="btn small" data-action="paste" data-full="1" data-id="${esc(p.id)}">${icon("plus",14)}${esc(p.title)}</button>`).join("")}</details>`:""}</section>`;
+}
 function renderIndex() {
   const review = state.review;
   const concepts = activeConcepts();
@@ -807,7 +827,8 @@ function renderIndex() {
   const mapUrl = concepts.length ? pageHash("knowledge",concept?.id) : "#terms";
   const controls = graphHelp()+`<a class="btn" href="${mapUrl}">${icon("graph",16)}${esc(t("showGraph"))}</a>` +
     exportControl + button(t("build"),"spark","build","primary");
-  let body = `<div class="review-empty"><h2>${esc(t("emptyReview"))}</h2><p>${esc(t("emptyReviewHelp"))}</p></div>`;
+  const coverage = fullTextCoverage(review);
+  let body = `<div class="review-empty"><h2>${esc(t("emptyReview"))}</h2>${coverage?"":`<p>${esc(t("emptyReviewHelp"))}</p>`}</div>`;
   if (review && !concept) {
     body = `<span class="eyebrow">${esc(t(review.origin === "curated" ? "curated" : "modelReview"))}</span><h2>${esc(review.title)}</h2>
       <p>${esc(review.intro)}</p>${concepts.length ? conceptIndex(concepts,false) : ""}
@@ -821,6 +842,7 @@ function renderIndex() {
   if (concept) body = conceptBody(concept);
   content.innerHTML = `${sectionHead(t("reviewTitle"),t("reviewDescription"),controls,title())}
   ${reviewNotice(review)}
+  ${coverage}
   <section class="panel review-busy" hidden role="status" aria-live="polite">
     <div class="research-orbit" aria-hidden="true"><i></i><i></i><i></i><span>${icon("spark",18)}</span></div>
     <div><h2></h2><p></p><progress></progress><ol class="research-steps"></ol></div>
@@ -893,7 +915,7 @@ function selectConcept(id) {
     choice.dispatchEvent(new Event("change"));
   } else {
     view.selectedTerm = id;
-    view.mapLayer = "all";
+    view.mapLayer = null;
     renderKnowledge();
   }
 }
@@ -941,7 +963,8 @@ function renderKnowledge() {
   const concepts = activeConcepts();
   const relations = knowledgeEdges(concepts);
   const terms = selectionTermGraph(papers(),view.language);
-  const layer = !concepts.length ? "mentions" : !terms.nodes.length ? "review" : view.mapLayer;
+  const layer = !concepts.length ? "mentions" : !terms.nodes.length ? "review" :
+    view.mapLayer || (state.review?.coverage?.fullTexts ? "review" : "all");
   const {nodes,edges,ids} = conceptMap(concepts,relations,terms,layer);
   const byTerm = new Map(nodes.map(node=>[node.id,node]));
   const shown = edges.map(e=>e.kind==="related" ? {...e,label:`${t("termCooccurrence")} · ${paperCount(e.count)}`} : e);
@@ -1062,6 +1085,7 @@ function bindForm(selector, handler) {
     } catch (exc) {
       if (error) {
         const messages = new Map([
+          ["Unreadable PDF",tr("Не удалось прочитать PDF. Добавьте полный текст вручную.","Cannot read the PDF. Paste the complete paper instead.")],
           ["Invalid model ID",tr("Проверьте ID модели. Пробелы недопустимы.","Check the model ID. Spaces are not allowed.")],
           ["Key variable must be OPENAI_API_KEY or REVIEW_<NAME>_API_KEY",tr("Введите OPENAI_API_KEY или REVIEW_<ИМЯ>_API_KEY.","Enter OPENAI_API_KEY or REVIEW_<NAME>_API_KEY.")],
         ]);
@@ -1135,20 +1159,42 @@ async function openSavedSource(id, block, version, offset=0, trigger=null) {
     heading.focus({preventScroll:true});
   }
 }
-function openExcerpt(id) {
+function openExcerpt(id,full=false) {
   const p = byId(id);
   if (!p) return;
   dialog(t("importText"), `<form id="excerpt-form"><p>${esc(p.title)}</p>
     ${labeled("sourceUrl","url",'type="url" maxlength="900"',p.url)}
     ${p.guide && p.status==="inbox" && canMakeCards()?
       `<small>${tr("При изменении текста модель карточек получит до 12 000 знаков для новой серии.","If you change the text, the card model will receive up to 12,000 characters for a new guide.")}</small>`:""}
-    ${labeled("sourceText","text",'required maxlength="260000" rows="8"',"","textarea")}
+    ${hosted()?"":`<label class="form-label">${tr("PDF с текстовым слоем, до 16 МБ","Searchable PDF, up to 16 MB")}<input type="file" name="pdf" accept=".pdf,application/pdf"></label>`}
+    ${labeled("sourceText","text",'required rows="7"',"","textarea")}
+    <label class="review-cache"><input type="checkbox" name="fullText" ${full?"required":""}>
+      ${tr("Я вставил полный текст статьи","I pasted the complete paper")}</label>
+    <p class="field-hint">${tr("В обзор попадут только полные тексты. Короткую выдержку можно сохранить для поиска.","Only complete papers are used for the review. You can save an excerpt for search.")}</p>
     ${formFooter(t("save"))}</form>`);
+  const fields = modal.querySelector("#excerpt-form").elements;
+  fields.pdf?.addEventListener("change",()=>{
+    const chosen=Boolean(fields.pdf.files.length);
+    fields.text.disabled=fields.fullText.disabled=fields.url.disabled=chosen;
+    fields.fullText.checked=chosen;
+  });
   bindForm("#excerpt-form", async data => {
-    const saved = await api("source",{paper:id,...data});
+    if (data.pdf?.size>16000000) throw new Error(tr("PDF превышает 16 МБ.","PDF exceeds 16 MB."));
+    if (data.text?.length>260000) throw new Error(tr("Допускается до 260 000 знаков.","The limit is 260,000 characters."));
+    if (full && !data.pdf?.name && data.fullText!=="on") throw new Error(t("fullTextRequired"));
+    const saved = data.pdf?.name ? await api("pdf",data.pdf,{paper:id}) :
+      await api("source",{paper:id,url:data.url,text:data.text,fullText:data.fullText==="on"});
+    if (data.pdf?.name || data.fullText==="on") {
+      const topic=topicJobs(view.project);
+      if (topic.missing) {
+        topic.missing=topic.missing.filter(pid=>pid!==id);
+        if (!topic.missing.length) topic.missing=null;
+      }
+    }
     await load();
-    openPaper(id);
-    announceSaved(saved, t("done"));
+    if (full) modal.close();
+    else openPaper(id);
+    announceSaved(saved, full ? tr("Источник сохранён. Повторите сборку обзора.","Source saved. Build the review again.") : t("done"));
   });
 }
 function openJournal() {
@@ -1568,7 +1614,7 @@ function confirmReview() {
   if (!counts("include")) return announce(tr("Сначала включите хотя бы одну статью.","Include at least one paper first."));
   if (!canVerify()) { announce(t("emptyReviewHelp")); return openSettings(); }
   const project = view.project;
-  const n = papers().filter(kept).length;
+  const n = counts("include");
   const search = config().search;
   const names = [search?.provider !== "builtin" && search?.model, config().verify?.model].filter(Boolean);
   dialog(t("build"),`<form id="review-form"><p><strong>${esc(paperCount(n))}</strong> · ${esc([...new Set(names)].join(" / "))}</p>
@@ -1669,7 +1715,8 @@ function renderResearch(arena, job) {
 function buildProgress(data) {
   const {stage,checked,total,activity}=data;
   const counted = total>0 && Number.isInteger(checked);
-  const unit = ["extract","import"].includes(stage) ? t("reviewSourcesDone") : t("reviewGroupsDone");
+  const unit = stage==="extract" && !hosted() ? t("reviewPartsDone") :
+    ["extract","import"].includes(stage) ? t("reviewSourcesDone") : t("reviewGroupsDone");
   const count = counted ? `${unit} ${checked} / ${total}` : "";
   const subject = counted && checked<total ? activity : "";
   return {count,subject};
@@ -1695,7 +1742,7 @@ function renderJob(job) {
       if (count) bar.value=job.data.checked;
       else bar.removeAttribute("value");
       const steps=busy.querySelector("ol");
-      const stages=(job.data.stages || [job.data.stage]).filter(key=>["import","extract","verify","synthesize","audit"].includes(key));
+      const stages=(job.data.stages || [job.data.stage]).filter(key=>["import","extract","verify","synthesize","audit","reconcile"].includes(key));
       const markup=stages.length>1 ? stages.map(key=>
         `<li ${key===job.data.stage ? 'aria-current="step"' : ""}>${esc(t(key))}</li>`).join("") : "";
       if (steps.innerHTML!==markup) steps.innerHTML=markup;
@@ -1720,6 +1767,7 @@ function jobMessage(job) {
   const data = job.data;
   if (job.state === "cancelled") return t("searchStopped");
   if (job.state === "failed") {
+    if (data.code==="fulltext_required") return t("fullTextRequired");
     const label = connectionText[data.code] || (data.code === "model_required" ? "pickModelFirst" : "");
     return [label ? t(label) : (data.message || t("failed")),modelIssueText(data.modelIssue)].filter(Boolean).join(" · ");
   }
@@ -1739,7 +1787,7 @@ function jobMessage(job) {
   if (job.kind === "build") return [
     `${t("addedConcepts")} ${data.concepts}`,
     data.reused && `${t("reviewReused")} ${data.reused}`,
-    data.omitted && `${t("omitted")} ${data.omitted}`,
+    data.omitted && !data.sourceWarnings?.length && `${t("omitted")} ${data.omitted}`,
     data.sourceWarnings?.length && `${t("partialText")} ${data.sourceWarnings.length}`,
     data.typedRelations === 0 && t("noTypedRelations"),
   ].filter(Boolean).join(" · ");
@@ -1770,6 +1818,7 @@ async function pollTopic(project) {
     else jobTopics.delete(project);
     if (latest && !active && latest.id > (topic.seen ?? latest.id - (wanted ? 1 : 0))) {
       topic.completion = latest;
+      if (latest.kind==="build") topic.missing=latest.data.code==="fulltext_required"?latest.data.sourceWarnings:null;
       topic.reload = true;
     }
     if (latest && !active) topic.seen = latest.id;
@@ -1894,7 +1943,7 @@ const actions = {
     if (p) return decide(p.id,button.dataset.status);
   },
   related:button => openDiscovery(button.dataset.id),
-  "saved-source":button => openSavedSource(button.dataset.id,button.dataset.block,button.dataset.version), paste:button => openExcerpt(button.dataset.id),
+  "saved-source":button => openSavedSource(button.dataset.id,button.dataset.block,button.dataset.version), paste:button => openExcerpt(button.dataset.id,button.dataset.full==="1"),
   "source-page":button => openSavedSource(button.dataset.id,null,button.dataset.version,Number(button.dataset.offset),button),
   import:async button => { await startJob("import",{paper:button.dataset.id},true); modal.close(); },
   "graph-help":explainGraphs,

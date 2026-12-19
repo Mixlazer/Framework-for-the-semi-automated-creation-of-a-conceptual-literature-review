@@ -18,7 +18,7 @@ def articles(n):
         url = f"https://example.test/measurement-{i}"
         paper = {"id": f"p{i}", "title": f"Paper {i}", "url": url, "status": "include"}
         block = {"id": "e", "text": f"Measure {i} counts correctly classified samples."}
-        pairs.append((paper, {"blocks": [block], "kind": "excerpt", "url": url, "version": str(i)}))
+        pairs.append((paper, {"blocks": [block], "kind": "fulltext", "url": url, "version": str(i)}))
     return pairs
 
 
@@ -55,6 +55,8 @@ def offline(_route, instruction, data, _language, **_options):
             for term, refs in data["termIndex"].items()
         ]
         return {"concepts": concepts}
+    if instruction.startswith(knowledge.PROMPTS["reconcile"]):
+        return {"groups": []}
     assert instruction.startswith(knowledge.PROMPTS["audit"])
     assert all(ref in data["claims"] for c in data["concepts"] for ref in c["claims"])
     return {"definitionsOnly": [c["id"] for c in data["concepts"]]}
@@ -148,6 +150,11 @@ class CoverageTests(unittest.TestCase):
                 )["id"]
                 app.post("/api/decision", {"project": project, "paper": pid, "status": "include"})
 
+                app.post(
+                    "/api/source",
+                    {"project": project, "paper": pid, "text": s["blocks"][0]["text"], "fullText": True},
+                )
+
                 def build(**kwargs):
                     with app.store.db() as db:
                         cfg = app.store.project(db, project)
@@ -169,6 +176,7 @@ class CoverageTests(unittest.TestCase):
                         "project": project,
                         "paper": pid,
                         "text": "Measure 2 counts correctly classified samples.",
+                        "fullText": True,
                         "url": p["url"],
                     },
                 )
@@ -184,3 +192,110 @@ class CoverageTests(unittest.TestCase):
         self.assertIn(blocks[8], selected)
         self.assertIn(blocks[9], selected)
         self.assertNotIn(blocks[-1], selected)
+
+    def test_entire_paper_in_order_without_card_limits_or_unapproved_sources(self):
+        from review.store import source_blocks
+
+        blocks = source_blocks(
+            "\n\n".join(f"Measure {i} counts correctly classified samples." for i in range(1208))
+        )
+        self.assertEqual(len(blocks), 1208)
+        pairs = articles(4)
+        pairs[0][1]["blocks"] = blocks
+        pairs[1][1]["kind"] = "abstract"
+        pairs[2][1]["kind"] = "excerpt"
+        pairs[3][0]["status"] = "external"
+        seen = {}
+
+        def generate(route, instruction, data, language, **kwargs):
+            if instruction.startswith(knowledge.PROMPTS["extract"]):
+                self.assertEqual(data["title"], "Paper 0")
+                batch = data["blocks"]
+                seen[data["part"]] = batch
+                return {
+                    "claims": [
+                        {
+                            "block": b["id"],
+                            "quote": b["text"],
+                            "claim": b["text"],
+                            "terms": [" ".join(b["text"].split()[:2])],
+                        }
+                        for b in batch[-4:]
+                    ]
+                }
+            return offline(route, instruction, data, language, **kwargs)
+
+        review = knowledge.review_with_models(
+            CONFIG, pairs, {}, ROUTE, lambda *_a, **_k: None, generate=generate
+        )
+        self.assertGreater(len(seen), 1)
+        self.assertEqual([b for i in sorted(seen) for b in seen[i]], blocks)
+        self.assertEqual(review["inspected"], ["p0"])
+        self.assertEqual(review["omitted"], ["p1", "p2"])
+        self.assertEqual(review["coverage"]["blocks"], 1208)
+        self.assertEqual(review["coverage"]["extracted"], 4 * len(seen))
+        self.assertEqual(review["termIndex"]["Measure 1207"], [f"p0:{4 * len(seen)}"])
+
+    def test_cross_paper_synonyms_keep_quotes_and_reject_invalid_groups(self):
+        def generate(route, instruction, data, language, **kwargs):
+            if instruction.startswith(knowledge.PROMPTS["reconcile"]):
+                return {
+                    "groups": [
+                        {"ids": ["measure-3", "unknown"]},
+                        {"ids": ["measure-0", "measure-10"]},
+                        {"ids": ["measure-10", "measure-1"]},
+                    ]
+                }
+            return offline(route, instruction, data, language, **kwargs)
+
+        result = knowledge.review_with_models(
+            CONFIG, articles(11), {}, ROUTE, lambda *_a, **_k: None, generate=generate
+        )
+        self.assertEqual(len(result["concepts"]), 10)
+        self.assertEqual(result["coverage"]["cited"], 11)
+        first = result["concepts"][0]
+        self.assertEqual(first["aliases"], ["Measure 10"])
+        export = knowledge.export_index(CONFIG, dict(result, stale=False), [p for p, _ in articles(11)])
+        self.assertIn("Also known as: Measure 10", export)
+        self.assertEqual({e["paper"] for e in first["evidence"]}, {"p0", "p10"})
+
+    def test_incomplete_corpus_never_submits_abstracts_or_excerpts(self):
+        pairs = articles(2)
+        pairs[0][1]["kind"] = "abstract"
+        pairs[1][1]["kind"] = "excerpt"
+        with (
+            patch.object(providers, "generate") as model,
+            self.assertRaises(providers.ProviderError) as error,
+        ):
+            knowledge.review_with_models(CONFIG, pairs, {}, ROUTE, lambda *_a, **_k: None)
+        self.assertEqual(error.exception.code, "fulltext_required")
+        model.assert_not_called()
+
+    def test_synthesis_compares_papers_before_processing_more_claims_from_one_source(self):
+        claims = [
+            {"id": f"{paper}:{i}", "paper": paper, "terms": [label]}
+            for paper, label in (("paper-a", "LoRA"), ("paper-b", "lora"))
+            for i in range(13)
+        ]
+        groups = knowledge.synthesis_groups(claims)
+        self.assertEqual([x["paper"] for x in groups[0]], ["paper-a", "paper-b"] * 5)
+        self.assertCountEqual([c["id"] for group in groups for c in group], [c["id"] for c in claims])
+
+    def test_read_cached_complete_text_even_after_adding_excerpt(self):
+        with TemporaryDirectory() as temp:
+            app = App(Path(temp) / "test.sqlite")
+            with app.pool, app.cards.pool:
+                project = app.new_project({**CONFIG, "verify": ROUTE})["id"]
+                p, s = articles(1)[0]
+                pid = app.post(
+                    "/api/papers", {"project": project, "identifier": p["url"], "title": p["title"]}
+                )["id"]
+                ref = {"project": project, "paper": pid}
+                app.post("/api/decision", {**ref, "status": "include"})
+                app.post("/api/source", {**ref, "text": s["blocks"][0]["text"], "fullText": True})
+                app.post("/api/source", {**ref, "text": "Excerpt for search only."})
+                with app.store.db() as db:
+                    pairs, _ = knowledge.evidence_payload(app.store, db, project)
+                    self.assertEqual(pairs[0][1]["kind"], "fulltext")
+                    self.assertEqual(pairs[0][1]["blocks"][0]["text"], s["blocks"][0]["text"])
+                    self.assertEqual(app.store.source(db, project, pairs[0][0])["kind"], "excerpt")

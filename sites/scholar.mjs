@@ -158,31 +158,32 @@ export async function importHtml(paper) {
   const {url,tree} = await html(paper);
   const main = DomUtils.findAll(n=>n.name==="article" || hasClass(n,"ltx_document"),tree.children)[0];
   if (!main) throw new Problem("This arXiv work has no readable HTML version",502);
-  const candidates = DomUtils.findAll(n=>n.name==="p" || n.name==="figcaption" ||
-    (/^h[1-4]$/.test(n.name) && hasClass(n,"ltx_title")),main.children);
-  // Preserve real HTML anchors when they exist. They can be used to open the corresponding passage.
+  // Read the article in document order, including tables, captions, equations and appendices.
   const blocks = [];
-  const used = new Set();
-  for (const node of candidates) {
-    const value = text(node).slice(0,8000);
-    if (value.length < 20) continue;
-    let parent = node;
-    let fragment = "";
-    while (parent && parent !== main) {
-      if (hasClass(parent,"ltx_bibliography")) break;
-      fragment ||= parent.attribs?.id || "";
-      parent=parent.parent;
+  let pending=[];
+  function flush(anchor) {
+    for (const block of blocksFrom(clean(pending.join("")))) {
+      blocks.push({id:"html-"+(blocks.length+1),text:block.text,
+        url:anchor?url+"#"+encodeURIComponent(anchor):url});
     }
-    if (parent !== main) continue;
-    for (const block of blocksFrom(value)) {
-      const id = "html-" + (blocks.length+1), target = fragment ? url + "#" + encodeURIComponent(fragment) : url;
-      if (used.has(block.text)) continue;
-      used.add(block.text);
-      blocks.push({id,text:block.text,url:target});
-      if (blocks.length >= 440) break;
-    }
-    if (blocks.length >= 440) break;
+    pending=[];
   }
+  function visit(node,anchor) {
+    if (node.type==="text") { pending.push(node.data); return; }
+    if (!node.name || ["script","style","nav","annotation","annotation-xml"].includes(node.name) ||
+      hasClass(node,"ltx_bibliography")) return;
+    if (node.name==="br") { pending.push(" "); return; }
+    const boundary=["section","div","article","p","li","tr","figcaption","pre","blockquote","h1","h2","h3","h4"].includes(node.name);
+    if (boundary) flush(anchor);
+    const target=boundary && node.attribs?.id || anchor;
+    if (node.name==="math" && node.attribs?.alttext) pending.push(node.attribs.alttext);
+    else for (const child of node.children||[]) visit(child,target);
+    if (node.name==="td"||node.name==="th") pending.push(" ");
+    if (boundary) flush(target);
+  }
+  visit(main,"");
+  flush("");
+  if (new TextEncoder().encode(JSON.stringify(blocks)).length>1800000) throw new Problem("Article exceeds hosted storage limit",413);
   if (!blocks.length) throw new Problem("Could not extract passages from the arXiv HTML source",502);
   return {kind:"fulltext",url,blocks};
 }

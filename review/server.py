@@ -400,6 +400,13 @@ class App:
             except OSError as exc:
                 raise ValueError("The workspace folder could not open") from exc
             return {"ok": True}
+        if route == "/api/pdf":
+            with self.store.db() as db:
+                paper = self.store.paper(db, project, line(body, "paper", 300))
+            try:
+                upload = sources.pdf_source(body["pdf"], paper["url"])
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise ValueError("Unreadable PDF") from exc
         if route == "/api/papers":
             paper = paper_input(body)
         reply = {"ok": True}
@@ -468,9 +475,14 @@ class App:
                         saved,
                         {"kind": "excerpt", "url": saved["url"], "blocks": source_blocks(excerpt)},
                     )
+            elif route == "/api/pdf":
+                paper = self.store.paper(db, project, paper["id"])
+                refresh_guide = self.store.save_source(db, project, paper, upload)
             elif route == "/api/source":
                 paper = self.store.paper(db, project, line(body, "paper", 300))
-                value = line(body, "text", 260000)
+                value = line(body, "text", 260001)
+                if len(value) > 260000:
+                    raise ValueError("Source exceeds 260000 characters")
                 if not value:
                     raise ValueError("Enter source text")
                 ref = line(body, "url", 900) or paper["url"]
@@ -478,7 +490,14 @@ class App:
                 if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
                     raise ValueError("The source citation must be a public HTTPS URL")
                 refresh_guide = self.store.save_source(
-                    db, project, paper, {"kind": "excerpt", "url": ref, "blocks": source_blocks(value)}
+                    db,
+                    project,
+                    paper,
+                    {
+                        "kind": "fulltext" if body.get("fullText") is True else "excerpt",
+                        "url": ref,
+                        "blocks": source_blocks(value),
+                    },
                 )
             elif route == "/api/jobs":
                 kind = body.get("kind")
@@ -512,7 +531,7 @@ class App:
                 )
         if route in ("/api/decision", "/api/undo", "/api/cancel-search"):
             self.start_similar(project)
-        if route == "/api/source" and refresh_guide and paper["status"] == "inbox":
+        if route in ("/api/source", "/api/pdf") and refresh_guide and paper["status"] == "inbox":
             self.cards.enqueue(project, [paper["id"]], config["settings"])
         if route == "/api/jobs":
             self.pool.submit(self.job, job, project, kind, body, config)
@@ -577,20 +596,13 @@ class App:
                 settings = config["settings"]
                 if settings.get("verify", {}).get("provider", "builtin") == "builtin":
                     raise ValueError("Select a verification model to generate analytic cards")
-                if body.get("importSources", True):
-                    missing = [
-                        (p, src)
-                        for p, src in pairs
-                        if p.get("arxiv") and src["kind"] not in ("fulltext", "excerpt")
-                    ]
-                    if missing:
-                        pairs, revision, warnings = self.import_missing(
-                            project, pairs, missing, revision, progress
-                        )
-                    else:
-                        warnings = []
-                else:
-                    warnings = []
+                missing = [(p, src) for p, src in pairs if src["kind"] != "fulltext" or not src["blocks"]]
+                warnings = [p["id"] for p, _ in missing]
+                if missing and body.get("importSources", True):
+                    pairs, revision, warnings = self.import_missing(
+                        project, pairs, missing, revision, progress
+                    )
+                snapshot["sourceWarnings"] = warnings
                 # Retry an interrupted build only on the exact same corpus. After a successful
                 # build keep just extraction/verification responses, keyed by complete model
                 # request (including route, instructions, language, workspace and evidence).
@@ -686,7 +698,7 @@ class App:
                 progress(kind, 3)
                 with self.store.db() as db:
                     paper = self.store.paper(db, project, line(body, "paper", 300))
-                source = sources.import_arxiv_text(paper)
+                source = sources.import_full_text(paper)
                 with self.store.db() as db:
                     db.execute("BEGIN IMMEDIATE")
                     refresh_guide = self.store.save_source(db, project, paper, source)
@@ -721,8 +733,8 @@ class App:
         def acquire(item):
             paper, _ = item
             try:
-                return paper, sources.import_arxiv_text(paper)
-            except (OSError, ValueError, subprocess.SubprocessError):
+                return paper, sources.import_full_text(paper)
+            except sources.IMPORT_ERRORS:
                 return paper, None
 
         imported, warnings = {}, []
@@ -1147,16 +1159,27 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path)
         try:
             if method == "POST":
+                pdf = path.path == "/api/pdf"
+                expected_type = "application/pdf" if pdf else "application/json"
                 if (
                     self.headers.get("X-Review-Request") != "1"
-                    or self.headers.get_content_type() != "application/json"
+                    or self.headers.get_content_type() != expected_type
                 ):
                     self.send(HTTPStatus.FORBIDDEN, {"error": "Expected a local application request"})
                     return
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= MAX_BODY:
-                    raise ValueError("Request body must be between 1 and 600000 bytes")
-                body = json.loads(self.rfile.read(size))
+                limit = sources.MAX_SOURCE_BYTES if pdf else MAX_BODY
+                if not 0 < size <= limit:
+                    raise ValueError(f"Request body must be between 1 and {limit} bytes")
+                if pdf:
+                    query = parse_qs(path.query)
+                    body = {
+                        "project": int(query.get("project", [""])[0]),
+                        "paper": query.get("paper", [""])[0],
+                        "pdf": self.rfile.read(size),
+                    }
+                else:
+                    body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict):
                     raise ValueError("Request body must be a JSON object")
                 self.send(200, self.server.app.post(path.path, body))

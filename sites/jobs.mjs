@@ -1,5 +1,5 @@
-import {Problem,corpus,ids,locate,localized,putLinks,putPaper,readProject,saveSource,sourceOf,string,updateProject} from "./data.mjs";
-import {auditReview,claimsFrom,groundedAnswer,items,modelRank,rank,retrieval,reviewFrom,selectBlocks,tokens} from "./knowledge.mjs";
+import {Problem,ids,locate,localized,putLinks,putPaper,readProject,saveSource,sourceOf,string,updateProject} from "./data.mjs";
+import {auditReview,claimsFrom,groundedAnswer,items,modelRank,rank,retrieval,reviewFrom,textParts,catalogs,reconcileConcepts,tokens} from "./knowledge.mjs";
 import {auditPayload,conciseClaim,mergeReviews,synthesisGroups,termIndex,termLabels} from "./knowledge.mjs";
 import {argumentProfiles} from "./ontology.mjs";
 import {generate} from "./model.mjs";
@@ -191,7 +191,7 @@ async function analysisBuild(env,owner,id,work) {
   const detail=(step,stage,progress,checked,total,activity="")=>({step,public:{stage,progress,checked,total,activity}});
   const title=paper=>read.state.papers.find(p=>p.id===paper)?.title;
   const reading=()=>detail("reading","extract",5+Math.round(work.cursor/work.ids.length*44),
-    work.cursor,work.ids.length,title(work.ids[work.cursor]));
+    work.cursor,work.ids.length,(title(work.ids[work.cursor])||"")+(work.part?" · "+(work.part+1)+"/"+work.partCount:""));
   const verifying=()=>detail("verify","verify",50+Math.round(work.cursor/work.claims.length*17),
     Math.ceil(work.cursor/7),Math.ceil(work.claims.length/7),title(work.claims[work.cursor]?.paper));
   const writing=()=>{
@@ -202,23 +202,24 @@ async function analysisBuild(env,owner,id,work) {
   const checking=()=>detail("audit","audit",88+Math.round(work.cursor/work.drafts.length*10),
     work.cursor,work.drafts.length,work.drafts[work.cursor]?.concepts[0]?.title);
   if (stage==="init") {
-    const eligible=read.state.papers.filter(p=>corpus.has(p.status)).sort((a,b)=>Number(a.status==="external")-Number(b.status==="external"));
+    const eligible=read.state.papers.filter(p=>p.status==="include");
     if (!eligible.some(p=>p.status==="include")) throw new Problem("Include at least one paper before building a review");
     Object.assign(work,{ids:eligible.map(p=>p.id),revision:read.state.project.revision,
-      cursor:0,claims:[],notes:[],omitted:[],warnings:[],inspected:[]});
+      cursor:0,part:0,blocks:0,parts:0,claims:[],notes:[],omitted:[],warnings:[],inspected:[]});
     return reading();
   }
   if (read.state.project.revision!==work.revision) throw new Problem("The corpus changed during generation. Build it again.",409);
   if (stage==="reading") {
     if (work.cursor>=work.ids.length) {
-      if (!work.claims.length) throw new Problem("No claims could be linked to verbatim source text. Import sources or paste excerpts.",409);
+      if (!work.inspected.length) throw new Problem("No complete papers are available. Add full text and retry.",409);
+      if (!work.claims.length) throw new Problem("No claims could be linked to verbatim source text.",409);
       work.cursor=0;
       work.accepted=[];
       return verifying();
     }
-    const p=locate(read.state,work.ids[work.cursor++]);
-    let source=await sourceOf(env.DB,id,p);
-    if (p.arxiv && source.kind==="abstract") {
+    const p=locate(read.state,work.ids[work.cursor]);
+    let source=await sourceOf(env.DB,id,p,"",true);
+    if (p.arxiv && source.kind!=="fulltext") {
       try {
         const imported=await importHtml(p);
         // Keep a versioned immutable source so every generated anchor can be reopened.
@@ -226,16 +227,29 @@ async function analysisBuild(env,owner,id,work) {
         work.revision=source.projectRevision;
       } catch (error) {
         if (error instanceof Problem && error.status===409) throw error;
-        work.warnings.push(p.id);
       }
     }
-    if (!source.blocks.length) work.omitted.push(p.id);
-    else {
-      const blocks=selectBlocks(source.blocks,question);
-      const raw=await generate(search,env,lang,"extract",{question,title:p.title,sourceKind:source.kind,blocks});
-      work.claims.push(...claimsFrom(raw,p,{...source,blocks}));
+    if (source.kind!=="fulltext" || !source.blocks.length) {
+      work.omitted.push(p.id);
+      work.warnings.push(p.id);
+    } else {
+      const parts=textParts(source.blocks), blocks=parts[work.part];
+      const raw=await generate(search,env,lang,"extract",{question,title:p.title,sourceKind:source.kind,
+        part:work.part+1,parts:parts.length,blocks});
+      const seen=new Set(work.claims.filter(c=>c.paper===p.id).map(c=>c.quote));
+      for (const claim of claimsFrom(raw,p,{...source,blocks})) {
+        if (seen.has(claim.quote)) continue;
+        seen.add(claim.quote);
+        work.claims.push({...claim,id:p.id+":"+seen.size});
+      }
+      work.blocks+=blocks.length;
+      work.parts++;
+      work.partCount=parts.length;
+      if (++work.part<parts.length) return reading();
+      work.part=0;
       work.inspected.push(p.id);
     }
+    work.cursor++;
     return reading();
   }
   if (stage==="verify") {
@@ -243,7 +257,7 @@ async function analysisBuild(env,owner,id,work) {
     if (!batch.length) {
       if (!work.accepted.length) throw new Problem("The verification model did not support any extracted claim",502);
       work.groups=synthesisGroups(work.accepted);
-      work.coverage={extracted:work.claims.length,supported:work.accepted.length,
+      work.coverage={fullTexts:work.inspected.length,blocks:work.blocks,parts:work.parts,extracted:work.claims.length,supported:work.accepted.length,
         papers:new Set(work.accepted.map(c=>c.paper)).size,proposed:0};
       work.drafts=[];
       work.cursor=0;
@@ -275,11 +289,25 @@ async function analysisBuild(env,owner,id,work) {
     work.cursor=0;
     return checking();
   }
-  const draft=work.drafts[work.cursor];
-  const raw=await generate(verify,env,lang,"audit",auditPayload(draft));
-  work.drafts[work.cursor++]=auditReview(draft,raw,true);
-  if (work.cursor<work.drafts.length) return checking();
-  const result=mergeReviews(work.drafts,config);
+  if (stage==="audit") {
+    const draft=work.drafts[work.cursor];
+    const raw=await generate(verify,env,lang,"audit",auditPayload(draft));
+    work.drafts[work.cursor++]=auditReview(draft,raw,true);
+    if (work.cursor<work.drafts.length) return checking();
+    work.result=mergeReviews(work.drafts,config);
+    if (work.drafts.filter(d=>d.concepts.length).length>1 && work.result.concepts.length>1) {
+      work.catalogs=catalogs(work.result);
+      work.cursor=0;
+    }
+    delete work.drafts;
+  } else if (stage==="reconcile") {
+    const entries=work.catalogs[work.cursor++];
+    reconcileConcepts(work.result,entries,await generate(verify,env,lang,"reconcile",{question,entries}));
+  }
+  if (work.catalogs && work.cursor<work.catalogs.length) {
+    return detail("reconcile","reconcile",98,work.cursor,work.catalogs.length,work.catalogs[work.cursor][0].title);
+  }
+  const result=work.result;
   const cited=new Set(result.concepts.flatMap(c=>c.evidence.map(e=>e.id)));
   result.termIndex=Object.fromEntries(termIndex(work.groups.flat()));
   result.supporting=work.groups.flat().filter(c=>!cited.has(c.id));
@@ -331,7 +359,7 @@ export async function tick(env,owner,id) {
     if (!(error instanceof Problem)) console.error("review-job",job.kind,error);
     const message=error instanceof Problem?error.message:"The research step failed";
     await env.DB.prepare(`UPDATE workspace_job SET status='failed',data=?,work='{}',lease_until=0,lease_key=NULL
-        WHERE id=? AND lease_key=?`).bind(JSON.stringify({...prior,message}),job.id,key).run();
+        WHERE id=? AND lease_key=?`).bind(JSON.stringify({...prior,message,...(job.kind==="build"&&work.ids?.length===work.omitted?.length&&work.ids?.length?{code:"fulltext_required",sourceWarnings:work.omitted}:{})}),job.id,key).run();
   }
   await scheduleSimilar(env,owner,id);
 }
