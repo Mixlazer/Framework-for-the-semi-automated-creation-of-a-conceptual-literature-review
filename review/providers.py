@@ -158,7 +158,7 @@ def catalog(raw):
     }
 
 
-def run_model(raw, prompt, *, cwd=None, timeout=None, literature_url=None, ready=None):
+def run_model(raw, prompt, *, cwd=None, timeout=None, literature_url=None, ready=None, checks=None):
     route = validate_route(raw)
     provider, model = (route[key] for key in ("provider", "model"))
     if provider == "api":
@@ -186,11 +186,18 @@ def run_model(raw, prompt, *, cwd=None, timeout=None, literature_url=None, ready
         key = api_headers(route).get("Authorization", "Bearer local").removeprefix("Bearer ")
         local = (route["baseUrl"], key)
     return agents.run_agent(
-        route, prompt, cwd=cwd, local=local, timeout=timeout, literature_url=literature_url, ready=ready
+        route,
+        prompt,
+        cwd=cwd,
+        local=local,
+        timeout=timeout,
+        literature_url=literature_url,
+        ready=ready,
+        checks=checks,
     )
 
 
-def generate(route, instruction, payload, language, *, cwd=None, timeout=None):
+def generate(route, instruction, payload, language, *, cwd=None, timeout=None, checks=None):
     language_name = {"ru": "Russian", "en": "English"}[language]
     prompt = (
         f"You are a conceptual literature review assistant. Write every generated natural-language field in {language_name}. "
@@ -201,7 +208,7 @@ def generate(route, instruction, payload, language, *, cwd=None, timeout=None):
         + "\nInput JSON:\n"
         + dumps(payload)
     )
-    return parse_model_json(run_model(route, prompt, cwd=cwd, timeout=timeout))
+    return parse_model_json(run_model(route, prompt, cwd=cwd, timeout=timeout, checks=checks))
 
 
 def parse_model_json(answer, *, expected=None):

@@ -4,7 +4,7 @@ import {Problem,activeReview,blocksFrom,createProject,decide,idOf,locate,project
 import {enqueue,listJobs,scheduleSimilar,tick} from "./jobs.mjs";
 import {markdown,retrieval} from "./knowledge.mjs";
 import prompts from "../examples/cards.json" with {type:"json"};
-import {fetchText} from "./scholar.mjs";
+import {fetchText,publicationData} from "./scholar.mjs";
 import {catalog,generate,route} from "./model.mjs";
 import {knownPaper} from "./scholar.mjs";
 
@@ -67,6 +67,8 @@ async function getApi(env,ctx,owner,path,query) {
   const {state}=await readProject(env.DB,owner,tabs&&requested===1?tabs[0].id:requested);
   const id=state.project.id;
   switch (path) {
+    case "/api/publications":
+      return json(await publicationData(env,state.papers.filter(p=>p.status==="include"),p=>sourceOf(env.DB,id,p,"",true)));
     case "/api/state": {
       const active=await env.DB.prepare(`SELECT DISTINCT j.project FROM workspace_job j
         JOIN workspace_project p ON p.id=j.project WHERE p.owner=? AND j.status IN ('queued','running')`).bind(owner).all();
@@ -107,6 +109,14 @@ async function postApi(env,ctx,owner,path,body) {
   const {state}=await readProject(env.DB,owner,requested);
   const id=state.project.id;
   switch (path) {
+    case "/api/delete-project": {
+      if (body.confirmTitle!==state.project.title) throw new Problem("Confirm the project title");
+      const removed=await env.DB.prepare(`DELETE FROM workspace_project WHERE owner=? AND id=?
+        AND NOT EXISTS (SELECT 1 FROM workspace_job WHERE project=? AND status IN ('queued','running'))`)
+        .bind(owner,id,id).run();
+      if (!removed.meta.changes) throw new Problem("Project is busy",409);
+      return ok();
+    }
     case "/api/slides": {
       const p=locate(state,string(body.paper,300)), source=await sourceOf(env.DB,id,p,"");
       const lang=state.project.language;

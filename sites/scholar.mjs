@@ -185,7 +185,8 @@ export async function importHtml(paper) {
   flush("");
   if (new TextEncoder().encode(JSON.stringify(blocks)).length>1800000) throw new Problem("Article exceeds hosted storage limit",413);
   if (!blocks.length) throw new Problem("Could not extract passages from the arXiv HTML source",502);
-  return {kind:"fulltext",url,blocks};
+  const bibliography=DomUtils.findAll(n=>hasClass(n,"ltx_bibliography"),tree.children)[0];
+  return {kind:"fulltext",url,blocks,...(bibliography?{bibliography:text(bibliography)}:{})};
 }
 
 export async function neighbors(papers, env) {
@@ -228,4 +229,33 @@ export async function neighbors(papers, env) {
     return {candidates,edges,issues};
   }));
   return {papers:results.flatMap(r=>r.candidates),links:results.flatMap(r=>r.edges),warnings:results.flatMap(r=>r.issues)};
+}
+
+export async function publicationData(env,papers,sourceOf) {
+  const result=Object.create(null), ids=[];
+  for (const paper of papers) {
+    const source=await sourceOf(paper);
+    result[paper.id]={};
+    if (source.kind==="fulltext") {
+      const refs=source.bibliography || source.blocks.map(b=>b.text).join(" ")
+        .split(/(?:\b(?:R\s*EFERENCES|References|Bibliography|BIBLIOGRAPHY)\b|Список литературы|Литература)(?!\s+(?:to|in|for|are|and)\b)/u)[1];
+      if (refs) result[paper.id].bibliography=refs.split(/\b(?:Appendix A|APPENDIX A|Appendices|APPENDICES)\b|Приложение А/u)[0];
+    }
+    const key=paper.s2 || (paper.arxiv?"ARXIV:"+baseArxiv(paper.arxiv):paper.doi?"DOI:"+paper.doi:null);
+    if (key) ids.push([paper.id,key]);
+  }
+  for (let i=0;i<ids.length;i+=50) {
+    const batch=ids.slice(i,i+50);
+    try {
+      const headers={"Content-Type":"application/json"};
+      if (env.REVIEW_S2_API_KEY) headers["x-api-key"]=env.REVIEW_S2_API_KEY;
+      const response=await fetchText("https://api.semanticscholar.org/graph/v1/paper/batch?fields=authors,year,citationCount,references.externalIds,references.title",
+        {method:"POST",headers,body:JSON.stringify({ids:batch.map(([,key])=>key)})},8_000_000,10000);
+      const rows=JSON.parse(response);
+      if (Array.isArray(rows)&&rows.length===batch.length) rows.forEach((row,j)=>{
+        if (row) result[batch[j][0]].record=row;
+      });
+    } catch { break; }
+  }
+  return result;
 }

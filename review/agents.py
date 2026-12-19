@@ -744,6 +744,27 @@ def agy_cloud_profile(env):
     return bool(settings.get("gcp") or settings.get("modelProvider") == "gemini")
 
 
+class LoginChecks:
+    """Share a successful CLI preflight within one build, never credentials or failed checks."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.checked = {}
+
+    def status(self, cli):
+        key = (cli.provider, cli.agent.path, cli.cwd, cli.configured)
+        with self.lock:
+            previous = self.checked.get(key)
+            if previous and monotonic() - previous[0] < 45:
+                # OpenCode builds its invocation and parses events differently for v1 and v2.
+                _, result, cli.version, cli.major = previous
+                return result
+            result = cli.status()
+            if result[0] in ("account", "configured"):
+                self.checked[key] = monotonic(), result, cli.version, cli.major
+            return result
+
+
 class CliSession:
     def __init__(self, provider, agent, cwd, *, configured=False, timeout=180):
         self.provider = cli_name(provider)
@@ -867,11 +888,22 @@ class CliSession:
             choices = [model for model in choices if model.split("/")[0] in accounts]
         return auth, choices, "catalog" if choices else "unavailable"
 
-    def submit(self, provider, model, prompt, *, local=None, literature_url=None, ready=None, effort=""):
+    def submit(
+        self,
+        provider,
+        model,
+        prompt,
+        *,
+        local=None,
+        literature_url=None,
+        ready=None,
+        effort="",
+        checks=None,
+    ):
         if provider in LOCAL_RUNTIMES:
             self.check_version()
         else:
-            status, accounts, _ = self.status()
+            status, accounts, _ = checks.status(self) if checks else self.status()
             if status not in ("account", "configured"):
                 raise ProviderError(
                     "The selected CLI has no verified subscription login. Check its connection in Settings.",
@@ -1139,7 +1171,9 @@ def normalized_output(stdout, provider):
     return dumps(result)
 
 
-def run_agent(route, prompt, *, cwd=None, local=None, timeout=None, literature_url=None, ready=None):
+def run_agent(
+    route, prompt, *, cwd=None, local=None, timeout=None, literature_url=None, ready=None, checks=None
+):
     provider, model = route["provider"], route["model"]
     agent = executable(provider)
     if not agent:
@@ -1160,6 +1194,7 @@ def run_agent(route, prompt, *, cwd=None, local=None, timeout=None, literature_u
             literature_url=literature_url,
             ready=ready,
             effort=route.get("reasoningEffort", ""),
+            checks=checks,
         )
         answer = normalized_output(output, provider)
     if not answer.strip():

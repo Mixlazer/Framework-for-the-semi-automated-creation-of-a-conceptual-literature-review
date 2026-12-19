@@ -26,6 +26,7 @@ try {
   });
   browser = await chromium.launch({executablePath:process.env.REVIEW_CHROME || undefined, args:["--no-sandbox"]});
   const page = await browser.newPage({viewport:{width:1440,height:940}});
+  await page.route("**/api/publications?*",r=>r.fulfill({json:{}}));
   await page.route("**/api/figures?*",r=>r.fulfill({json:{figures:[]}}));
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -552,7 +553,7 @@ with store.db() as db:
   await page.locator('[data-search="center"] .research-motion h2').waitFor();
   const overflow=page.locator(".topic-overflow");
   await overflow.locator("summary").click();
-  await overflow.getByRole("button",{name:"Independent research topic 8"}).click();
+  await overflow.getByRole("button",{name:"Independent research topic 8",exact:true}).click();
   await page.getByRole("tab",{name:"Independent research topic 8"}).waitFor();
   assert.equal(await page.getByRole("tab",{name:"Open diffusion models"}).getAttribute("data-busy"),"true");
   await page.getByRole("tab",{name:"Open diffusion models"}).click();
@@ -748,13 +749,14 @@ with store.db() as db:
   await editor.locator("#paper-query").fill("Benchmark entry 124");
   await editor.waitForFunction(()=>document.querySelectorAll(".graph-node").length===1);
   const builds=[];
+  let buildData={stage:"import",progress:5,checked:4,total:126,activity:"Benchmark entry 124"};
   await editor.route("**/api/jobs?*",route=>{
     if (route.request().method()==="POST") {
       builds.push(route.request().postDataJSON());
       return route.fulfill({json:{id:99}});
     }
     return route.fulfill({json:builds.length?[{id:99,kind:"build",state:"running",
-      data:{stage:"import",progress:5,checked:4,total:126,activity:"Benchmark entry 124"}}]:[]});
+      data:buildData}]:[]});
   });
   await editor.locator(".jump.next").click();
   await editor.locator("#review-form").getByText(/126 papers/).waitFor();
@@ -766,6 +768,8 @@ with store.db() as db:
   await editor.locator(".review-busy").getByText("Benchmark entry 124").waitFor();
   assert.match(await editor.locator(".review-busy h2").textContent(),/4 \/ 126/);
   assert.equal(await editor.locator(".review-empty").isVisible(),false);
+  buildData={stage:"extract",checked:3,total:24,active:6,elapsed:72,activity:"Paper 1",progress:13};
+  await editor.locator(".review-busy h2").filter({hasText:/Parts read 3 \/ 24 · In progress 6 · 1:12/}).waitFor();
   await editor.unroute("**/api/jobs?*");
   await editor.goto(`${local}/?project=1#board`);
   await editor.getByRole("button",{name:"Settings",exact:true}).click();
@@ -840,6 +844,24 @@ with store.db() as db:
   await inspector.getByRole("button",{name:"Cuckoo filters and load balancing"}).waitFor();
   if (process.env.REVIEW_SCREEN_OUT) await editor.screenshot({path:resolve(process.env.REVIEW_SCREEN_OUT,"selection-terms.png"),fullPage:true});
   await editor.close();
+
+  const tabs=await browser.newPage();
+  await tabs.goto(local+"/?project=11#board");
+  const close=tabs.locator('.topic-tab + .topic-close[data-delete-id="11"]');
+  await close.click();
+  const confirm=tabs.locator("#delete-project-form");
+  assert.match(await confirm.innerText(),/Independent research topic 8/);
+  await tabs.keyboard.press("Escape");
+  await close.click();
+  await confirm.locator('[type="submit"]').click();
+  await tabs.locator('.topic-tab[data-project="12"][aria-selected="true"]').waitFor();
+  assert.equal(await close.count(),0);
+  assert.ok(await realpath(join(parentFolder,"Independent research topic 8","project.json")));
+  await tabs.locator('.topic-tab + .topic-close[data-delete-id="10"]').click();
+  await confirm.locator('[type="submit"]').click();
+  await tabs.locator('.topic-tab[data-project="10"]').waitFor({state:"detached"});
+  assert.equal(await tabs.locator('.topic-tab[aria-selected="true"]').getAttribute("data-project"),"12");
+  await tabs.close();
   console.log("Desktop and 320px touch browser workflows passed");
 } finally {
   if (browser) await browser.close();

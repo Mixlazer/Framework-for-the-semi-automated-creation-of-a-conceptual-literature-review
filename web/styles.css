@@ -667,7 +667,14 @@ button, a { touch-action: manipulation; }
 .topic-scroll { display: flex; flex: 0 1 auto; min-width: 0; gap: 3px; overflow-x: auto; scrollbar-width: none; padding: 3px 2px; }
 .topic-scroll::-webkit-scrollbar { display: none; }
 .topic-tab, .topic-menu-item { display: flex; align-items: center; gap: 7px; color: var(--muted); min-width: 0; border: 1px solid transparent; background: transparent; padding: 6px 9px; text-align: left; }
-.topic-tab { flex: 0 0 auto; max-width: min(178px, 42vw); min-height: 36px; border-radius: 9px 9px 5px 5px; font-size: .79rem; }
+.topic-with-close { position:relative; display:flex; min-width:0; align-items:center; }
+.topic-scroll .topic-with-close { flex:none; }
+.topic-with-close .topic-close { display:grid; place-items:center; position:absolute; right:3px; width:24px; height:24px; min-height:0; padding:0; border:0; border-radius:50%; color:var(--muted); background:transparent; }
+.topic-with-close .topic-close:hover, .topic-with-close .topic-close:focus-visible { background:var(--negative-wash); color:var(--negative); }
+.topic-with-close :is(.topic-tab,.topic-menu-item), .welcome-projects .topic-with-close [data-action=switch-project] { padding-right:31px; }
+.welcome-projects .topic-with-close [data-action=switch-project] { min-width:0; width:100%; }
+#delete-project-form button.primary { background:var(--negative); color:var(--paper); }
+.topic-tab { flex: 0 0 auto; max-width: min(205px, 50vw); min-height: 36px; border-radius: 9px 9px 5px 5px; font-size: .79rem; }
 .topic-tab span, .topic-menu-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .topic-tab:hover, .topic-menu-item:hover { background: var(--hover); color: var(--ink); }
 .topic-tab[aria-selected=true] { border-color: var(--line); background: var(--card); color: var(--ink); box-shadow: inset 0 -2px var(--forest); }
@@ -786,8 +793,8 @@ button, a { touch-action: manipulation; }
 [data-page=welcome] { background: radial-gradient(ellipse at 50% 34%,var(--paper),transparent 68%),var(--bg); }
 .welcome-buttons { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; }
 .welcome-projects { display: grid; gap: 8px; }
-.welcome-projects button { display: grid; align-items: center; gap: 14px; grid-template-columns: auto minmax(0,1fr) auto; background:var(--card); border: 1px solid var(--line); padding: 15px; border-radius: 9px; text-align:left; overflow-wrap:anywhere; }
-.welcome-projects button:hover { border-color: var(--forest); background:var(--wash); }
+.welcome-projects [data-action=switch-project] { display: grid; align-items: center; gap: 14px; grid-template-columns: auto minmax(0,1fr) auto; background:var(--card); border: 1px solid var(--line); padding: 15px; border-radius: 9px; text-align:left; overflow-wrap:anywhere; }
+.welcome-projects [data-action=switch-project]:hover { border-color: var(--forest); background:var(--wash); }
 .welcome-projects small { font: 600 .85rem var(--mono); color:var(--forest); }
 @media (max-width:480px) {
   .welcome-figure { width:min(70%,245px); margin-bottom:18px; }
@@ -836,3 +843,6 @@ button, a { touch-action: manipulation; }
 .full-text-coverage details { margin-top: .5rem; }
 .full-text-coverage summary { cursor: pointer; font-weight: 600; }
 .full-text-coverage .btn { display: flex; margin-top: .4rem; white-space: normal; text-align: left; overflow-wrap: anywhere; max-width: 100%; }
+
+#bibliography-state { color:var(--muted); font-size:.8rem; }
+.citation-count { font-size:.87rem; font-weight:600; color:var(--forest); }

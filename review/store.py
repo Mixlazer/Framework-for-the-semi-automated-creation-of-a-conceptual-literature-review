@@ -11,10 +11,15 @@ LANGUAGES = ("ru", "en")
 CORPUS_FIELDS = ("title", "url", "abstract", "abstractIsExcerpt")
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS removed_projects (id INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS pending_sync (project INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY, title TEXT NOT NULL, question TEXT NOT NULL,
     language TEXT NOT NULL CHECK(language IN ('ru','en')), settings TEXT NOT NULL DEFAULT '{}', revision INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS review_cache (
+    project INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    request BLOB NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project, request)
 );
 CREATE TABLE IF NOT EXISTS papers (
     project INTEGER NOT NULL REFERENCES projects(id), id TEXT NOT NULL, data TEXT NOT NULL,
@@ -103,6 +108,22 @@ class Store:
             revision = self.revision(db, project)
             review.update(revision=revision, origin="curated")
             db.execute("INSERT INTO reviews VALUES(?,?,?)", (project, language, dumps(review)))
+
+    def delete_project(self, db, project, title):
+        if self.project(db, project)["title"] != title:
+            raise ValueError("Confirm the project title")
+        busy = db.execute(
+            """SELECT 1 FROM jobs WHERE project=? AND state IN ('queued','running')
+               UNION ALL SELECT 1 FROM reading_guides WHERE project=? AND state='running' LIMIT 1""",
+            (project, project),
+        ).fetchone()
+        if busy:
+            raise ValueError("Project is busy")
+        # A stale tab must never be able to delete a new project with the same ID.
+        db.execute("INSERT INTO removed_projects(id) VALUES(?)", (project,))
+        for table in ("pending_sync", "jobs", "reviews", "sources", "links", "decisions", "papers"):
+            db.execute(f"DELETE FROM {table} WHERE project=?", (project,))  # noqa: S608 - fixed table list
+        db.execute("DELETE FROM projects WHERE id=?", (project,))
 
     def projects(self, db):
         return [

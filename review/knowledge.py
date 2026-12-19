@@ -4,9 +4,10 @@ import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from difflib import SequenceMatcher
 from itertools import zip_longest
+from time import monotonic
 
 from . import providers, sources
 from .embeddings import MODELS as EMBEDDERS
@@ -77,7 +78,7 @@ SYNTHESIS_GROUP = 10  # Maximum claims per draft, never a corpus or concept quot
 PROMPTS = {
     "plan": """Emit {"queries":["English query", ...]}. Return up to three short bibliographic queries using distinct terminology for this topic. Preserve terminology relevant to the research question.""",
     "rank": """Rank bibliographic candidates against the project question, starting with the most relevant. Emit {"papers":[{"id":"known ID","summary":"one bounded sentence based on provided metadata","reason":"how it relates and any uncertainty","relevance":0.0}]}. Include only listed IDs, never invent a title, result or reference. If all you see is a title, describe the apparent subject and mark uncertainty.""",
-    "extract": """Read every supplied block of this part of the full paper. Extract all distinct, auditable, concept-bearing claims relevant to the project question. There is no per-paper quota. Ignore bibliography entries, running headers and unrelated material. Never infer a finding just from a cited title. Look for definitions, operating principles, named phenomena, measurement choices and scope conditions across the paper. Prefer complementary evidence over repeated headline results. Emit {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt in its original language, 4 to 25 words","claim":"bounded interpretation in the requested language","limits":"conditions or uncertainty","type":"finding|hypothesis|definition","terms":["precise localized concept grounded in this claim"]}]}. Preserve numerical denominators, comparisons and qualifications. If no claim is supported return an empty list.""",
+    "extract": """Read every supplied block of this part of the full paper. Extract all distinct, auditable, concept-bearing claims relevant to the project question. There is no per-paper quota. Ignore bibliography entries, running headers and unrelated material. Return compact JSON. Use one concise sentence per interpretation and short, precise qualifiers. Do not repeat the quote in the interpretation. Never infer a finding just from a cited title. Look for definitions, operating principles, named phenomena, measurement choices and scope conditions across the paper. Prefer complementary evidence over repeated headline results. Emit {"claims":[{"block":"provided block ID","quote":"verbatim continuous excerpt in its original language, 4 to 25 words","claim":"bounded interpretation in the requested language","limits":"conditions or uncertainty","type":"finding|hypothesis|definition","terms":["precise localized concept grounded in this claim"]}]}. Preserve numerical denominators, comparisons and qualifications. If no claim is supported return an empty list.""",
     "verify": """Read each quote in its supplied source block. Independently check whether the statement is supported in context and whether the conditions were kept. Emit {"verdicts":[{"id":"known ID","status":"supported|uncertain|rejected","reason":"brief rationale","terms":["exact supported term from this input claim"]}]}. Check each proposed term independently and copy only grounded terms. Leave terms empty if none. Use uncertain if the source cannot justify the scope; do not infer missing results.""",
     "synthesize": """Build a conceptual review from the verified claims. Invert the supplied termIndex into a reader’s guide, not one answer to the project question. Compare meanings across papers. Use their complementary evidence to explain the same concept once, preserving conflicting definitions and differences in scope. Examine every claim, including claims without term labels. Distinguish the phenomenon, methods, mechanisms, measurements, alternatives and boundary conditions where they carry different meanings. Develop each definable idea as a separate entry, even when grounded in a single paper. Consolidate actual synonyms as aliases. There is no target count. Skip generic terms and labels without enough evidence for a definition. Emit {"title":"localized title","intro":"careful synthesis","types":[{"id":"class slug","label":"localized type","parent":null}],"concepts":[{"id":"stable ASCII slug","title":"localized term","definition":"clear self-contained definition","detail":"explanation grounded in the cited claims","nuance":"distinctions and limits","classId":"class slug","aliases":["recognizable equivalents"],"claims":["known claim ID"]}],"edges":[{"source":"concept ID","target":"concept ID","predicate":"relation slug","label":"localized relation","claims":["known typed claim ID"]}]}. Write for a curious reader who has not read the papers. In definition, use two or three natural sentences to explain what the term means and why it matters for this question. In detail, add a new fact from the cited claims. Explain a mechanism step by step if supported. When only results are available, illustrate the definition with a reported outcome, naming the task, measurement and comparator where given. Keep numerical differences distinct from absolute scores. Read the three paragraphs as one text. Cut repeated statements, generic lead-ins and commentary about the writing or the abstract. In nuance, contrast supported readings, scope conditions or a nearby concept. Aim for 80-140 words across all three fields where the evidence allows. Cite all supporting claim IDs on that concept. Never add unsupported detail, analogies or examples. Omit an optional paragraph if the claims cannot support it. Avoid repeated paraphrases and undefined jargon. For each relevant verified triple, cite its claim on both endpoint concepts and its edge. Distinguish observed effects, hypotheses and conflicting results. Preserve evidence scope. Do not invent facts or citations.""",
     "reconcile": """Compare the audited entries from different parts of the corpus. Return {"groups":[{"ids":["preferred existing entry ID","equivalent existing ID"]}]}. Group only true synonyms, translations and abbreviations whose definitions agree. Prefer the most informative entry first. Distinct scopes, contradictory meanings, broader or narrower ideas, related methods and homonyms must stay separate. Do not combine on spelling alone. Omit uncertain matches, use each ID at most once. Return an empty groups list if none match.""",
@@ -225,12 +226,12 @@ def evidence_payload(store, db, project):
     ], store.revision(db, project)
 
 
-def text_parts(blocks):
+def text_parts(blocks, limit=24000):
     """Bound each request, never the number of passages in a paper."""
     part, size = [], 0
     for block in blocks:
         cost = len(block["text"]) + len(block["id"]) + 48
-        if part and size + cost > 14000:
+        if part and size + cost > limit:
             yield part
             part, size = [], 0
         part.append(block)
@@ -410,27 +411,39 @@ def generated_review(out, claims, config, *, allow_empty=False):
 def review_batch(items, route, process, progress, stage, start, stop, describe):
     # Report one actual member of the pending set; it may be one of several in flight.
     workers = 1 if route.get("provider") in providers.ENDPOINTS else 6
+    total = len(items)
+    started = monotonic()
+    tasks, pending = [], {}
+    error, done = None, 0
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix=stage) as pool:
-        total = len(items)
-        progress(stage, start, checked=0, total=total, activity=describe(items[0]))
-        tasks = {pool.submit(process, item): item for item in items}
-        pending = tasks.copy()
-        try:
-            for done, task in enumerate(as_completed(tasks), 1):
-                task.result()
+        while True:
+            # Stop dispatch on failure, but let in-flight calls save their results.
+            while not error and len(tasks) < total and len(pending) < workers:
+                item = items[len(tasks)]
+                task = pool.submit(process, item)
+                tasks.append(task)
+                pending[task] = item
+            if error and not pending:
+                raise error
+            progress(
+                stage,
+                start + (stop - start) * done // total,
+                checked=done,
+                total=total,
+                active=len(pending),
+                elapsed=int(monotonic() - started),
+                draining=bool(error),
+                activity=describe(next(iter(pending.values()), items[-1])),
+            )
+            if not pending:
+                return [task.result() for task in tasks]
+            finished, _ = wait(pending, timeout=4, return_when=FIRST_COMPLETED)
+            for task in finished:
                 del pending[task]
-                current = next(iter(pending.values()), tasks[task])
-                progress(
-                    stage,
-                    start + (stop - start) * done // total,
-                    checked=done,
-                    total=total,
-                    activity=describe(current),
-                )
-            return [task.result() for task in tasks]
-        finally:
-            for task in pending:
-                task.cancel()
+                if task.exception():
+                    error = error or task.exception()
+                else:
+                    done += 1
 
 
 def term_index(claims):
@@ -672,8 +685,8 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
     extract_route = search_route if search_route.get("provider", "builtin") != "builtin" else verify_route
     language, question = config["language"], localized_question(config)
 
-    def extract(item):
-        paper, source, blocks, number, total = item
+    def read_part(item, blocks, subpart=None):
+        paper, source, _, number, total = item
         out = generate(
             extract_route,
             PROMPTS["extract"] + " For each explicitly stated relation also emit triple with string fields "
@@ -681,15 +694,29 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
             {
                 "question": question,
                 "title": paper["title"],
+                "paper": paper["id"],
+                "version": source.get("version"),
                 "sourceKind": source["kind"],
                 "part": number,
                 "parts": total,
+                **({"subpart": subpart} if subpart else {}),
                 "blocks": blocks,
             },
             language,
             cwd=config.get("workspace"),
         )
         return validated_claims(out, paper, {**source, "blocks": blocks})
+
+    def extract(item):
+        blocks = item[2]
+        try:
+            return read_part(item, blocks)
+        except providers.ProviderError as exc:
+            if exc.code != "timeout" or len(blocks) < 2:
+                raise
+            # One bounded retry, splitting only the slow part. Preserve order and quote anchors.
+            midpoint = len(blocks) // 2
+            return read_part(item, blocks[:midpoint], 1) + read_part(item, blocks[midpoint:], 2)
 
     claims, omitted, inspected, parts = [], [], [], []
     for paper, source in pairs:
@@ -699,7 +726,8 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
             omitted.append(paper["id"])
             continue
         inspected.append(paper["id"])
-        batches = list(text_parts(source["blocks"]))
+        limit = 14000 if extract_route.get("provider") in providers.ENDPOINTS else 24000
+        batches = list(text_parts(source["blocks"], limit))
         parts.extend((paper, source, batch, n, len(batches)) for n, batch in enumerate(batches, 1))
     if not parts:
         raise providers.ProviderError(
@@ -728,11 +756,18 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
         raise providers.ProviderError("No verbatim evidence survived full-text extraction.")
 
     def verify(batch):
+        # Multiple claims often quote the same passage. Send that complete passage once.
+        passages = {}
+        compact = []
+        for claim in batch:
+            ref = passages.setdefault(claim["sourceText"], str(len(passages) + 1))
+            compact.append({**concise_claim(claim), "terms": claim["terms"], "passage": ref})
         return generate(
             verify_route,
-            PROMPTS["verify"] + " A claim with a triple is supported only if its predicate, orientation "
+            PROMPTS["verify"]
+            + " Match each claim.passage to the full text in passages by its key. A claim with a triple is supported only if its predicate, orientation "
             "and both typed endpoints are supported by the source.",
-            {"claims": batch},
+            {"claims": compact, "passages": {key: text for text, key in passages.items()}},
             language,
             cwd=config.get("workspace"),
         )

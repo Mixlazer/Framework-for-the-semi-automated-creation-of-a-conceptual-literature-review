@@ -5,6 +5,7 @@ import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {auditReview,claimsFrom,groundedAnswer,reconcileConcepts} from "../sites/knowledge.mjs";
+import {citationGraph} from "../web/selection-terms.js";
 import {parseAtom} from "../sites/scholar.mjs";
 
 await import("../scripts/build-sites.mjs");
@@ -125,6 +126,40 @@ try {
     const routes=a.capabilities;
     assert.equal(routes.nativeAgents,false);
     assert.deepEqual(routes.embeddings,["lexical"]);
+  });
+
+  await test("deletion requires ownership and a current title and preserves other projects",async()=>{
+    const title="Remove only this project";
+    const {id:project}=await post("projects",{language:"en",title});
+    const body={project,confirmTitle:title};
+    assert.equal((await request("/api/delete-project",{body,owner:"owner-b"})).status,404);
+    assert.equal((await request("/api/delete-project",{body:{...body,confirmTitle:"stale"}})).status,400);
+    await post("delete-project",body);
+    assert.equal((await request("/api/state?project="+project)).status,404);
+    assert.equal((await state()).project.title,"Owner A review");
+  });
+
+  await test("sizes count distinct incoming citations and exclude related and unselected papers",()=>{
+    const works=[
+      {id:"a",arxiv:"2106.09685v2",status:"include",title:"A foundational paper on low-rank adaptation"},
+      {id:"b",status:"include",title:"QLoRA: Efficient Finetuning of Quantized LLMs",authors:["Tim Dettmers"],year:2023},
+      {id:"c",status:"include",title:"Extension"},
+      {id:"d",status:"inbox",title:"Unscreened"}
+    ];
+    const links=[{source:"a",target:"c",kind:"related"},{source:"d",target:"a",kind:"cites"}];
+    const data={a:{record:{citationCount:500}},
+      b:{record:{citationCount:12,references:[{externalIds:{ArXiv:"2106.09685"}}]},bibliography:"arXiv:2106.09685"},
+      c:{bibliography:"Tim Dettmers et al. QLoRA: Efficient finetuning of quantized language models. 2023."}};
+    let graph=citationGraph(works,links,data);
+    assert.equal(graph.global,false);
+    assert.deepEqual(graph.nodes.map(n=>n.sizeCount),[1,1,0]);
+    assert.deepEqual(graph.edges.filter(e=>e.kind==="cites").map(e=>[e.source,e.target]),[["b","a"],["c","b"]]);
+    data.c.record={citationCount:0};
+    data.c.bibliography=data.c.bibliography.replace("2023","2020");
+    graph=citationGraph(works,links,data);
+    assert.equal(graph.global,true);
+    assert.deepEqual(graph.nodes.map(n=>n.sizeCount),[500,12,0]);
+    assert.deepEqual(graph.nodes.map(n=>n.internal),[1,0,0]);
   });
 
   await test("keeps distinct same-title works and lets editors page a pinned source",async()=>{

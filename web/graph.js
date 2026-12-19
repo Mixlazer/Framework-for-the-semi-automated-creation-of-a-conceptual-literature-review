@@ -81,20 +81,20 @@ function separateLabels(points) {
   }
 }
 
-// Size measures distinct neighboring publications, never global citation counts.
+// Compress large citation differences while keeping the same scale when filtering.
 // Solve collisions with the actual radii; keep a bounded grid for pathological hubs.
-function paperLayout(nodes, edges, width, degree) {
+function paperLayout(nodes, edges, width) {
   const coords = layout(nodes,edges,true);
-  const max = Math.max(1,...degree.values());
+  const max = nodes[0]?.sizeMax || 1;
   const cols = Math.ceil(Math.sqrt(nodes.length*(width-48)/482));
   const rows = Math.ceil(nodes.length/cols);
   const dx = (width-48)/cols, dy = 482/rows;
   const radius = Math.min(54,Math.min(dx,dy)/2-5);
   const points = nodes.map(node=>{
-    const point = coords.get(node.id), count = degree.get(node.id) || 0;
+    const point = coords.get(node.id), count = node.sizeCount || 0;
     point.x = width/2 + (point.x-WIDTH/2)*(width-3*radius)/630;
     point.y = 302 + (point.y-298)*(480-2*radius)/400;
-    point.r = radius*(.55 + .45*count/max);
+    point.r = radius*(.55 + .45*Math.log1p(count)/Math.log1p(max));
     point.hub = count >= Math.max(2,Math.ceil(max*.65));
     return point;
   });
@@ -133,9 +133,9 @@ function publicationNode(paper,point,count,translations) {
   const {x,y,r,hub} = point, name = paper.label || paper.title;
   const size = Math.min(17,r*.55);
   const author = [...name].length>11 ? [...name].slice(0,10).join("")+"…" : name;
-  const tip = [paper.title,paper.authors?.[0],paper.year,translations.graphNeighbors+" · "+count].filter(Boolean).join(" · ");
+  const tip = [paper.title,paper.authors?.[0],paper.year,translations.sizeCaption+" · "+paper.sizeCount,translations.graphNeighbors+" · "+count].filter(Boolean).join(" · ");
   return `<g class="graph-node${hub?" hub":""}" role="button" tabindex="0" aria-label="${esc(tip)}" aria-pressed="false"
-    data-node="${esc(paper.id)}" data-status="${esc(paper.status)}" data-neighbors="${count}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})">
+    data-node="${esc(paper.id)}" data-status="${esc(paper.status)}" data-neighbors="${count}" data-citations="${paper.sizeCount}" transform="translate(${x.toFixed(1)} ${y.toFixed(1)})">
     <title>${esc(tip)}</title><circle class="paper-halo" r="${r+4}"/><circle class="node-dot" r="${r}"/>
     <text class="paper-author" text-anchor="middle" y="${paper.year?-size*.12:size*.35}" font-size="${size}">${esc(author)}</text>
     ${paper.year?`<text class="paper-year" text-anchor="middle" y="${size*.98}" font-size="${size*.92}">${esc(paper.year)}</text>`:""}</g>`;
@@ -177,7 +177,7 @@ export function drawGraph(nodes, edges, kind, translations, focus=null, narrow=f
     neighbors.get(e.target).add(e.source);
   }
   const degree = new Map([...neighbors].map(([id,ids])=>[id,ids.size]));
-  const coords = papers ? paperLayout(display,edges,width,degree) :
+  const coords = papers ? paperLayout(display,edges,width) :
     focus ? neighborhood(display,focus,compact,height) : layout(display,edges);
   const selected = focus && !compact ? display.find(n=>n.id===focus) : null;
   const badge = selected ? Math.min(264,Math.max(90,30+label(selected.title).length*10)) : 0;

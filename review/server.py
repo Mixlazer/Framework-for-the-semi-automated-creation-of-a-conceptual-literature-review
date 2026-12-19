@@ -198,7 +198,9 @@ class App:
             parent = workspaces.project_parent(line(body, "parentFolder", 4096), self.workspace_root)
             with workspaces.create_folder(parent, name) as folder, self.store.db() as db:
                 project = db.execute(
-                    "INSERT INTO projects(title,question,language,settings,workspace) VALUES(?,?,?,?,?)",
+                    """INSERT INTO projects(id,title,question,language,settings,workspace)
+                       SELECT COALESCE(MAX(id),0)+1,?,?,?,?,?
+                       FROM (SELECT id FROM projects UNION ALL SELECT id FROM removed_projects)""",
                     (name, question or name, language, dumps(settings), str(folder)),
                 ).lastrowid
                 workspaces.materialize(folder, self.store.snapshot(db, project), creating=True)
@@ -208,6 +210,11 @@ class App:
 
     def get(self, route, query):
         project = int(query.get("project", ["1"])[0])
+        if route == "/api/publications":
+            with self.store.db() as db:
+                db.execute("BEGIN")
+                pairs, _ = knowledge.evidence_payload(self.store, db, project)
+            return sources.publication_data(pairs)
         if route == "/api/figures":
             with self.store.db() as db:
                 paper = self.store.paper(db, project, query.get("paper", [""])[0])
@@ -222,8 +229,11 @@ class App:
                         "projects": self.store.projects(db),
                         "capabilities": self.capabilities(),
                     }
-                if project == 1 and not db.execute("SELECT 1 FROM projects LIMIT 1").fetchone():
-                    return {"project": None, "projects": [], "capabilities": self.capabilities()}
+                if project == 1:
+                    first = db.execute("SELECT MIN(id) FROM projects").fetchone()[0]
+                    if first is None:
+                        return {"project": None, "projects": [], "capabilities": self.capabilities()}
+                    project = first
                 pending = db.execute("SELECT 1 FROM pending_sync WHERE project=?", (project,)).fetchone()
                 warning = bool(pending and not self.sync_workspace(project))
                 db.execute("BEGIN")
@@ -339,6 +349,12 @@ class App:
         project = body.get("project")
         if type(project) is not int:
             raise ValueError("Project ID required")
+        if route == "/api/delete-project":
+            with self.workspace_lock, self.store.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.store.delete_project(db, project, body.get("confirmTitle"))
+                self.resume.pop(project, None)
+            return {"ok": True}
         if route == "/api/save-export" and self.export_picker is not None:
             document = self.get("/api/export", {"project": [str(project)]})
             selected = self.export_picker()
@@ -575,7 +591,16 @@ class App:
         def progress(stage, percent, **details):
             if stage != snapshot.get("stage"):
                 snapshot["stages"].append(stage)
-                for key in ("source", "checked", "total", "activity", "found"):
+                for key in (
+                    "source",
+                    "checked",
+                    "total",
+                    "activity",
+                    "found",
+                    "active",
+                    "elapsed",
+                    "draining",
+                ):
                     snapshot.pop(key, None)
             snapshot.update(stage=stage, progress=max(percent, snapshot.get("progress", 0)), **details)
             self.update_job(job, "running", snapshot)
@@ -603,9 +628,8 @@ class App:
                         project, pairs, missing, revision, progress
                     )
                 snapshot["sourceWarnings"] = warnings
-                # Retry an interrupted build only on the exact same corpus. After a successful
-                # build keep just extraction/verification responses, keyed by complete model
-                # request (including route, instructions, language, workspace and evidence).
+                # Drafts are scoped to one corpus. Only exact extraction and verification
+                # requests can be reused across builds or application restarts.
                 fingerprint = sha256(
                     dumps([config, [(p, src["version"]) for p, src in pairs]]).encode()
                 ).digest()
@@ -613,7 +637,14 @@ class App:
                     previous, cached = self.resume.pop(project, (None, {}))
                 if body.get("fresh") or previous not in (None, fingerprint):
                     cached = {}
-                request_locks, completed, reusable, hits = {}, {}, {}, set()
+                checks = agents.LoginChecks()
+                request_locks, completed, hits, split = {}, {}, set(), set()
+                with self.store.db() as db:
+                    if body.get("fresh"):
+                        db.execute("DELETE FROM review_cache WHERE project=?", (project,))
+                    disk = dict(
+                        db.execute("SELECT request,data FROM review_cache WHERE project=?", (project,))
+                    )
 
                 def remember(key, calls):
                     with self.workspace_lock:
@@ -621,24 +652,45 @@ class App:
                             self.resume.pop(next(iter(self.resume)), None)
                         self.resume[project] = (key, calls)
 
+                def save_step(key, result):
+                    with self.store.db() as db:
+                        db.execute(
+                            "INSERT OR REPLACE INTO review_cache VALUES(?,?,?)",
+                            (project, key, dumps(result)),
+                        )
+
                 def generate(*args, **kwargs):
                     key = sha256(dumps([args, kwargs]).encode()).digest()
+                    extract = args[1].startswith(knowledge.PROMPTS["extract"])
+                    verify = args[1].startswith(knowledge.PROMPTS["verify"])
                     with request_locks.setdefault(key, Lock()):
                         if key not in completed:
-                            if key in cached:
+                            if key in cached or key in disk:
+                                result = cached[key] if key in cached else json.loads(disk[key])
+                                if result is None:
+                                    split.add(key)
+                                    # A large part already timed out. Resume with its smaller subparts.
+                                    raise providers.ProviderError(
+                                        "Split previously timed out part", "timeout"
+                                    )
                                 hits.add(key)
-                                completed[key] = cached[key]
                             else:
-                                completed[key] = providers.generate(*args, **kwargs)
-                            result = completed[key]
-                            if (
-                                args[1].startswith(knowledge.PROMPTS["extract"])
-                                and knowledge.rows(result, "claims")
-                            ) or (
-                                args[1].startswith(knowledge.PROMPTS["verify"])
-                                and knowledge.rows(result, "verdicts")
-                            ):
-                                reusable[key] = result
+                                try:
+                                    result = providers.generate(*args, **kwargs, checks=checks)
+                                except providers.ProviderError as exc:
+                                    if (
+                                        extract
+                                        and exc.code == "timeout"
+                                        and len(args[2]["blocks"]) > 1
+                                        and not args[2].get("subpart")
+                                    ):
+                                        save_step(key, None)
+                                    raise
+                                if (extract and isinstance(result.get("claims"), list)) or (
+                                    verify and knowledge.rows(result, "verdicts")
+                                ):
+                                    save_step(key, result)
+                            completed[key] = result
                         return deepcopy(completed[key])
 
                 try:
@@ -664,7 +716,10 @@ class App:
                         "INSERT OR REPLACE INTO reviews VALUES(?,?,?)",
                         (project, config["language"], dumps(review)),
                     )
-                remember(None, reusable)
+                    db.executemany(
+                        "DELETE FROM review_cache WHERE project=? AND request=?",
+                        ((project, key) for key in disk.keys() - hits - split),
+                    )
                 data = {
                     "concepts": len(review["concepts"]),
                     "coverage": review.get("coverage"),

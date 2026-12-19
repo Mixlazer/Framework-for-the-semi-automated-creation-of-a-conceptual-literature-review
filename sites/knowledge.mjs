@@ -52,7 +52,7 @@ function partition(rows,limit,cost) {
   return groups;
 }
 
-export const textParts=blocks=>partition(blocks,14000,b=>b.text.length+b.id.length+48);
+export const textParts=blocks=>partition(blocks,24000,b=>b.text.length+b.id.length+48);
 
 export function catalogs(review) {
   const rows=review.concepts.map(({id,title,classId,aliases,definition})=>({id,title,classId,aliases,definition}));

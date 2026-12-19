@@ -446,6 +446,55 @@ def s2_identifier(paper):
     return None
 
 
+def publication_data(pairs):
+    """Match the selected corpus, not the truncated neighbor list used during discovery."""
+    result = {}
+    identifiers = {}
+    for paper, source in pairs:
+        pid = paper["id"]
+        result[pid] = {}
+        if source["kind"] == "fulltext":
+            text = " ".join(block["text"] for block in source["blocks"])
+            heading = re.search(
+                r"\b(?:R\s*EFERENCES|References|Bibliography|BIBLIOGRAPHY|Список литературы|Литература)\b(?!\s+(?:to|in|for|are|and|на)\b)",
+                text,
+            )
+            if heading:
+                result[pid]["bibliography"] = re.split(
+                    r"\b(?:Appendix A|APPENDIX A|Appendices|APPENDICES|Приложение [A\u0410])\b",
+                    text[heading.end() :],
+                    maxsplit=1,
+                )[0]
+        ident = s2_identifier(paper) or ("PMID:" + str(paper["pmid"]) if paper.get("pmid") else None)
+        if ident:
+            identifiers[pid] = ident
+
+    def fetch(ids):
+        key = os.getenv("REVIEW_S2_API_KEY")
+        return CATALOG_LIMITS["Semantic Scholar"].call(
+            lambda: request_json(
+                S2
+                + "/paper/batch?fields=authors,year,citationCount,references.externalIds,references.title",
+                {"ids": ids},
+                headers={"x-api-key": key} if key else {},
+                timeout=10,
+            )
+        )
+
+    keys = list(identifiers)
+    for start in range(0, len(keys), SEARCH_LIMIT):
+        batch = keys[start : start + SEARCH_LIMIT]
+        try:
+            records = fetch([identifiers[k] for k in batch])
+        except (OSError, ValueError, HTTPException):
+            break
+        if isinstance(records, list) and len(records) == len(batch):
+            for pid, row in zip(batch, records, strict=True):
+                if isinstance(row, dict):
+                    result[pid]["record"] = row
+    return result
+
+
 def s2_neighbors(paper, direction):
     identifier = s2_identifier(paper)
     if not identifier:

@@ -169,6 +169,11 @@ class CoverageTests(unittest.TestCase):
 
                 self.assertEqual(build(), (4, 0))
                 self.assertEqual(build(), (2, 2))
+                original = app
+                app = App(Path(temp) / "test.sqlite")
+                with app.pool, app.cards.pool:
+                    self.assertEqual(build(), (2, 2))
+                app = original
                 self.assertEqual(build(fresh=True), (4, 0))
                 app.post(
                     "/api/source",
@@ -181,6 +186,64 @@ class CoverageTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(build(), (4, 0))
+
+    def test_timeouts_split_once_retaining_both_sources_and_complete_passages(self):
+        pairs = articles(1)
+        blocks = pairs[0][1]["blocks"]
+        blocks.append({"id": "f", "text": "Measure 1 counts correctly classified samples."})
+        calls = []
+
+        def slow(route, instruction, data, lang, **options):
+            if "blocks" in data:
+                calls.append([b["id"] for b in data["blocks"]])
+                if len(data["blocks"]) > 1:
+                    raise providers.ProviderError("Too large", "timeout")
+            if "passages" in data:
+                self.assertEqual(
+                    [data["passages"][c["passage"]] for c in data["claims"]], [b["text"] for b in blocks]
+                )
+            return offline(route, instruction, data, lang, **options)
+
+        review = knowledge.review_with_models(
+            CONFIG, pairs, {}, ROUTE, lambda *_a, **_kw: None, generate=slow
+        )
+        self.assertEqual(calls, [["e", "f"], ["e"], ["f"]])
+        self.assertEqual(len(review["concepts"]), 2)
+
+    def test_restart_after_subpart_timeout_only_repeats_unfinished_work(self):
+        calls = []
+
+        def interrupted(route, instruction, data, lang, **options):
+            if "blocks" in data:
+                calls.append(data.get("subpart"))
+                if len(calls) in (1, 3):
+                    raise providers.ProviderError("Too slow", "timeout")
+            return offline(route, instruction, data, lang, **options)
+
+        with TemporaryDirectory() as temp, patch.object(providers, "generate", side_effect=interrupted):
+            path = Path(temp) / "cache.sqlite"
+            for attempt in (0, 1):
+                app = App(path)
+                with app.pool, app.cards.pool:
+                    if not attempt:
+                        project = app.new_project({**CONFIG, "verify": ROUTE})["id"]
+                        paper, source = articles(1)[0]
+                        source["blocks"].append(
+                            {"id": "f", "text": "Measure 1 counts correctly classified samples."}
+                        )
+                        with app.store.db() as db:
+                            app.store.put_paper(db, project, paper)
+                            app.store.save_source(db, project, paper, source)
+                    with app.store.db() as db:
+                        cfg = app.store.project(db, project)
+                        job = db.execute(
+                            "INSERT INTO jobs(project,kind) VALUES(?,'build')", (project,)
+                        ).lastrowid
+                    app.job(job, project, "build", {}, cfg)
+                    result = app.get("/api/jobs", {"project": [str(project)]})[0]
+                    self.assertEqual(result["state"], "done" if attempt else "failed", result)
+            self.assertEqual(calls, [None, 1, 2, 2])
+            self.assertEqual(result["data"]["concepts"], 2)
 
     def test_definitions_and_results_take_priority_over_back_matter(self):
         blocks = [{"text": f"Words {i}."} for i in range(14)]

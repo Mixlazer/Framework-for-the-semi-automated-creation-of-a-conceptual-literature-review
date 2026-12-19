@@ -265,7 +265,11 @@ async function analysisBuild(env,owner,id,work) {
       delete work.claims;
       return writing();
     }
-    const raw=await generate(verify,env,lang,"verify",{claims:batch});
+    const passages=new Map(), claims=batch.map(c=>{
+      if (!passages.has(c.sourceText)) passages.set(c.sourceText,String(passages.size+1));
+      return {...conciseClaim(c),terms:c.terms,passage:passages.get(c.sourceText)};
+    });
+    const raw=await generate(verify,env,lang,"verify",{claims,passages:Object.fromEntries([...passages].map(([text,key])=>[key,text]))});
     const verdicts=new Map(items(raw,"verdicts").map(v=>[v.id,v]));
     for (const {sourceText:_,...claim} of batch) {
       const row=verdicts.get(claim.id), status=["supported","uncertain","rejected"].includes(row?.status)?row.status:"uncertain";

@@ -2,7 +2,7 @@ import {bindGallery,gallery} from "./gallery.js";
 import {translations} from "./i18n.js";
 import {icon} from "./icons.js";
 import {bindGraph, drawGraph, esc, GRAPH_NODE_LIMIT} from "./graph.js";
-import {selectionTermGraph, publicationLinks, conceptMap} from "./selection-terms.js";
+import {selectionTermGraph, publicationLinks, conceptMap, citationGraph} from "./selection-terms.js";
 
 const content = document.querySelector("#content");
 const top = document.querySelector("#top");
@@ -224,7 +224,7 @@ function updateTopicOverflow(reveal=false) {
   if (!overflowing) menu.open = false;
   const active = reveal && strip.querySelector('[aria-selected="true"]');
   if (active) {
-    const item = active.getBoundingClientRect(), viewport = strip.getBoundingClientRect();
+    const item = active.parentElement.getBoundingClientRect(), viewport = strip.getBoundingClientRect();
     if (item.right > viewport.right) strip.scrollLeft += item.right - viewport.right;
     else if (item.left < viewport.left) strip.scrollLeft -= viewport.left - item.left;
   }
@@ -236,14 +236,46 @@ function refreshTopicActivity() {
     button.querySelector(".topic-activity").setAttribute("aria-label",active ? t("topicBusy") : "");
   }
 }
+function deleteButton(project,label) {
+  const hint = tr("Удалить проект","Delete project")+" «"+label+"»";
+  return `<button type="button" class="topic-close" data-action="delete-project" data-delete-id="${project.id}" aria-label="${esc(hint)}" title="${esc(hint)}">${icon("cross",15)}</button>`;
+}
+function confirmDeleteProject(id) {
+  const index=state.projects.findIndex(p=>p.id===id);
+  if (index<0) return;
+  const project=state.projects[index], next=state.projects[index+1] || state.projects[index-1];
+  const home=!state.project;
+  dialog(tr("Удалить проект?","Delete project?"),`<form id="delete-project-form">
+    <p><strong>#${id} · ${esc(project.title)}</strong></p>
+    <p>${tr("Из приложения будут удалены статьи, решения по отбору и обзор этого проекта. Отменить удаление нельзя.","This removes the project's papers, screening decisions and review from the app. You cannot undo this action.")}</p>
+    ${hosted()?"":`<p>${tr("Папка проекта и файлы на диске сохранятся.","The project folder and files on disk will be kept.")}</p>`}
+    ${formFooter(tr("Удалить проект","Delete project"))}</form>`);
+  bindForm("#delete-project-form",async()=>{
+    await api("delete-project",{project:id,confirmTitle:project.title});
+    modal.close();
+    if (bibliography?.project===id) { bibliography=null; graphData={nodes:[],edges:[]}; }
+    topics.delete(id);
+    jobTopics.delete(id);
+    if (!home && id===view.project && next) await switchProject(next.id);
+    else if (!home && id===view.project) {
+      history.replaceState(null,"",location.pathname);
+      Object.assign(view,navigationDefaults(),{project:1,loading:false});
+      remember("project","1");
+      await load();
+    } else await load();
+    topicNavigation.delete(id);
+    if (home && state.projects.length) openProjectList();
+    announce(tr("Проект удалён","Project deleted"));
+  });
+}
 function renderTop() {
   const topic = (project, menu=false) => {
     const selected = project.id === view.project;
     const duplicate = state.projects.some(p=>p.id!==project.id && p.title===project.title);
     const label = (duplicate ? "#" + project.id + " · " : "") + (selected ? title() : project.title);
-    return `<button type="button" class="${menu ? "topic-menu-item" : "topic-tab"}" data-action="switch-project" data-project="${project.id}"
+    return `<div class="topic-with-close" role="presentation"><button type="button" class="${menu ? "topic-menu-item" : "topic-tab"}" data-action="switch-project" data-project="${project.id}"
       ${menu ? `aria-current="${selected}"` : `role="tab" aria-selected="${selected}" aria-controls="content" tabindex="${selected ? 0 : -1}"`}
-      title="${esc(label)}"><i class="topic-activity" role="img"></i><span>${esc(label)}</span></button>`;
+      title="${esc(label)}"><i class="topic-activity" role="img"></i><span>${esc(label)}</span></button>${deleteButton(project,label)}</div>`;
   };
   const markup = `<div class="topbar"><a class="brand" href="./" title="${esc(t("home"))}"><span class="brand-mark">${icon("logo",18)}</span>${esc(t("brand"))}</a>
     <div class="topic-strip" aria-label="${esc(t("topicTabs"))}">
@@ -314,8 +346,8 @@ function renderWelcome() {
 }
 function openProjectList() {
   dialog(t("openProject"),`<div class="welcome-projects">${[...state.projects].reverse().map(p=>
-    `<button type="button" data-action="switch-project" data-project="${p.id}">
-      <small>#${p.id}</small><span>${esc(p.title)}</span>${icon("right",18)}</button>`).join("")}</div>`);
+    `<div class="topic-with-close"><button type="button" data-action="switch-project" data-project="${p.id}">
+      <small>#${p.id}</small><span>${esc(p.title)}</span>${icon("right",18)}</button>${deleteButton(p,p.title)}</div>`).join("")}</div>`);
 }
 function render() {
   if (!state) return;
@@ -570,9 +602,33 @@ async function decide(id, status, note) {
 }
 
 let displayedLinks = [];
+let graphData={nodes:[],edges:[]};
+let bibliography;
+function loadBibliography() {
+  const project=view.project;
+  const key=JSON.stringify([project,state.project.revision,papers().filter(p=>p.status==="include").map(p=>p.id)]);
+  if (bibliography?.key!==key) {
+    const request=bibliography={key,project};
+    graphData=citationGraph(papers(),state.links);
+    if (!graphData.nodes.length) return;
+    request.pending=true;
+    api("publications",null,{project}).then(data=>{
+      if (request===bibliography) request.data=data;
+    }).catch(()=>{ request.data={}; }).finally(()=>{
+      request.pending=false;
+      if (bibliography!==request || view.project!==project || view.page!=="library" || !state?.project) return;
+      graphData=citationGraph(papers(),state.links,request.data);
+      renderPublicationStage();
+    });
+  } else graphData=citationGraph(papers(),state.links,bibliography.data);
+}
+function graphCount(p) {
+  return [p.citationCount!==null ? `Semantic Scholar · ${t("citationCount")} ${p.citationCount}` : "",
+    `${t("citationCorpus")} ${p.internal}`].filter(Boolean).join(" · ");
+}
 function publicationNodes() {
   const q = view.paperQuery.trim().toLocaleLowerCase(view.language);
-  return papers().filter(p => p.status === "include" &&
+  return graphData.nodes.filter(p =>
     (!q || [p.title, p.year, description(p), ...(p.authors || [])].some(v => String(v ?? "").toLocaleLowerCase(view.language).includes(q))))
     .map(p => {
       const first = p.authors?.[0]?.trim() || "";
@@ -582,6 +638,7 @@ function publicationNodes() {
 }
 function graphSidebarPaper(p) {
   if (!p) return `<p>${esc(t("clickGraph"))}</p>`;
+  p=graphData.nodes.find(node=>node.id===p.id)||p;
   const adjacent = displayedLinks.filter(e => [e.source,e.target].includes(p.id));
   const neighbors = new Set(adjacent.map(e=>e.source===p.id ? e.target : e.source));
   const connections = adjacent.map(e => {
@@ -591,6 +648,7 @@ function graphSidebarPaper(p) {
   });
   return `<h3>${esc(p.title)}</h3><span data-status="${esc(p.status)}" class="eyebrow">${esc(t("included"))}</span>
     <p>${esc([(p.authors ?? []).join(", "),p.year].filter(Boolean).join(" · "))}</p>
+    <p class="citation-count">${esc(graphCount(p))}</p>
     <p>${esc(description(p))}</p><div class="graph-side-actions">${external(p.url,t("source"),"btn small")}
     ${button(t("expand"),"file","paper","small",`data-id="${esc(p.id)}"`)}${button(t("related"),"search","related","small",`data-id="${esc(p.id)}"`)}</div>
     <strong>${esc(t("graphNeighbors"))} · ${neighbors.size}</strong>
@@ -627,13 +685,13 @@ function renderPublicationDiagram(nodes) {
     const selected = nodes.find(p => p.id === view.selectedPaper);
     if (selected) shown[shown.length - 1] = selected;
   }
-  const edges = publicationLinks(shown,state.links,view.language);
+  const edges = publicationLinks(shown,graphData.edges,view.language);
   displayedLinks = edges;
-  const key = JSON.stringify([shown.map(({id,title,label,status,year}) => [id,title,label,status,year]), edges]);
+  const key = JSON.stringify([graphData.global,shown[0]?.sizeMax,shown.map(({id,title,label,status,year,sizeCount}) => [id,title,label,status,year,sizeCount]), edges]);
   if (graphKeys.get(stage) !== key) {
     if (graphKeys.has(stage)) Object.assign(view.camera.library,{x:0,y:0,zoom:1});
     graphKeys.set(stage,key);
-    stage.innerHTML = shown.length ? drawGraph(shown,edges,"papers",translations[view.language],null,stage.clientWidth<590) :
+    stage.innerHTML = shown.length ? drawGraph(shown,edges,"papers",{...translations[view.language],graphSize:t(graphData.global?"graphSize":"graphSizeLocal"),sizeCaption:t(graphData.global?"citationCount":"citationCorpus")},null,stage.clientWidth<590) :
       `<div class="graph-empty">${esc(counts("include") ? t("noPapers") : tr("Включите статьи в основной корпус на этапе отбора.","Include papers during triage to create the graph."))}</div>`;
     bindGraph(stage,selectPaper,view.camera.library);
   }
@@ -644,6 +702,12 @@ function renderPublicationDiagram(nodes) {
   activeNode(view.selectedPaper,edges);
 }
 function renderPublicationStage() {
+  const info=content.querySelector("#bibliography-state");
+  if (info) {
+    info.hidden=graphData.global || !graphData.nodes.length;
+    info.textContent=bibliography?.pending?tr("Проверяем списки литературы…","Checking references…"):
+      tr("Данные каталога неполны. Размер отражает цитирования в корпусе.","Catalog counts are incomplete. Sizes reflect citations in the corpus.");
+  }
   const nodes = publicationNodes();
   if (!nodes.some(p => p.id === view.selectedPaper)) view.selectedPaper = nodes[0]?.id ?? null;
   renderPublicationDiagram(nodes);
@@ -662,8 +726,8 @@ const graphHelp = () => iconButton(t("graphHelp"),"help","graph-help");
 function explainGraphs() {
   const sections = [
     [t("paperGraph"),tr(
-      "Каждый круг — включённая статья. Внутри указаны первый автор и год, при отсутствии автора — начало названия. Чем больше соседей у статьи среди показанных работ, тем крупнее круг. Зелёным отмечены наиболее связанные работы. Стрелка ведёт к цитируемой статье, пунктир соединяет работы на близкие темы.",
-      "Each circle represents an included paper. Its label shows the first author and year, or a short title if the author is missing. More neighbors among the visible papers make a larger circle. Green highlights well-connected papers. Arrows point to cited papers. Dashes connect related topics.")],
+      "Каждый круг — включённая статья. Внутри указаны первый автор и год, при отсутствии автора — начало названия. Чем больше цитирований у статьи, тем крупнее круг. Зелёным выделены самые цитируемые работы. Если Semantic Scholar вернул числа не для всех статей, учитываем только цитирующие работы из основного корпуса. Тематические связи и исходящие ссылки на размер не влияют. Стрелка ведёт к цитируемой статье, пунктир соединяет работы на близкие темы.",
+      "Each circle represents an included paper. Its label shows the first author and year, or a short title if the author is missing. Larger circles mean more citations. Green highlights highly cited papers. If Semantic Scholar counts are incomplete, all sizes use the number of citing papers in the included corpus. Topic links and outgoing references do not count. Arrows point to cited papers. Dashes connect related topics.")],
     [t("reviewTitle"),tr(
       "Обзор объясняет понятия на языке проекта. В индексе они собраны по категориям. Откройте понятие, чтобы прочитать определение, увидеть варианты названия и проверить цитаты в источниках.",
       "The review explains concepts in the project language. The index groups them by category. Open a concept for its definition, alternative names and source quotations.")],
@@ -677,6 +741,7 @@ function explainGraphs() {
   dialog(t("graphHelp"),`<div class="graph-guide">${sections.map(([name,text])=>`<section><h3>${esc(name)}</h3><p>${esc(text)}</p></section>`).join("")}</div>`);
 }
 function renderPublications() {
+  loadBibliography();
   const shell = content.querySelector(".graph-shell");
   if (shell?.dataset.project === String(view.project) && shell.lang === view.language) {
     renderPublicationStage();
@@ -685,6 +750,7 @@ function renderPublications() {
   content.innerHTML = `${sectionHead(t("paperGraph"),t("publicationsDesc") + (needsReview()?tr(". Стрелка справа запустит сборку обзора с выбранной моделью.",". The right arrow starts the review using your selected model."):""),graphHelp()+button(t("find"),"search","find","primary"),title())}
   <section class="panel graph-shell" data-project="${view.project}" lang="${view.language}"><div class="graph-stage"></div><aside class="graph-side">
     <input id="paper-query" type="search" aria-label="${esc(t("publicationSearch"))}" placeholder="${esc(t("publicationSearch"))}" value="${esc(view.paperQuery)}">
+    <p id="bibliography-state" role="status" hidden></p>
     <p id="paper-graph-count" role="status" hidden></p>
     <section id="paper-inspector" class="paper-detail" aria-live="polite"></section><div id="paper-list" class="graph-list"></div></aside></section>${jump("board","prev")}${jump("index","next",needsReview()?t("build"):t("index"))}`;
   const query = content.querySelector("#paper-query");
@@ -1086,6 +1152,7 @@ function bindForm(selector, handler) {
       if (error) {
         const messages = new Map([
           ["Unreadable PDF",tr("Не удалось прочитать PDF. Добавьте полный текст вручную.","Cannot read the PDF. Paste the complete paper instead.")],
+          ["Project is busy",tr("Дождитесь завершения активной задачи в этом проекте.","Wait for the active job in this project to finish.")],
           ["Invalid model ID",tr("Проверьте ID модели. Пробелы недопустимы.","Check the model ID. Spaces are not allowed.")],
           ["Key variable must be OPENAI_API_KEY or REVIEW_<NAME>_API_KEY",tr("Введите OPENAI_API_KEY или REVIEW_<ИМЯ>_API_KEY.","Enter OPENAI_API_KEY or REVIEW_<NAME>_API_KEY.")],
         ]);
@@ -1618,7 +1685,7 @@ function confirmReview() {
   const search = config().search;
   const names = [search?.provider !== "builtin" && search?.model, config().verify?.model].filter(Boolean);
   dialog(t("build"),`<form id="review-form"><p><strong>${esc(paperCount(n))}</strong> · ${esc([...new Set(names)].join(" / "))}</p>
-    <p>${esc(t("reviewCosts"))}</p>
+    <p>${esc(t("reviewCosts"))}${hosted()?"":" "+esc(t("reviewRetry"))}</p>
     ${hosted() ? "" : `<label class="review-cache"><input type="checkbox" name="fresh"> ${esc(t("reviewFresh"))}</label>`}
     ${formFooter(t("build"))}</form>`);
   bindForm("#review-form",async data=>{
@@ -1717,7 +1784,11 @@ function buildProgress(data) {
   const counted = total>0 && Number.isInteger(checked);
   const unit = stage==="extract" && !hosted() ? t("reviewPartsDone") :
     ["extract","import"].includes(stage) ? t("reviewSourcesDone") : t("reviewGroupsDone");
-  const count = counted ? `${unit} ${checked} / ${total}` : "";
+  let count = counted ? `${unit} ${checked} / ${total}` : "";
+  if (data.active>0) {
+    const status=data.draining ? tr("Ошибка. Завершаем запросы","Error. Finishing requests") : tr("В работе","In progress");
+    count+=` · ${status} ${data.active} · ${Math.floor(data.elapsed/60)}:${String(data.elapsed%60).padStart(2,"0")}`;
+  }
   const subject = counted && checked<total ? activity : "";
   return {count,subject};
 }
@@ -1902,6 +1973,7 @@ const actions = {
     render();
     top.querySelector("[data-action=welcome-language]").focus();
   },
+  "delete-project":button => confirmDeleteProject(Number(button.dataset.deleteId)),
   "switch-project":button => switchProject(Number(button.dataset.project)),
   "choose-folder":async button => {
     const input = modal.querySelector("[name=parentFolder]");
@@ -1996,7 +2068,7 @@ document.addEventListener("keydown", event => {
     return;
   }
   if (topic && ["ArrowLeft","ArrowRight","Home","End"].includes(event.key)) {
-    const tabs = [...topic.parentElement.children], index = tabs.indexOf(topic);
+    const tabs = [...topic.closest(".topic-scroll").querySelectorAll(".topic-tab")], index = tabs.indexOf(topic);
     const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
       (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
     event.preventDefault();
