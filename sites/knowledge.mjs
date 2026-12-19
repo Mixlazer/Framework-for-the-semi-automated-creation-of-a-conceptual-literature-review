@@ -126,7 +126,19 @@ export function synthesisGroups(claims) {
   }
   for (const claim of claims) ordered.set(claim.id,claim);
   const values=[...ordered.values()], groups=[];
-  for (let i=0;i<values.length;i+=10) groups.push(values.slice(i,i+10));
+  const limit=values.length>60?24:10;
+  let batch=[], size=0;
+  for (const claim of values) {
+    const cost=JSON.stringify({...conciseClaim(claim),terms:claim.terms}).length;
+    if (batch.length && (batch.length===limit || size+cost>24000)) {
+      groups.push(batch);
+      batch=[];
+      size=0;
+    }
+    batch.push(claim);
+    size+=cost;
+  }
+  groups.push(batch);
   return groups;
 }
 

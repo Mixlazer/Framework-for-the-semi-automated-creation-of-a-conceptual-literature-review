@@ -4,7 +4,7 @@ import {Miniflare} from "miniflare";
 import {readFile} from "node:fs/promises";
 import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
-import {auditReview,claimsFrom,groundedAnswer,reconcileConcepts} from "../sites/knowledge.mjs";
+import {auditReview,claimsFrom,groundedAnswer,reconcileConcepts,synthesisGroups} from "../sites/knowledge.mjs";
 import {citationGraph} from "../web/selection-terms.js";
 import {parseAtom} from "../sites/scholar.mjs";
 
@@ -211,6 +211,15 @@ try {
     const result=await data("/api/search?project="+a.project.id+"&q=distinct+appendix");
     assert.ok(result.matches.some(r=>r.type==="source"&&r.block==="p1-1"));
     assert.ok(result.citations.every(r=>a.papers.some(p=>p.id===r.paper)));
+  });
+
+  await test("packs larger reviews without losing claims or overfilling long batches",()=>{
+    const claims=Array.from({length:72},(_,i)=>({id:"p"+i,paper:"paper"+i,terms:["speed"],quote}));
+    assert.deepEqual(synthesisGroups(claims).map(g=>g.length),[24,24,24]);
+    const long=claims.map(c=>({...c,quote:quote.repeat(100)}));
+    const groups=synthesisGroups(long);
+    assert.ok(groups.every(g=>g.length<=6));
+    assert.deepEqual(groups.flat().map(c=>c.id).sort(),long.map(c=>c.id).sort());
   });
 
   await test("reviews all 14 papers without conflating the term index with audited definitions",async()=>{

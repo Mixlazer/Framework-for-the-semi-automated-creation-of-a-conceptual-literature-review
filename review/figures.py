@@ -22,14 +22,25 @@ class Illustrations(HTMLParser):
         version = "" if re.search(r"v\d+$", ident) else r"(?:v\d+)?"
         self.path = re.compile(re.escape(self.page) + version + r"/[\w./+~-]+\.(?:png|jpe?g|svg)", re.I)
         self.items = []
+        self.paragraphs = []
+        self.paragraph = None
+        self.bibliography = False
+        self.annotation = False
         self.depth = 0
         self.caption = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if tag in ("annotation", "annotation-xml"):
+            self.annotation = True
+        if "ltx_bibliography" in classes:
+            self.bibliography = True
+        if tag == "p" and not self.depth and not self.bibliography and "ltx_p" in classes:
+            self.paragraph = []
         if tag == "figure":
             self.depth += 1
-            if self.depth == 1 and "ltx_figure" in (attrs.get("class") or "").split():
+            if self.depth == 1 and "ltx_figure" in classes:
                 self.anchor = attrs.get("id") or ""
                 self.caption, self.assets = [], []
                 self.inside = False
@@ -44,10 +55,22 @@ class Illustrations(HTMLParser):
                 self.assets.append(url)
 
     def handle_data(self, text):
+        # MathML also serializes a hidden TeX annotation, e.g. Z would become ZZ.
+        if self.annotation:
+            return
+        if self.paragraph is not None and not self.depth:
+            self.paragraph.append(text)
         if self.caption is not None and self.inside:
             self.caption.append(text)
 
     def handle_endtag(self, tag):
+        if tag in ("annotation", "annotation-xml"):
+            self.annotation = False
+        if tag == "p" and self.paragraph is not None:
+            text = " ".join("".join(self.paragraph).split())
+            if 65 <= len(text) <= 4000:
+                self.paragraphs.append(text)
+            self.paragraph = None
         if tag == "figcaption":
             self.inside = False
         if tag != "figure" or not self.depth:
@@ -61,7 +84,7 @@ class Illustrations(HTMLParser):
         if not match or not 1 <= len(self.assets) <= 3:
             return
         number = int(match[1])
-        if number in (f["number"] for f in self.items) or len(self.items) >= 2:
+        if number in (f["number"] for f in self.items) or len(self.items) >= 4:
             return
         url = ROOT + self.assets[0][len(ROOT) :].split("/")[0]
         if re.fullmatch(r"[\w.-]+", self.anchor):
@@ -81,16 +104,20 @@ def _index(ident):
     parser = Illustrations(ident)
     parser.feed(fetch(parser.page, 4_000_000).decode("utf-8", "replace"))
     parser.close()
-    return parser.items
+    return parser.items, list(dict.fromkeys(parser.paragraphs))
 
 
-def index(ident):
+def material(ident):
     if not isinstance(ident, str) or not re.fullmatch(r"\d{4}\.\d{4,5}(?:v\d+)?", ident):
-        return []
+        return [], []
     try:
         return _index(ident)
     except ERRORS:
-        return []
+        return [], []
+
+
+def index(ident):
+    return material(ident)[0]
 
 
 @lru_cache(maxsize=16)

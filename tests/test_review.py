@@ -224,13 +224,13 @@ class ReviewTests(unittest.TestCase):
             {"project": 1, "language": "en", "verify": {"provider": "codex", "model": "test"}},
         )
 
-        def interrupt(*_args, generate):
-            generate({"provider": "codex"}, "test", {}, "en")
+        def interrupt(*_args, generate, **_kwargs):
+            generate({"provider": "codex"}, knowledge.PROMPTS["reconcile"], {"entries": []}, "en")
             raise providers.ProviderError("Timed out", "timeout")
 
         with (
             patch.object(knowledge, "review_with_models", side_effect=interrupt),
-            patch.object(providers, "generate", return_value={}) as model,
+            patch.object(providers, "generate", return_value={"groups": []}) as model,
         ):
             for index in range(3):
                 if index == 2:
@@ -289,6 +289,7 @@ class ReviewTests(unittest.TestCase):
             patch.object(
                 providers, "run_model", side_effect=lambda *_args, **_kwargs: json.dumps({"slides": rows})
             ) as model,
+            patch.object(cards.figures, "material", return_value=([], [])),
             patch.object(providers, "card_photos") as images,
         ):
             app.post("/api/card", body)

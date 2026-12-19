@@ -856,14 +856,43 @@ function termEvidence(review) {
   return new Map(Object.entries(review.termIndex).map(([term,ids])=>
     [term,ids.map(id=>evidence.get(id)).filter(Boolean)]).filter(([,refs])=>refs.length));
 }
-function evidenceIndex(review) {
-  const index = termEvidence(review);
-  if (!index.size) return "";
-  const names = [...index.keys()].sort((a,b)=>a.localeCompare(b,view.language));
-  return `<details class="review-support"><summary>${esc(t("evidenceTerms"))} · ${names.length}</summary>
-    <p>${esc(t("evidenceTermsHelp"))}</p><div class="term-list">${names.map(name=>
-      `<button type="button" data-action="term-evidence" data-term="${esc(name)}">${esc(name)}
-        <small>${esc(paperCount(new Set(index.get(name).map(e=>e.paper)).size))}</small>${icon("right",16)}</button>`).join("")}</div></details>`;
+async function openVerifiedTerms(control) {
+  const project=view.project;
+  const pending=control.dataset.action==="verified-terms";
+  const review=pending?await api("verified-terms",null,{project}):state.review;
+  if (project!==view.project || (pending && review.language!==view.language)) return;
+  const terms=termEvidence(review);
+  const names=[...terms.keys()].sort((a,b)=>terms.get(b).length-terms.get(a).length || a.localeCompare(b,view.language));
+  const help=pending?tr("Здесь собраны термины из проверенных утверждений. Определения и связи ещё не готовы.","These terms come from verified claims. Definitions and relationships are still pending."):t("evidenceTermsHelp");
+  const search=tr("Поиск по терминам","Search terms");
+  dialog(t("evidenceTerms"),`<p>${esc(help)}</p>
+    <input type="search" aria-label="${search}" placeholder="${search}" autofocus>
+    <div class="term-list"></div><button type="button" class="btn small" hidden></button>`);
+  const input=modal.querySelector("input");
+  const list=modal.querySelector(".term-list");
+  const more=list.nextElementSibling;
+  function filter() {
+    const query=input.value.trim().toLocaleLowerCase(view.language);
+    const matches=names.filter(name=>name.toLocaleLowerCase(view.language).includes(query));
+    list.textContent=matches.length?"":t("noResults");
+    function next() {
+      const start=list.childElementCount;
+      for (const name of matches.slice(start,start+60)) {
+        const row=document.createElement("details"), refs=terms.get(name);
+        row.innerHTML=`<summary>${esc(name)} · ${refs.length} · ${esc(paperCount(new Set(refs.map(e=>e.paper)).size))}</summary>`;
+        row.ontoggle=()=>{
+          if (row.open && row.children.length===1) row.insertAdjacentHTML("beforeend",refs.map(evidenceCard).join(""));
+        };
+        list.append(row);
+      }
+      more.hidden=list.childElementCount>=matches.length;
+      more.textContent=`${tr("Показать ещё","Show more")} · ${list.childElementCount} / ${matches.length}`;
+    }
+    more.onclick=next;
+    next();
+  }
+  input.oninput=filter;
+  filter();
 }
 function fullTextCoverage(review) {
   const coverage = !review?.stale && review?.coverage;
@@ -894,11 +923,15 @@ function renderIndex() {
   const controls = graphHelp()+`<a class="btn" href="${mapUrl}">${icon("graph",16)}${esc(t("showGraph"))}</a>` +
     exportControl + button(t("build"),"spark","build","primary");
   const coverage = fullTextCoverage(review);
-  let body = `<div class="review-empty"><h2>${esc(t("emptyReview"))}</h2>${coverage?"":`<p>${esc(t("emptyReviewHelp"))}</p>`}</div>`;
+  const waiting=state.verifiedTerms && !review;
+  const titleText=waiting?tr("Проверенные цитаты уже доступны","Verified quotations are ready"):t("emptyReview");
+  const help=waiting?tr("Откройте список терминов выше. Чтобы закончить определения и связи, продолжите сборку обзора.","Open the terms above. Resume the review to finish definitions and relationships."):t("emptyReviewHelp");
+  let body = `<div class="review-empty"><h2>${esc(titleText)}</h2>${coverage?"":`<p>${esc(help)}</p>`}</div>`;
   if (review && !concept) {
+    const count=!review.stale && Object.keys(review.termIndex || {}).length;
     body = `<span class="eyebrow">${esc(t(review.origin === "curated" ? "curated" : "modelReview"))}</span><h2>${esc(review.title)}</h2>
       <p>${esc(review.intro)}</p>${concepts.length ? conceptIndex(concepts,false) : ""}
-      ${evidenceIndex(review)}
+      ${count?button(`${t("evidenceTerms")} · ${count}`,"search","review-terms","review-support"):""}
       ${!review.stale && review.supporting?.some(e => kept(byId(e.paper))) ?
         `<details class="review-support"><summary>${esc(t("reviewSupport"))} · ${review.supporting.length}</summary>
           <p>${esc(t("reviewSupportHelp"))}</p>${review.supporting.filter(e => kept(byId(e.paper))).map(e =>
@@ -913,6 +946,7 @@ function renderIndex() {
     <div class="research-orbit" aria-hidden="true"><i></i><i></i><i></i><span>${icon("spark",18)}</span></div>
     <div><h2></h2><p></p><progress></progress><ol class="research-steps"></ol></div>
   </section>
+  <div class="index-preview" hidden>${button(t("evidenceTerms"),"search","verified-terms","small")}</div>
   ${searchPanel()}
   <section class="panel index-layout"><aside class="index-nav"><h2>${esc(t("contents"))}</h2>
     <button type="button" data-action="open-concept" aria-current="${!concept}">${esc(t("overview"))}</button>${concepts.map(c =>
@@ -1799,6 +1833,10 @@ function renderJob(job) {
   const busy = content.querySelector(".review-busy");
   if (busy) {
     busy.hidden=job?.kind!=="build";
+    const preview=content.querySelector(".index-preview");
+    const verified=busy.hidden?state.verifiedTerms:job.data.verifiedTerms;
+    preview.hidden=!verified;
+    if (verified) preview.querySelector("span").textContent=`${t("evidenceTerms")} · ${verified}`;
     const empty = content.querySelector(".review-empty");
     busy.classList.toggle("initial",Boolean(empty));
     if (empty) empty.closest(".index-layout").hidden=!busy.hidden;
@@ -2029,10 +2067,8 @@ const actions = {
   "copy-term":copyTerm,
   "term-node":button => view.page === "index" ? go("index",button.dataset.id) : selectConcept(button.dataset.id),
   build:confirmReview,
-  "term-evidence":control=>{
-    const name=control.dataset.term, refs=termEvidence(state.review).get(name);
-    if (refs) dialog(t("evidenceTerms"),conceptText({title:name},"h3")+refs.map(evidenceCard).join(""));
-  },
+  "verified-terms":openVerifiedTerms,
+  "review-terms":openVerifiedTerms,
   models:button => fetchModels(modal.querySelector(`[data-role="${button.dataset.role}"]`)),
   answer:() => runSearch(true),
   retry:loadProject,

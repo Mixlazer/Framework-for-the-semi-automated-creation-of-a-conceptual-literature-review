@@ -55,7 +55,7 @@ const sections = {
   takeaway:["Главный вывод","Takeaway"],
 };
 const sourceLabels = {
-  abstract:["Аннотация","Abstract"], excerpt:["Выдержка","Excerpt"], fulltext:["Полный текст","Full text"],
+  article:["Текст arXiv","arXiv text"], abstract:["Аннотация","Abstract"], excerpt:["Выдержка","Excerpt"], fulltext:["Полный текст","Full text"],
 };
 
 // Decorative engraved lines carry no quantitative information.
@@ -128,6 +128,7 @@ export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-
       <button type="button" aria-label="${tr("Следующий слайд","Next slide")}" data-step="1">${icon("right",22)}</button>
       </div>
       <div class="headline" aria-live="polite" aria-atomic="true"></div>
+      <div class="slide-context" hidden></div>
       <h2>${esc(p.title)}</h2>
       <div class="folio"><span></span><span>${esc(p.arxiv?"arXiv "+p.arxiv:p.doi?"DOI "+p.doi:"")}</span></div>
     </div>
@@ -136,10 +137,10 @@ export function gallery(p,lang,expand,link,verify,photos,agent,detailsId="story-
       <div class="caption">${esc(summary)}</div>
       <button type="button" class="more" aria-controls="${detailsId}" aria-expanded="false">${tr("Подробнее","More")}</button>
       <section class="story-details" id="${detailsId}" hidden>
+        <blockquote class="guide-quote" hidden></blockquote>
         <small>${esc(authors.join(", "))}</small>
         ${p.triage?.[lang]?`<p>${esc(p.triage[lang])}</p>`:""}
         ${abstract && abstract!==local?`<p><b>${tr("Оригинал аннотации","Original abstract")}</b><br>${esc(abstract)}</p>`:""}
-        <blockquote class="guide-quote" hidden></blockquote>
         <ol class="story-copy"></ol>
         <small class="credit"></small>
         ${(detailsId==="saved-details" || p.guide) && !agent?"":agent?`<button class="btn small" data-generate="card">${tr("Создать серию","Generate slides")}</button>`:verify?`<button class="btn small" data-generate="slides">${tr("Создать подписи","Generate captions")}</button>`:
@@ -268,15 +269,16 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
     const origin=sourceLabels[sourceKind];
     get(".folio span").textContent=origin?tr(...origin):provisional?tr("Предпросмотр","Preview"):tr("Серия слайдов","Reading guide");
     diagram.classList.remove("annotated");
-    // A cover may cite the answer on the following slide if both mention the same measurement.
+    // Attribute a cover result to the same source as the slide that explains it.
     const ownFigure=!custom && renderFigure(diagram,plan,lang,slides[index]);
+    const answer=cover && plans[1]?.section==="result" ? slides[1] : "";
     const answerFigure=!ownFigure && !custom && cover && !!plans[1] &&
-      renderFigure(diagram,plans[1],lang,slides[index],true);
+      renderFigure(diagram,plans[1],lang,answer || slides[index],true);
     const figure=ownFigure || answerFigure;
     main.classList.toggle("has-figure",figure);
     for (const control of main.querySelectorAll("[data-step]")) control.disabled=slides.length===1;
     get(".guide-quote").hidden=!plan;
-    if (plan) get(".guide-quote").textContent=tr("Фрагмент источника","Source excerpt")+" · “"+(answerFigure?plans[1]:plan).quote+"”";
+    if (plan) get(".guide-quote").textContent=tr("Фрагмент источника","Source excerpt")+" · “"+(answerFigure || answer?plans[1]:plan).quote+"”";
     if (!figure && plan) {
       drawLabels(plan.diagram,plan.labels[lang],!cover && plan.details?.[lang]);
     } else if (!figure) {
@@ -289,6 +291,19 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
         diagram.textContent="";
       }
     }
+    const context=get(".slide-context");
+    context.replaceChildren();
+    if (answer && answer!==slides[index]) {
+      context.textContent=answer;
+    } else if (!cover && (original || custom || figure) && plan?.details?.[lang]) {
+      for (const [i,note] of plan.details[lang].entries()) {
+        const row=document.createElement("div"), name=document.createElement("strong");
+        name.textContent=plan.labels[lang][i];
+        row.append(name," · ",note);
+        context.append(row);
+      }
+    }
+    context.hidden=!context.childNodes.length;
     get("h2").hidden=provisional && slides[index]===p.title;
     const columns=slides.length>12?4:3;
     image.style.width=columns*100+"%";
@@ -302,7 +317,6 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
   function update() {
     index=Math.min(index,slides.length-1);
     get(".frames").innerHTML=slides.map((_,i)=>`<button type="button" data-slide-index="${i}" aria-label="${tr("Слайд","Slide")} ${i+1}"><i></i></button>`).join("");
-    // Layer the captions in one grid cell so the longest sets a stable height.
     get(".headline").replaceChildren(...slides.map((text,i)=>{
       const line=document.createElement("span");
       line.setAttribute("role","group");
@@ -321,7 +335,20 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
     }
     get(".story-copy").replaceChildren(...(provisional?[]:slides).map((text,i)=>{
       const row=document.createElement("li");
-      row.textContent=text;
+      const plan=plans[i];
+      if (plan?.heading?.[lang]) {
+        const heading=document.createElement("strong");
+        heading.textContent=plan.heading[lang];
+        row.append(heading);
+      }
+      row.append(text);
+      if (plan?.details?.[lang]) {
+        for (const [j,note] of plan.details[lang].entries()) {
+          const detail=document.createElement("div");
+          detail.textContent=plan.labels[lang][j]+" · "+note;
+          row.append(detail);
+        }
+      }
       return row;
     }));
     get(".credit").textContent=provisional?tr("Предпросмотр по доступным данным.","Preview based on available data."):tr("Подписи созданы ИИ.","AI-generated captions.");
@@ -382,7 +409,7 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
   let cache, url;
   let previous;
   const valid=(items,min=5)=>Array.isArray(items) && items.length>=min && items.length<=14 && items.every(s=>typeof s==="string" &&
-    s.trim() && s.length<=180 && (lang==="ru"?/[а-яё]/i.test(s):!/[а-яё]/i.test(s))) && new Set(items.map(s=>s.trim().toLowerCase())).size===items.length;
+    s.trim() && s.length<=320 && (lang==="ru"?/[а-яё]/i.test(s):!/[а-яё]/i.test(s))) && new Set(items.map(s=>s.trim().toLowerCase())).size===items.length;
   async function apply(data) {
     if (data.slides && !valid(data.slides)) throw new Error();
     if (data.image) {
@@ -407,6 +434,7 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
       unmatched_quote:tr("Не удалось сверить цитаты с текстом статьи.","Some quotes did not match the source."),
       invalid_caption:tr("Подписи не прошли языковую проверку.","Captions failed language checks."),
       invalid_diagram:tr("В ответе недостаёт подписей к схемам.","Some diagram labels are missing."),
+      shorter:tr("Новая серия оказалась короче.","The new series was shorter."),
       invalid_count:tr("Недостаточно проверенных слайдов.","Too few slides passed verification."),
       duplicate_slide:tr("Модель повторила слайды.","The model repeated slides."),
       invalid_json:tr("Модель вернула неполный ответ.","The model returned an incomplete response."),
@@ -431,7 +459,7 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
         const lines=data.slides.map(s=>s[lang]);
         if (!valid(lines,ready?5:1)) throw new Error();
         setTag(data.tag);
-        sourceKind=data.sourceKind;
+        sourceKind=data.articleExcerpts?"article":data.sourceKind;
         partial=!ready && !pending;
         provisional=false;
         plans=data.slides;
@@ -453,7 +481,8 @@ export function bindGallery(card,p,lang,project,api,announce,originals=false) {
         else status.textContent=(partial?tr("Проверено слайдов","Verified slides")+" · "+slides.length+". ":"")+issue(reason);
         if (automatic) {
           automatic.hidden=missing;
-          automatic.textContent=ready?tr("Обновить серию","Regenerate slides"):tr("Создать серию","Generate slides");
+          const short=ready && slides.length<10;
+          automatic.textContent=short?tr("Расширить серию","Expand slides"):ready?tr("Обновить серию","Regenerate slides"):tr("Создать серию","Generate slides");
           if (ready || data.state==="absent") details.append(automatic);
           else status.after(automatic);
         }

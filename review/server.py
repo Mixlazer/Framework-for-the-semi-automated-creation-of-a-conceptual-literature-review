@@ -10,7 +10,6 @@ import subprocess
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
-from copy import deepcopy
 from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +23,7 @@ from .store import LANGUAGES, Store, dumps, source_blocks
 WEB = Path(__file__).resolve().parents[1] / "web"
 LOG = logging.getLogger("review")
 MAX_BODY = 600_000
+VERIFIED_TERMS = b"verified-terms"
 JOB_NAMES = {"discover", "research", "build", "import", "answer"}
 SEARCH_COUNTS = {"topic": 5, "title": 3, "similar": 1}
 
@@ -142,7 +142,6 @@ class App:
         self, path, *, workspace_root=None, folder_picker=None, cli_picker=None, export_picker=None
     ):
         self.store = Store(path)
-        self.resume = {}
         self.workspace_root = (
             Path(workspace_root or self.store.path.parent / "projects").expanduser().resolve()
         )
@@ -220,6 +219,16 @@ class App:
                 paper = self.store.paper(db, project, query.get("paper", [""])[0])
             return figures.for_card(paper.get("arxiv"))
         with self.store.db() as db:
+            if route == "/api/verified-terms":
+                row = db.execute(
+                    """SELECT c.data FROM review_cache c JOIN projects p ON p.id=c.project
+                    WHERE p.id=? AND c.request=? AND p.revision=json_extract(c.data,'$.revision')
+                    AND p.language=json_extract(c.data,'$.language')""",
+                    (project, VERIFIED_TERMS),
+                ).fetchone()
+                if not row:
+                    raise LookupError("Verified terms are no longer available")
+                return json.loads(row[0])
             if route == "/api/card":
                 return self.cards.get(project, query.get("paper", [""])[0])
             if route == "/api/state":
@@ -239,6 +248,18 @@ class App:
                 db.execute("BEGIN")
                 active = db.execute("SELECT DISTINCT project FROM jobs WHERE state IN ('queued','running')")
                 snapshot = self.store.snapshot(db, project)
+                pending_index = db.execute(
+                    """SELECT json_extract(data,'$.count') FROM review_cache WHERE project=? AND request=?
+                    AND json_extract(data,'$.revision')=? AND json_extract(data,'$.language')=?""",
+                    (
+                        project,
+                        VERIFIED_TERMS,
+                        snapshot["project"]["revision"],
+                        snapshot["project"]["language"],
+                    ),
+                ).fetchone()
+                if pending_index:
+                    snapshot["verifiedTerms"] = pending_index[0]
                 statuses = {
                     r["paper"]: (r["id"], r["state"])
                     for r in db.execute(
@@ -353,7 +374,6 @@ class App:
             with self.workspace_lock, self.store.db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 self.store.delete_project(db, project, body.get("confirmTitle"))
-                self.resume.pop(project, None)
             return {"ok": True}
         if route == "/api/save-export" and self.export_picker is not None:
             document = self.get("/api/export", {"project": [str(project)]})
@@ -381,12 +401,12 @@ class App:
             with self.store.db() as db:
                 config = self.store.project(db, project)
                 paper = self.store.paper(db, project, line(body, "paper", 300))
-                source = self.store.source(db, project, paper)
+                source = self.store.source(db, project, paper, prefer_full_text=True)
             language = config["language"]
             prompts = cards.PROMPTS
             if route == "/api/photos":
                 return providers.card_photos(prompts["photos"], paper["title"], body.get("slides"))
-            text = " ".join(block["text"] for block in source["blocks"])[:12000]
+            text = cards.source_text(source, paper["title"])
             summary = knowledge.paper_summary(paper, language)
             try:
                 guide = providers.generate(
@@ -628,84 +648,106 @@ class App:
                         project, pairs, missing, revision, progress
                     )
                 snapshot["sourceWarnings"] = warnings
-                # Drafts are scoped to one corpus. Only exact extraction and verification
-                # requests can be reused across builds or application restarts.
-                fingerprint = sha256(
-                    dumps([config, [(p, src["version"]) for p, src in pairs]]).encode()
-                ).digest()
-                with self.workspace_lock:
-                    previous, cached = self.resume.pop(project, (None, {}))
-                if body.get("fresh") or previous not in (None, fingerprint):
-                    cached = {}
                 checks = agents.LoginChecks()
-                request_locks, completed, hits, split = {}, {}, set(), set()
+                request_locks, hits, split = {}, set(), set()
                 with self.store.db() as db:
                     if body.get("fresh"):
                         db.execute("DELETE FROM review_cache WHERE project=?", (project,))
                     disk = dict(
-                        db.execute("SELECT request,data FROM review_cache WHERE project=?", (project,))
+                        db.execute(
+                            "SELECT request,data FROM review_cache WHERE project=? AND request!=?",
+                            (project, VERIFIED_TERMS),
+                        )
                     )
-
-                def remember(key, calls):
-                    with self.workspace_lock:
-                        if len(self.resume) >= 4:
-                            self.resume.pop(next(iter(self.resume)), None)
-                        self.resume[project] = (key, calls)
+                    previous_size = db.execute(
+                        "SELECT max(json_array_length(data,'$.verdicts')) FROM review_cache WHERE project=?",
+                        (project,),
+                    ).fetchone()[0]
+                previous_keys = set(disk)
+                corpus = sha256(
+                    dumps([config["question"], [(p["id"], row["version"]) for p, row in pairs]]).encode()
+                ).digest()
 
                 def save_step(key, result):
+                    data = dumps(result)
                     with self.store.db() as db:
                         db.execute(
-                            "INSERT OR REPLACE INTO review_cache VALUES(?,?,?)",
-                            (project, key, dumps(result)),
+                            "INSERT OR REPLACE INTO review_cache VALUES(?,?,?)", (project, key, data)
                         )
+                    return data
+
+                def show_index(index, accepted):
+                    save_step(
+                        VERIFIED_TERMS,
+                        {
+                            "count": len(index),
+                            "revision": revision,
+                            "language": config["language"],
+                            "termIndex": index,
+                            "supporting": accepted,
+                            "concepts": [],
+                        },
+                    )
+                    snapshot["verifiedTerms"] = len(index)
 
                 def generate(*args, **kwargs):
-                    key = sha256(dumps([args, kwargs]).encode()).digest()
-                    extract = args[1].startswith(knowledge.PROMPTS["extract"])
-                    verify = args[1].startswith(knowledge.PROMPTS["verify"])
-                    with request_locks.setdefault(key, Lock()):
-                        if key not in completed:
-                            if key in cached or key in disk:
-                                result = cached[key] if key in cached else json.loads(disk[key])
-                                if result is None:
-                                    split.add(key)
-                                    # A large part already timed out. Resume with its smaller subparts.
-                                    raise providers.ProviderError(
-                                        "Split previously timed out part", "timeout"
-                                    )
-                                hits.add(key)
-                            else:
-                                try:
-                                    result = providers.generate(*args, **kwargs, checks=checks)
-                                except providers.ProviderError as exc:
-                                    if (
-                                        extract
-                                        and exc.code == "timeout"
-                                        and len(args[2]["blocks"]) > 1
-                                        and not args[2].get("subpart")
-                                    ):
-                                        save_step(key, None)
-                                    raise
-                                if (extract and isinstance(result.get("claims"), list)) or (
-                                    verify and knowledge.rows(result, "verdicts")
-                                ):
-                                    save_step(key, result)
-                            completed[key] = result
-                        return deepcopy(completed[key])
-
-                try:
-                    review = knowledge.review_with_models(
-                        config,
-                        pairs,
-                        settings.get("search", {}),
-                        settings.get("verify", {}),
-                        progress,
-                        generate=generate,
+                    # Cache by complete model request, including evidence, language, route and effort.
+                    instruction, payload = args[1:3]
+                    evidence = instruction.startswith(
+                        (knowledge.PROMPTS["extract"], knowledge.PROMPTS["verify"])
                     )
-                except providers.ProviderError as error:
-                    if error.code == "timeout":
-                        remember(fingerprint, completed)
-                    raise
+                    key = sha256((b"" if evidence else corpus) + dumps([args, kwargs]).encode()).digest()
+                    with request_locks.setdefault(key, Lock()):
+                        if key in disk:
+                            result = json.loads(disk[key])
+                            if result is None:
+                                split.add(key)
+                                raise providers.ProviderError("Split previously timed out part", "timeout")
+                            hits.add(key)
+                            return result
+                        try:
+                            result = providers.generate(*args, **kwargs, checks=checks)
+                        except providers.ProviderError as exc:
+                            if (
+                                args[1].startswith(knowledge.PROMPTS["extract"])
+                                and exc.code == "timeout"
+                                and len(args[2]["blocks"]) > 1
+                                and not args[2].get("subpart")
+                            ):
+                                save_step(key, None)
+                            raise
+                        if instruction.startswith(knowledge.PROMPTS["synthesize"]):
+                            valid = knowledge.generated_review(
+                                result, payload["claims"], config, allow_empty=True
+                            )["concepts"]
+                        elif instruction.startswith(knowledge.PROMPTS["audit"]):
+                            ids = {c["id"] for c in payload["concepts"]}
+                            valid = any(
+                                isinstance(i, str) and i in ids
+                                for key_name in ("concepts", "definitionsOnly")
+                                if isinstance(result.get(key_name), list)
+                                for i in result[key_name]
+                            )
+                        else:
+                            valid = (
+                                isinstance(result.get("claims"), list)
+                                or knowledge.rows(result, "verdicts")
+                                or isinstance(result.get("groups"), list)
+                            )
+                        if valid:
+                            disk[key] = save_step(key, result)
+                        return result
+
+                review = knowledge.review_with_models(
+                    config,
+                    pairs,
+                    settings.get("search", {}),
+                    settings.get("verify", {}),
+                    progress,
+                    generate=generate,
+                    on_index=show_index,
+                    legacy_verify=bool(previous_size and previous_size <= 9),
+                )
                 with self.store.db() as db:
                     db.execute("BEGIN IMMEDIATE")
                     if self.store.revision(db, project) != revision:
@@ -718,7 +760,7 @@ class App:
                     )
                     db.executemany(
                         "DELETE FROM review_cache WHERE project=? AND request=?",
-                        ((project, key) for key in disk.keys() - hits - split),
+                        ((project, key) for key in (previous_keys - hits - split) | {VERIFIED_TERMS}),
                     )
                 data = {
                     "concepts": len(review["concepts"]),

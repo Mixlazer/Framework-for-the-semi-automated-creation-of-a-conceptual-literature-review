@@ -59,7 +59,7 @@ def card_photos(prompt, title, slides):
         not key
         or not isinstance(slides, list)
         or not 5 <= len(slides) <= 14
-        or not all(isinstance(s, str) and s.strip() and len(s) <= 180 for s in slides)
+        or not all(isinstance(s, str) and s.strip() and len(s) <= 320 for s in slides)
     ):
         raise ValueError("Photo generation requires a configured key and 5 to 14 captions")
     try:

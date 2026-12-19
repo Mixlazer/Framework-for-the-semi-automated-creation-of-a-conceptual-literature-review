@@ -59,6 +59,26 @@ class Illustrations(unittest.TestCase):
         parser.feed(page.decode())
         self.assertEqual(parser.items, [])
 
+    def test_html_excerpts_use_visible_math_and_exclude_references(self):
+        passage = "The proposed method stores matrix Z in place of all intermediate activations."
+        math = passage.replace(" Z ", " <math><mi>Z</mi><annotation>Z</annotation></math> ")
+        html = (
+            f'<article><p class="ltx_p">{math}</p>'
+            + "".join(
+                f'<figure class="ltx_figure"><img src="2401.12345v1/{n}.png"><figcaption>Figure {n}: Graph {n}</figcaption></figure>'
+                for n in range(1, 7)
+            )
+            + '<section class="ltx_bibliography"><p class="ltx_p">'
+            + passage * 3
+            + "</p></section></article>"
+        )
+        with patch.object(figures, "fetch", return_value=html.encode()) as fetch:
+            items, excerpts = figures.material("2401.12345")
+            self.assertEqual(excerpts, [passage])
+            self.assertEqual([item["number"] for item in items], [1, 2, 3, 4])
+            self.assertEqual(items, figures.index("2401.12345"))
+            fetch.assert_called_once()
+
     def test_failed_fetch_does_not_break_cards_or_cache_timeout(self):
         with patch.object(figures, "fetch", side_effect=[TimeoutError(), b"<article>"]) as get:
             self.assertEqual(figures.for_card("1234.56789"), {"figures": []})
@@ -112,6 +132,45 @@ class ReadingGuides(unittest.TestCase):
         self.model.return_value = json.dumps({"slides": slides()})
         with self.assertRaisesRegex(cards.GuideError, "unmatched_quote"):
             cards.generate(self.options["cards"], PAPER["title"], QUOTE.replace(" and ", "\n\nand "))
+
+    def test_arxiv_body_can_supply_missing_abstract(self):
+        with self.app.store.db() as db:
+            self.app.store.put_paper(db, self.project, {**PAPER, "arxiv": "2401.12345", "abstract": ""})
+        with patch.object(figures, "material", return_value=([], [QUOTE])):
+            self.app.post("/api/card", self.body)
+            result = self.drain()
+        self.assertTrue(result["articleExcerpts"])
+        self.assertEqual(result["state"], "ready")
+        self.assertEqual(cards.suggested_slides((QUOTE + " ") * 20), 5)
+
+    def test_long_guide_draws_on_arxiv_body_with_one_bilingual_request(self):
+        paper = {**PAPER, "arxiv": "2401.12345", "abstract": QUOTE}
+        with self.app.store.db() as db:
+            self.app.store.put_paper(db, self.project, paper)
+        excerpts = [
+            " ".join(
+                f"Experiment {n} compared baseline {j} under fixed memory constraints." for j in range(4)
+            )
+            for n in range(12)
+        ]
+        guide = slides(14)
+        guide[2].update(
+            quote=excerpts[-1].strip(), ru="Подробное объяснение. " * 12, en="Detailed explanation. " * 12
+        )
+        self.model.return_value = json.dumps({"slides": guide})
+        with patch.object(figures, "material", return_value=([], excerpts)):
+            self.app.post("/api/card", self.body)
+            result = self.drain()
+        self.assertTrue(result["articleExcerpts"])
+        self.assertEqual(len(result["slides"]), 14)
+        self.assertGreater(len(result["slides"][2]["ru"]), 180)
+        payload = json.loads(self.model.call_args.args[1].split("Paper JSON:\n")[-1])
+        self.assertEqual(payload["suggestedSlides"], 14)
+        self.assertIn(QUOTE, payload["source"])
+        self.assertIn(excerpts[-1], payload["source"])
+        self.model.assert_called_once()
+        with self.app.store.db() as db:
+            self.assertEqual(self.app.store.source(db, self.project, paper)["kind"], "abstract")
 
     def test_failed_image_provider_does_not_drop_text(self):
         with self.app.store.db() as db:
@@ -229,3 +288,8 @@ class ReadingGuides(unittest.TestCase):
         self.app.post("/api/card", {**self.body, "regenerate": True})
         self.assertEqual(self.drain()["slides"], slides(7))
         self.assertEqual(self.model.call_args.args[0]["provider"], "opencode")
+        self.model.return_value = json.dumps({"slides": slides(5)})
+        self.app.post("/api/card", {**self.body, "regenerate": True})
+        kept = self.drain()
+        self.assertEqual(kept["slides"], slides(7))
+        self.assertEqual(kept["regenerateError"], "shorter")

@@ -192,8 +192,9 @@ async function analysisBuild(env,owner,id,work) {
   const title=paper=>read.state.papers.find(p=>p.id===paper)?.title;
   const reading=()=>detail("reading","extract",5+Math.round(work.cursor/work.ids.length*44),
     work.cursor,work.ids.length,(title(work.ids[work.cursor])||"")+(work.part?" · "+(work.part+1)+"/"+work.partCount:""));
+  const verifySize=work.claims?.length>54?14:7;
   const verifying=()=>detail("verify","verify",50+Math.round(work.cursor/work.claims.length*17),
-    Math.ceil(work.cursor/7),Math.ceil(work.claims.length/7),title(work.claims[work.cursor]?.paper));
+    Math.ceil(work.cursor/verifySize),Math.ceil(work.claims.length/verifySize),title(work.claims[work.cursor]?.paper));
   const writing=()=>{
     const batch=work.groups[work.cursor]||[];
     return detail("synthesize","synthesize",68+Math.round(work.cursor/work.groups.length*19),
@@ -253,7 +254,7 @@ async function analysisBuild(env,owner,id,work) {
     return reading();
   }
   if (stage==="verify") {
-    const batch=work.claims.slice(work.cursor,work.cursor+7);
+    const batch=work.claims.slice(work.cursor,work.cursor+verifySize);
     if (!batch.length) {
       if (!work.accepted.length) throw new Problem("The verification model did not support any extracted claim",502);
       work.groups=synthesisGroups(work.accepted);

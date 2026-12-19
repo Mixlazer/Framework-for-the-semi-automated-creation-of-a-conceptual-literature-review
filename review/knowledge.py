@@ -73,7 +73,7 @@ COMMON = {
     "до",
 }
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
-SYNTHESIS_GROUP = 10  # Maximum claims per draft, never a corpus or concept quota.
+SYNTHESIS_GROUP = 10  # Small default for local context windows.
 
 PROMPTS = {
     "plan": """Emit {"queries":["English query", ...]}. Return up to three short bibliographic queries using distinct terminology for this topic. Preserve terminology relevant to the research question.""",
@@ -240,12 +240,12 @@ def text_parts(blocks, limit=24000):
         yield part
 
 
-def selected_blocks(blocks, question):
+def selected_blocks(blocks, question, limit=8):
     """Short preview for reading cards only."""
-    if len(blocks) <= 8:
+    if len(blocks) <= limit:
         return blocks
     q = set(terms(question))
-    # Do not spend two of eight passages on the last pages of a bibliography. Include
+    # Avoid spending the preview budget on the last pages of a bibliography. Include
     # definitional context as well as outcomes, even for an English paper and RU question.
     scores, texts = {}, {}
     for k, block in enumerate(blocks[1:], 1):
@@ -259,6 +259,9 @@ def selected_blocks(blocks, question):
     for words in (
         ("defined as", "we define", "refers to", "definition", "определени", "называется"),
         ("mechanism", "methodology", "algorithm", "метод", "механизм"),
+        ("baseline", "compared with", "compared to", "по сравнению"),
+        ("dataset", "benchmark", "experimental setup", "эксперимент"),
+        ("ablation", "sensitivity", "error analysis", "абляци"),
         ("results", "findings", "evaluation", "результат", "оценк"),
         ("conclusion", "limitation", "discussion", "ограничени", "вывод", "заключение"),
     ):
@@ -268,7 +271,7 @@ def selected_blocks(blocks, question):
         if candidates:
             chosen.add(max(candidates, key=scores.get))
     ranked = sorted(scores, key=scores.get, reverse=True)
-    selected = chosen | set([k for k in ranked if k not in chosen][: 8 - len(chosen)])
+    selected = chosen | set([k for k in ranked if k not in chosen and scores[k][0]][: limit - len(chosen)])
     return [blocks[k] for k in sorted(selected)]
 
 
@@ -457,7 +460,7 @@ def term_index(claims):
     return dict(index)
 
 
-def synthesis_groups(claims):
+def synthesis_groups(claims, limit=SYNTHESIS_GROUP):
     # Keep papers mentioning the same specific term close, without duplicating claims.
     if len(claims) <= SYNTHESIS_GROUP:
         return [claims]
@@ -477,7 +480,15 @@ def synthesis_groups(claims):
                 ordered.update(dict.fromkeys(ref for ref in row if ref is not None))
     ordered.update(by_id)
     values = list(ordered.values())
-    return [values[i : i + SYNTHESIS_GROUP] for i in range(0, len(values), SYNTHESIS_GROUP)]
+    groups, batch, size = [], [], 0
+    for claim in values:
+        cost = len(str(concise_claim(claim))) + len(str(claim.get("terms", [])))
+        if batch and (len(batch) == limit or size + cost > 24000):
+            groups.append(batch)
+            batch, size = [], 0
+        batch.append(claim)
+        size += cost
+    return [*groups, batch]
 
 
 def concise_claim(claim):
@@ -678,7 +689,17 @@ def reconcile_concepts(review, catalogs, matches):
         )
 
 
-def review_with_models(config, pairs, search_route, verify_route, progress, *, generate=None):
+def review_with_models(
+    config,
+    pairs,
+    search_route,
+    verify_route,
+    progress,
+    *,
+    generate=None,
+    on_index=None,
+    legacy_verify=False,
+):
     generate = generate or providers.generate
     if verify_route.get("provider", "builtin") == "builtin":
         raise ValueError("Select a verification model to generate analytic cards")
@@ -762,7 +783,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
         for claim in batch:
             ref = passages.setdefault(claim["sourceText"], str(len(passages) + 1))
             compact.append({**concise_claim(claim), "terms": claim["terms"], "passage": ref})
-        return generate(
+        out = generate(
             verify_route,
             PROMPTS["verify"]
             + " Match each claim.passage to the full text in passages by its key. A claim with a triple is supported only if its predicate, orientation "
@@ -772,17 +793,34 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
             cwd=config.get("workspace"),
         )
 
-    verified = {}
-    batches = [claims[start : start + 9] for start in range(0, len(claims), 9)]
-    results = review_batch(
-        batches, verify_route, verify, progress, "verify", 50, 67, lambda batch: batch[0].get("sourceTitle")
-    )
-    for batch, out in zip(batches, results, strict=True):
+        verified = {}
         allowed = {claim["id"] for claim in batch}
         for row in rows(out, "verdicts"):
             ident, status = string(row.get("id"), 300), row.get("status")
             if ident in allowed and status in ("supported", "uncertain", "rejected"):
                 verified[ident] = (status, string(row.get("reason"), 440), candidate_terms(row))
+        # Recover omissions in an enlarged response once, without rechecking explicit verdicts.
+        if len(batch) > 9 and len(verified) < len(batch):
+            missing = [c for c in batch if c["id"] not in verified]
+            for i in range(0, len(missing), 9):
+                verified.update(verify(missing[i : i + 9]))
+        return verified
+
+    # Keep 0.3.15 request boundaries when resuming an existing verification cache.
+    remote = verify_route.get("provider") not in providers.ENDPOINTS
+    width = 18 if remote and not legacy_verify and len(claims) > 54 else 9
+    batches = []
+    for start in range(0, len(claims), width):
+        batch = claims[start : start + width]
+        # Long independent passages can exhaust a model's input even after deduplication.
+        if len(batch) > 9 and sum(map(len, {c["sourceText"] for c in batch})) > 20000:
+            batches.extend([batch[:9], batch[9:]])
+        else:
+            batches.append(batch)
+    results = review_batch(
+        batches, verify_route, verify, progress, "verify", 50, 67, lambda batch: batch[0].get("sourceTitle")
+    )
+    verified = {ident: verdict for result in results for ident, verdict in result.items()}
     accepted, unresolved = [], []
     for claim in claims:
         clean = {k: v for k, v in claim.items() if k != "sourceText"}
@@ -829,7 +867,10 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
         )
         return audited_review(dict(draft), verdict)
 
-    groups = synthesis_groups(accepted)
+    index = term_index(accepted)
+    if on_index and index:
+        on_index(index, accepted)
+    groups = synthesis_groups(accepted, 24 if remote and len(accepted) > 60 else SYNTHESIS_GROUP)
     drafts = review_batch(
         groups,
         verify_route,
@@ -880,7 +921,7 @@ def review_with_models(config, pairs, search_route, verify_route, progress, *, g
         notes=unresolved,
         inspected=inspected,
         omitted=omitted,
-        termIndex=term_index(accepted),
+        termIndex=index,
         supporting=[c for c in accepted if c["id"] not in cited],
         coverage={
             "fullTexts": len(inspected),

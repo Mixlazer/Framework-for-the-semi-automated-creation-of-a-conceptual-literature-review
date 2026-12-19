@@ -116,6 +116,7 @@ with store.db() as db:
     section:i===1?"result":"method",diagram:"flow",labels:{ru:["Вход","Выход"],en:["Input","Output"]},
     details:{ru:["Данные","Результат"],en:["Data","Result"]},
   }));
+  sequence[2].ru="Описание способа измерения и условий сравнения. ".repeat(6).trim();
   sequence[3].figure=1;
   await retry.route("**/api/figures?*",r=>r.fulfill({json:{figures:[{
     number:1,url:"https://arxiv.org/html/1234.56789#F1",caption:"Source 3 <b>original</b>",
@@ -135,6 +136,7 @@ with store.db() as db:
   await articleCard.locator(".slide-count").getByText("1 / 5",{exact:true}).waitFor();
   await articleCard.locator(".frames button").nth(1).click();
   assert.equal(await articleCard.locator(".diagram").textContent(),"28,4 BLEU");
+  assert.match(await articleCard.locator(".slide-context").innerText(),/Результат/);
   await articleCard.locator(".frames button").nth(3).click();
   await articleCard.locator(".original-art").click();
   await retry.locator(".paper-zoom img").waitFor();
@@ -770,6 +772,21 @@ with store.db() as db:
   assert.equal(await editor.locator(".review-empty").isVisible(),false);
   buildData={stage:"extract",checked:3,total:24,active:6,elapsed:72,activity:"Paper 1",progress:13};
   await editor.locator(".review-busy h2").filter({hasText:/Parts read 3 \/ 24 · In progress 6 · 1:12/}).waitFor();
+  buildData={...buildData,stage:"synthesize",verifiedTerms:62};
+  await editor.route("**/api/verified-terms?*",route=>route.fulfill({json:{
+    language:"en",concepts:[],termIndex:{Memory:["a"],Throughput:["b"],...Object.fromEntries(Array.from({length:60},(_,i)=>["Topic "+i,["a"]]))},
+    supporting:["a","b"].map((id,i)=>({id,paper:selected,quote:"Original text "+i,claim:"Verified claim "+i,kind:"fulltext"}))
+  }}));
+  await editor.locator("[data-action=verified-terms]").click();
+  const termsDialog=editor.getByRole("dialog");
+  assert.equal(await termsDialog.locator("summary").count(),60);
+  await termsDialog.getByRole("button",{name:/Show more/}).click();
+  assert.equal(await termsDialog.locator("summary").count(),62);
+  await termsDialog.getByRole("searchbox").fill("through");
+  await termsDialog.locator("summary").click();
+  assert.match(await termsDialog.innerText(),/Original text 1/);
+  assert.doesNotMatch(await termsDialog.innerText(),/Memory/);
+  await editor.keyboard.press("Escape");
   await editor.unroute("**/api/jobs?*");
   await editor.goto(`${local}/?project=1#board`);
   await editor.getByRole("button",{name:"Settings",exact:true}).click();

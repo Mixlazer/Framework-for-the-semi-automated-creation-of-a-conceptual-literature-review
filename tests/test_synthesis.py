@@ -155,7 +155,7 @@ class CoverageTests(unittest.TestCase):
                     {"project": project, "paper": pid, "text": s["blocks"][0]["text"], "fullText": True},
                 )
 
-                def build(**kwargs):
+                def build(expected="done", **kwargs):
                     with app.store.db() as db:
                         cfg = app.store.project(db, project)
                         job = db.execute(
@@ -164,15 +164,31 @@ class CoverageTests(unittest.TestCase):
                     model.reset_mock()
                     app.job(job, project, "build", kwargs, cfg)
                     result = app.get("/api/jobs", {"project": [str(project)]})[0]
-                    self.assertEqual(result["state"], "done", result)
+                    self.assertEqual(result["state"], expected, result)
+                    if expected == "failed":
+                        return result["data"]["code"]
                     return model.call_count, result["data"]["reused"]
 
-                self.assertEqual(build(), (4, 0))
-                self.assertEqual(build(), (2, 2))
+                def quota(route, instruction, *args, **kwargs):
+                    if instruction.startswith(knowledge.PROMPTS["audit"]):
+                        raise providers.ProviderError("Quota exceeded", "quota")
+                    return offline(route, instruction, *args, **kwargs)
+
+                model.side_effect = quota
+                self.assertEqual(build("failed"), "quota")
+                query = {"project": [str(project)]}
                 original = app
                 app = App(Path(temp) / "test.sqlite")
                 with app.pool, app.cards.pool:
-                    self.assertEqual(build(), (2, 2))
+                    self.assertEqual(app.get("/api/state", query)["verifiedTerms"], 1)
+                    preview = app.get("/api/verified-terms", query)
+                    self.assertEqual(preview["supporting"][0]["quote"], s["blocks"][0]["text"])
+                    self.assertEqual(preview["concepts"], [])
+                    model.side_effect = offline
+                    self.assertEqual(build(), (1, 3))
+                    with self.assertRaises(LookupError):
+                        app.get("/api/verified-terms", query)
+                    self.assertEqual(build(), (0, 4))
                 app = original
                 self.assertEqual(build(fresh=True), (4, 0))
                 app.post(
@@ -333,6 +349,47 @@ class CoverageTests(unittest.TestCase):
             knowledge.review_with_models(CONFIG, pairs, {}, ROUTE, lambda *_a, **_k: None)
         self.assertEqual(error.exception.code, "fulltext_required")
         model.assert_not_called()
+
+    def test_large_review_batches_keep_every_quote_and_publish_index_before_synthesis(self):
+        calls = []
+        stage_sizes = {}
+
+        def progress(stage, _percent, **data):
+            stage_sizes[stage] = data["total"]
+
+        def preview(index, accepted):
+            self.assertEqual(set(stage_sizes), {"extract", "verify"})
+            self.assertEqual(len(index), 72)
+            self.assertEqual(len(accepted), 72)
+            calls.append("preview")
+
+        result = knowledge.review_with_models(
+            CONFIG, articles(72), {}, ROUTE, progress, generate=offline, on_index=preview
+        )
+        self.assertEqual(calls, ["preview"])
+        self.assertEqual(
+            (stage_sizes["verify"], stage_sizes["synthesize"], stage_sizes["audit"]), (4, 3, 3)
+        )
+        self.assertEqual(result["coverage"]["cited"], 72)
+        self.assertEqual(len(result["concepts"]), 72)
+
+    def test_recover_only_missing_verdicts_from_larger_batches(self):
+        retried = []
+
+        def partial(route, instruction, data, lang, **options):
+            result = offline(route, instruction, data, lang, **options)
+            if "verdicts" in result:
+                if len(result["verdicts"]) > 9:
+                    result["verdicts"].pop()
+                else:
+                    retried.extend(c["id"] for c in data["claims"])
+            return result
+
+        result = knowledge.review_with_models(
+            CONFIG, articles(72), {}, ROUTE, lambda *_a, **_kw: None, generate=partial
+        )
+        self.assertCountEqual(retried, ["p17:1", "p35:1", "p53:1", "p71:1"])
+        self.assertEqual(len(result["concepts"]), 72)
 
     def test_synthesis_compares_papers_before_processing_more_claims_from_one_source(self):
         claims = [
