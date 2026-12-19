@@ -85,6 +85,7 @@ const description = p => p.summaries?.[view.language] || p.abstract || p.summari
 const title = () => config().localizedTitle?.[view.language] || state?.project.title || "";
 const question = () => config().localizedQuestion?.[view.language] || state?.project.question || "";
 const hosted = () => state?.capabilities?.hosted === true;
+const mobile = window.revisionMobile;
 const desktop = () => state?.capabilities?.nativeDesktop === true;
 const localProjects = () => state?.capabilities?.localProjects === true;
 const supportedProviders = () => hosted() ? ["builtin","api"] : Object.keys(providerNames);
@@ -127,6 +128,10 @@ async function api(path, body=null, params={}) {
   } : undefined);
   const data = await response.json();
   if (!response.ok) {
+    if (mobile && /HTTP (401|403)\b/.test(data.error)) {
+      data.error=tr("Проверьте ключ API и доступ к выбранной модели.","Check your API key and access to the selected model.");
+    }
+    if (mobile && /HTTP 429\b/.test(data.error)) data.error=t("quotaReached");
     const error = new Error(data.code === "invalid_paper_identifier" ? t("invalidPaperIdentifier") : data.error || t("appUnavailable"));
     error.status = response.status;
     throw error;
@@ -1351,6 +1356,9 @@ function openManual() {
   });
 }
 function hostedModelNote() {
+  if (mobile) return `<p class="state-note">${tr(
+    "Статьи можно искать без ключа. Для слайдов и обзора выберите API и модель. Провайдер получит запрос и тексты статей и может списать плату за обработку.",
+    "Search without a key, or select an API and model for slides and reviews. The provider receives your query and article text and may charge for processing.")}</p>`;
   return hosted() ? `<p class="state-note">${esc(t("hostedModelInfo"))}
     <a target="_blank" rel="noopener noreferrer" href="${releasePage}">${esc(t("desktopDownload"))}</a></p>` : "";
 }
@@ -1378,8 +1386,8 @@ function openNewProject() {
   const project = view.project;
   const prior = config();
   const search = prior.search?.provider && prior.search.provider !== "builtin" ? prior.search : {provider:hosted() ? "builtin" : "opencode"};
-  const withoutRun = localProjects() ? `<button class="btn" type="submit" name="without-run" value="1">${esc(t("createOnly"))}</button>` : "";
-  dialog(t("newProject"),`<form id="project-form"><p>${esc(t("researchFlow"))}</p>
+  const withoutRun = localProjects() || mobile ? `<button class="btn" type="submit" name="without-run" value="1">${esc(t("createOnly"))}</button>` : "";
+  dialog(t("newProject"),`<form id="project-form">${mobile?"":`<p>${esc(t("researchFlow"))}</p>`}
     ${hostedModelNote()}
     ${labeled("projectName","title",'required maxlength="150"')}
     ${labeled("newQuestion","question",'maxlength="900"',"","textarea")}
@@ -1434,8 +1442,11 @@ function routePanel(role, route) {
       <option value="configured" ${route?.auth === "configured" ? "selected" : ""}>${esc(t("openCodeConfigured"))}</option></select>
       <small class="field-hint auth-hint"></small></label>
     <div class="route-url">
+      ${mobile ? `<label class="form-label">${tr("Поставщик API","API provider")}<select class="endpoint">
+        ${Object.entries(mobile.providers).map(([name,base])=>`<option value="${esc(base)}" ${route?.baseUrl===base?"selected":""}>${esc(name)}</option>`).join("")}
+        </select></label><button type="button" class="btn mobile-key"></button>` : `
       <label class="form-label">${esc(t("apiUrl"))}<input class="endpoint" aria-label="${esc(t("apiUrl"))}" type="url" maxlength="480" placeholder="https://api.example.com/v1" value="${esc(route?.baseUrl ?? providerUrls[id] ?? "")}"></label>
-      <label class="form-label">${esc(t("keyEnv"))}<input class="key-env" maxlength="75" placeholder="REVIEW_PROVIDER_API_KEY" value="${esc(route?.keyEnv || "")}"></label></div>
+      <label class="form-label">${esc(t("keyEnv"))}<input class="key-env" maxlength="75" placeholder="REVIEW_PROVIDER_API_KEY" value="${esc(route?.keyEnv || "")}"></label>`}</div>
     <div class="model-line"><input class="model" type="text" list="models-${role}" maxlength="210" aria-label="${esc(t("model") + " · " + t(role + "Route"))}" placeholder="${esc(t("modelDefault"))}" value="${esc(route?.model || "")}">
     <datalist id="models-${role}"></datalist>${iconButton(t("refreshModels"),"refresh","models",`data-role="${role}"`)}</div>
     <label class="form-label model-choice" hidden>${esc(t("modelCatalog"))}
@@ -1453,12 +1464,13 @@ function getRoute(panel) {
   const modelLabel = variant && labels?.has(base) ? labels.get(base) + " · " + variant : labels?.get(model);
   const reasoningEffort = panel.querySelector(".reasoning-effort").value;
   return {provider, model, ...(modelLabel && modelLabel !== model ? {modelLabel} : {}),
-    baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env").value.trim(),
+    baseUrl:panel.querySelector(".endpoint").value.trim(),keyEnv:panel.querySelector(".key-env")?.value.trim() || "",
     ...(provider === "codex" && reasoningEffort ? {reasoningEffort} : {}),
     ...(provider === "opencode" ? {auth:panel.querySelector(".auth-mode").value} : {})};
 }
 function formRoutes(panels) {
   const routes = Object.fromEntries(panels.map(panel => [panel.dataset.role,getRoute(panel)]));
+  if (mobile) for (const panel of panels) requireLaunchable(routes[panel.dataset.role],panel);
   if (routes.cards?.provider==="opencode" && !routes.cards.model) throw new Error(t("cardsRoute")+" · "+t("pickModelFirst"));
   return routes;
 }
@@ -1521,6 +1533,7 @@ const connectionText = {
 };
 const cliIssues = new Set(["login_required","other_account","not_installed","endpoint_unavailable","incompatible"]);
 function requireLaunchable(route,panel) {
+  if (mobile && route.provider==="api" && !mobile.hasKey(route.baseUrl)) throw new Error(tr("Добавьте ключ API.","Add an API key."));
   if ((localProviders.has(route.provider) || ["opencode","api"].includes(route.provider)) && !route.model) {
     throw new Error(t("pickModelFirst"));
   }
@@ -1555,6 +1568,11 @@ let codexRefresh;
 async function fetchModels(panel) {
   const route = getRoute(panel);
   if (route.provider === "builtin" || (route.provider === "api" && !route.baseUrl)) return;
+  if (mobile) {
+    const key=mobile.hasKey(route.baseUrl);
+    panel.querySelector(".mobile-key").textContent=key ? tr("Изменить ключ API","Edit API key") : tr("Добавить ключ API","Add API key");
+    if (!key) return;
+  }
   const status = panel.querySelector(".catalog-state");
   const request = {};
   catalogRequests.set(panel,request);
@@ -1566,7 +1584,7 @@ async function fetchModels(panel) {
   function display(result) {
     const labels = new Map(result.models.map(model => [model,result.modelLabels?.[model] || model]));
     panel.querySelector("datalist").replaceChildren(...result.models.map(model => new Option(labels.get(model),model)));
-    if (result.models.length && JSON.stringify(getRoute(panel)) === fingerprint && !route.model &&
+    if (!mobile && result.models.length && JSON.stringify(getRoute(panel)) === fingerprint && !route.model &&
         (route.provider === "api" || localProviders.has(route.provider))) panel.querySelector(".model").value = result.models[0];
     const defaultLabel=labels.get(result.defaultModel);
     const first=codex?t("modelDefault")+(defaultLabel?" · "+defaultLabel:""):t("pickListedModel");
@@ -1610,6 +1628,22 @@ function bindRoutePanels(current) {
     if (saved?.model && saved.modelLabel) catalogLabels.set(panel,new Map([[saved.model,saved.modelLabel]]));
     const select = panel.querySelector(".catalog-models");
     const model = panel.querySelector(".model");
+    if (mobile) {
+      const endpoint=panel.querySelector(".endpoint");
+      endpoint.addEventListener("change",()=>{
+        model.value="";
+        panel.querySelector("datalist").replaceChildren();
+        refreshRouteView(panel);
+        fetchModels(panel);
+      });
+      panel.querySelector(".mobile-key").onclick=async()=>{
+        await mobile.edit(endpoint.value,view.language);
+        for (const peer of panels) if (getRoute(peer).baseUrl===endpoint.value) {
+          refreshRouteView(peer);
+          fetchModels(peer);
+        }
+      };
+    }
     select.addEventListener("change", () => {
       if (select.value || getRoute(panel).provider==="codex") model.value = select.value;
       renderModelSelection(panel);
@@ -1627,8 +1661,8 @@ function bindRoutePanels(current) {
       const previous = current[panel.dataset.role]?.provider === currentProvider ? current[panel.dataset.role] : {};
       catalogLabels.delete(panel);
       if (previous.model && previous.modelLabel) catalogLabels.set(panel,new Map([[previous.model,previous.modelLabel]]));
-      panel.querySelector(".endpoint").value = previous.baseUrl || providerUrls[currentProvider] || "";
-      panel.querySelector(".key-env").value = previous.keyEnv || "";
+      panel.querySelector(".endpoint").value = previous.baseUrl || (mobile ? Object.values(mobile.providers)[0] : providerUrls[currentProvider]) || "";
+      if (!mobile) panel.querySelector(".key-env").value = previous.keyEnv || "";
       panel.querySelector(".model").value = previous.model || "";
       panel.querySelector(".auth-mode").value = previous.auth || "account";
       panel.querySelector("datalist").replaceChildren();

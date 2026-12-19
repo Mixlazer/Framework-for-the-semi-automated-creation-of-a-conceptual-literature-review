@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Revision</string>
+    <string name="key">API key</string>
+    <string name="save">Save</string>
+    <string name="remove">Remove</string>
+    <string name="failure">Could not save. Try again.</string>
+    <string name="saved">Saved</string>
+</resources>

@@ -342,7 +342,7 @@ export async function tick(env,owner,id) {
   const key=crypto.randomUUID(), now=Date.now();
   const job=await env.DB.prepare(`UPDATE workspace_job SET status='running',lease_until=?,lease_key=?
     WHERE id=(SELECT id FROM workspace_job WHERE project=? AND status IN ('queued','running') AND lease_until<? ORDER BY id LIMIT 1)
-    RETURNING id,kind,work,data`).bind(now+STEP_LEASE_MS,key,id,now).first();
+    RETURNING id,kind,work,data`).bind(now+(env.android?180_000:STEP_LEASE_MS),key,id,now).first();
   if (!job) return;
   const work=JSON.parse(job.work), prior=JSON.parse(job.data);
   try {

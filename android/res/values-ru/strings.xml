@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">Ревизия</string>
+    <string name="key">Ключ API</string>
+    <string name="save">Сохранить</string>
+    <string name="remove">Удалить</string>
+    <string name="failure">Не удалось сохранить. Повторите попытку.</string>
+    <string name="saved">Сохранено</string>
+</resources>

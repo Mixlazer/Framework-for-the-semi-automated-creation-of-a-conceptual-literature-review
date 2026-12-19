@@ -1,0 +1,7 @@
+{
+  "name": "revision-android",
+  "private": true,
+  "type": "module",
+  "version": "0.3.16",
+  "dependencies": {"sql.js": "1.17.0"}
+}

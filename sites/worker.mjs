@@ -62,7 +62,7 @@ async function getApi(env,ctx,owner,path,query) {
     return json(await catalog(config,env));
   }
   const tabs=path==="/api/state"?await projects(env.DB,owner):null;
-  const features={...capabilities,cardPhotos:Boolean(env.REVIEW_CARD_API_KEY)};
+  const features={...capabilities,cardPhotos:Boolean(env.REVIEW_CARD_API_KEY),...(env.android?{exportPicker:true}:{})};
   if (tabs && (query.get("home")==="1" || (!tabs.length && requested===1))) return json({project:null,projects:tabs,capabilities:features});
   const {state}=await readProject(env.DB,owner,tabs&&requested===1?tabs[0].id:requested);
   const id=state.project.id;

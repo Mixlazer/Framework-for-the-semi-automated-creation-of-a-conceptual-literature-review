@@ -1,0 +1,32 @@
+body { overscroll-behavior: none; }
+.mobile-key { justify-self: start; }
+.route-url { align-items: end; grid-template-columns: minmax(0, 1fr) auto; }
+@media (max-width: 540px) {
+  .route-url { grid-template-columns: 1fr; }
+  .mobile-key { width: 100%; }
+  .route-fields input, .route-fields select, textarea, input { font-size: 16px; }
+  .btn, .icon-btn, select { min-height: 44px; }
+  dialog { max-width: calc(100vw - 16px); max-height: 94dvh; }
+  .arena .mobile-decisions:not([hidden]) {
+    position: fixed; z-index: 10; inset: auto 0 0; background: var(--paper);
+    padding: 7px 8px; border-top: 1px solid var(--line);
+  }
+  .arena .mobile-decisions [data-status=include] { background: var(--ink); color: var(--paper); }
+  .arena .mobile-decisions [data-status=exclude] { color: var(--red, #ae4d47); }
+  .arena { padding-bottom: 210px; }
+  .arena .sort-footer { bottom: 70px; }
+  .arena .bucket[data-direction=down] { bottom: 124px; }
+  .study-card .card-main { min-height: 0; padding-bottom: 10px; }
+  .study-card .card-top { padding-block: 2px; }
+  .study-card .photo:has(img[hidden]) { min-height: 54px; }
+  .study-card .illustration { min-height: 58px; flex: 0 0 auto; }
+  .study-card .card-main h2 { margin-top: 10px; padding-top: 8px; }
+  .study-card .card-main .diagram:empty { padding: 0; }
+  #footer { padding-bottom: 70px; }
+  .form-label, .route-fields, .route-url, .model-line { min-width: 0; }
+  .form-label select { max-width: 100%; }
+  .board-toolbar > .page-actions .btn { padding-inline: 6px; }
+  #content .jump.prev { display: none; }
+  #settings-form > label:has([name=sound]) { display: flex; align-items: center; gap: 8px; }
+  #settings-form [name=sound] { margin: 0; }
+}

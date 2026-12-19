@@ -1,0 +1,10 @@
+{
+  "DeepSeek": "https://api.deepseek.com/v1",
+  "OpenAI": "https://api.openai.com/v1",
+  "OpenRouter": "https://openrouter.ai/api/v1",
+  "Google Gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "Groq": "https://api.groq.com/openai/v1",
+  "Mistral": "https://api.mistral.ai/v1",
+  "Together": "https://api.together.xyz/v1",
+  "Fireworks": "https://api.fireworks.ai/inference/v1"
+}
