@@ -779,6 +779,7 @@ with store.db() as db:
   }}));
   await editor.locator("[data-action=verified-terms]").click();
   const termsDialog=editor.getByRole("dialog");
+  await termsDialog.getByRole("searchbox",{name:"Search terms"}).waitFor();
   assert.equal(await termsDialog.locator("summary").count(),60);
   await termsDialog.getByRole("button",{name:/Show more/}).click();
   assert.equal(await termsDialog.locator("summary").count(),62);
